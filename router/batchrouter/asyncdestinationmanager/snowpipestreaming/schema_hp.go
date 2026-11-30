@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/snowflakedb/gosnowflake/v2"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -21,11 +24,15 @@ import (
 // errTableNotFound is returned by a [warehouseSession] when the table (or its schema) doesn't exist.
 var errTableNotFound = errors.New("table not found")
 
-// warehouseSession runs the SQL the high-performance path needs: reading a table's columns, and creating schemas,
-// tables and columns. None of it needs a running warehouse, so the customer's warehouse is never resumed.
+// warehouseSession runs the SQL the high-performance path needs: reading columns, and creating schemas, tables and
+// columns. None of it needs a running warehouse, so the customer's warehouse is never resumed. Its methods may be called
+// concurrently, for different tables.
 type warehouseSession interface {
 	// Columns returns the columns of a table, or [errTableNotFound].
 	Columns(ctx context.Context, table string) (whutils.ModelTableSchema, error)
+	// NamespaceColumns returns the columns of every table in the namespace, with SHOW COLUMNS IN SCHEMA, which needs no
+	// warehouse. truncated is set when it hit Snowflake's limit of rows per SHOW, so some columns may be missing.
+	NamespaceColumns(ctx context.Context) (tables map[string]whutils.ModelTableSchema, truncated bool, err error)
 	CreateSchema(ctx context.Context) error
 	CreateTable(ctx context.Context, table string, schema whutils.ModelTableSchema) error
 	AddColumns(ctx context.Context, table string, columns []whutils.ColumnInfo) error
@@ -38,10 +45,14 @@ type sqlWarehouseSession struct {
 	database  string
 	namespace string
 	connect   func(ctx context.Context) (*snowflake.Snowflake, error)
-	mgr       *snowflake.Snowflake
+
+	mu  sync.Mutex // tables are prepared in parallel: the first of them connects
+	mgr *snowflake.Snowflake
 }
 
 func (s *sqlWarehouseSession) manager(ctx context.Context) (*snowflake.Snowflake, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.mgr != nil {
 		return s.mgr, nil
 	}
@@ -89,6 +100,32 @@ func (s *sqlWarehouseSession) Columns(ctx context.Context, table string) (whutil
 	return scanShowColumns(rows)
 }
 
+// showColumnsLimit is the most rows a SHOW command returns: rows beyond it are silently left out, and SHOW COLUMNS
+// can't be paginated. See https://docs.snowflake.com/en/sql-reference/sql/show-columns#usage-notes.
+const showColumnsLimit = 10_000
+
+// NamespaceColumns reads every table's columns at once. A namespace that doesn't exist yet has no tables.
+func (s *sqlWarehouseSession) NamespaceColumns(ctx context.Context) (map[string]whutils.ModelTableSchema, bool, error) {
+	sf, err := s.manager(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	query := `SHOW COLUMNS IN SCHEMA ` + whutils.QuoteQualifiedIdentifier(whutils.DoubleQuoteIdentifier, s.database, s.namespace)
+	rows, err := sf.DB.QueryContext(ctx, query)
+	if err != nil {
+		if isObjectNotFound(err) {
+			return map[string]whutils.ModelTableSchema{}, false, nil
+		}
+		return nil, false, fmt.Errorf("showing columns of namespace %s: %w", s.namespace, err)
+	}
+	defer func() { _ = rows.Close() }()
+	tables, count, err := scanShowColumnsByTable(rows)
+	if err != nil {
+		return nil, false, err
+	}
+	return tables, count >= showColumnsLimit, nil
+}
+
 func (s *sqlWarehouseSession) CreateSchema(ctx context.Context) error {
 	mgr, err := s.manager(ctx)
 	if err != nil {
@@ -114,6 +151,8 @@ func (s *sqlWarehouseSession) AddColumns(ctx context.Context, table string, colu
 }
 
 func (s *sqlWarehouseSession) Close(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.mgr != nil {
 		s.mgr.Cleanup(ctx)
 		s.mgr = nil
@@ -131,16 +170,31 @@ type sqlRows interface {
 // unsupportedDataTypePrefix marks columns whose Snowflake type has no data type of ours.
 const unsupportedDataTypePrefix = "unsupported:"
 
-// scanShowColumns reads the column_name and data_type of every row of a SHOW COLUMNS result.
-// The result has many columns whose order isn't guaranteed, so they are matched by name.
+// scanShowColumns reads the column_name and data_type of every row of a SHOW COLUMNS result for one table.
 func scanShowColumns(rows sqlRows) (whutils.ModelTableSchema, error) {
+	tables, _, err := scanShowColumnsByTable(rows)
+	if err != nil {
+		return nil, err
+	}
+	schema := make(whutils.ModelTableSchema)
+	for _, columns := range tables {
+		maps.Copy(schema, columns)
+	}
+	return schema, nil
+}
+
+// scanShowColumnsByTable reads the table_name, column_name and data_type of every row of a SHOW COLUMNS result, and
+// returns the rows read. The result has many columns whose order isn't guaranteed, so they are matched by name.
+func scanShowColumnsByTable(rows sqlRows) (map[string]whutils.ModelTableSchema, int, error) {
 	cols, err := rows.Columns()
 	if err != nil {
-		return nil, fmt.Errorf("reading show columns result: %w", err)
+		return nil, 0, fmt.Errorf("reading show columns result: %w", err)
 	}
-	nameIdx, typeIdx := -1, -1
+	tableIdx, nameIdx, typeIdx := -1, -1, -1
 	for i, c := range cols {
 		switch strings.ToLower(c) {
+		case "table_name":
+			tableIdx = i
 		case "column_name":
 			nameIdx = i
 		case "data_type":
@@ -148,10 +202,11 @@ func scanShowColumns(rows sqlRows) (whutils.ModelTableSchema, error) {
 		}
 	}
 	if nameIdx < 0 || typeIdx < 0 {
-		return nil, fmt.Errorf("reading show columns result: missing column_name or data_type in %v", cols)
+		return nil, 0, fmt.Errorf("reading show columns result: missing column_name or data_type in %v", cols)
 	}
 
-	schema := make(whutils.ModelTableSchema)
+	tables := make(map[string]whutils.ModelTableSchema)
+	count := 0
 	values := make([]sql.NullString, len(cols))
 	dest := make([]any, len(cols))
 	for i := range values {
@@ -159,8 +214,17 @@ func scanShowColumns(rows sqlRows) (whutils.ModelTableSchema, error) {
 	}
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("scanning show columns result: %w", err)
+			return nil, 0, fmt.Errorf("scanning show columns result: %w", err)
 		}
+		count++
+		table := ""
+		if tableIdx >= 0 {
+			table = values[tableIdx].String
+		}
+		if tables[table] == nil {
+			tables[table] = make(whutils.ModelTableSchema)
+		}
+		schema := tables[table]
 		dataType, ok := normaliseShowColumnsType(values[typeIdx].String)
 		if !ok {
 			// A type we can't map (e.g. GEOGRAPHY) is still a column: forgetting it would make every batch try to add it
@@ -170,9 +234,9 @@ func scanShowColumns(rows sqlRows) (whutils.ModelTableSchema, error) {
 		schema[values[nameIdx].String] = dataType
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("reading show columns result: %w", err)
+		return nil, 0, fmt.Errorf("reading show columns result: %w", err)
 	}
-	return schema, nil
+	return tables, count, nil
 }
 
 // normaliseShowColumnsType converts the data_type of SHOW COLUMNS, a JSON object such as
@@ -208,8 +272,41 @@ func isObjectNotFound(err error) bool {
 }
 
 // hpSchemas caches table schemas per namespace and table, and keeps them complete for the columns of each batch.
+// Tables are prepared in parallel, so the cache is locked.
 type hpSchemas struct {
-	cache map[string]cachedSchema // by namespace + "." + table; a manager serves one database, as batchrouter rebuilds it on config changes
+	mu         sync.Mutex
+	cache      map[string]cachedSchema // by namespace + "." + table; a manager serves one database, as batchrouter rebuilds it on config changes
+	namespaces map[string]time.Time    // when each namespace was last read as a whole
+}
+
+func (s *hpSchemas) get(key string) (cachedSchema, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cached, ok := s.cache[key]
+	return cached, ok
+}
+
+func (s *hpSchemas) set(key string, cached cachedSchema) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cache[key] = cached
+}
+
+func (s *hpSchemas) forget(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.cache, key)
+}
+
+// replaceNamespace replaces every cached table of the namespace with the given ones, read at the given time.
+func (s *hpSchemas) replaceNamespace(namespace string, tables map[string]whutils.ModelTableSchema, readAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prefix := namespace + "."
+	maps.DeleteFunc(s.cache, func(key string, _ cachedSchema) bool { return strings.HasPrefix(key, prefix) })
+	for table, schema := range tables {
+		s.cache[schemaKey(namespace, table)] = cachedSchema{schema: schema, fetchedAt: readAt}
+	}
 }
 
 func schemaKey(namespace, table string) string { return namespace + "." + table }
@@ -224,7 +321,7 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 	key := schemaKey(namespace, table)
 	log := m.logger.Withn(logger.NewStringField("table", table), logger.NewStringField("namespace", namespace))
 
-	cached, isCached := m.schemas.cache[key]
+	cached, isCached := m.schemas.get(key)
 	expired := isCached && m.now().Sub(cached.fetchedAt) > m.config.schemaCacheTTL.Load()
 	if isCached && !expired && len(findNewColumns(eventSchema, cached.schema)) == 0 {
 		return cached.schema, nil
@@ -238,7 +335,7 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 		trigger = "unknown_column"
 	}
 	m.stats.schemaCacheRefresh(trigger).Increment()
-	delete(m.schemas.cache, key)
+	m.schemas.forget(key)
 
 	schema, err := session.Columns(ctx, table)
 	switch {
@@ -271,8 +368,65 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 		m.stats.schemaCacheMissOnSend.Count(len(missing))
 		return nil, fmt.Errorf("columns of %s still missing after adding them, not sending the batch: %d, e.g. %s", table, len(missing), missing[0].Name)
 	}
-	m.schemas.cache[key] = cachedSchema{schema: schema, fetchedAt: m.now()}
+	m.schemas.set(key, cachedSchema{schema: schema, fetchedAt: m.now()})
 	return schema, nil
+}
+
+// readNamespace fills the cache with every table of the namespace in one read, when the namespace was never read or
+// its last read is older than schemaCacheTTL. SHOW COLUMNS needs no warehouse but returns at most 10,000 rows, with no
+// pagination; a truncated result is replaced by one SHOW COLUMNS IN TABLE per table of the batch, prepareConcurrency at
+// a time. Tables it can't read are left to [ManagerV2.ensureSchema], which reads (or creates) them on its own.
+func (m *ManagerV2) readNamespace(ctx context.Context, session warehouseSession, namespace string, tables []string) {
+	if read, ok := m.schemas.namespaces[namespace]; ok && m.now().Sub(read) <= m.config.schemaCacheTTL.Load() {
+		return
+	}
+	m.schemas.namespaces[namespace] = m.now() // also on failure: one attempt per TTL, not one per table
+	log := m.logger.Withn(logger.NewStringField("namespace", namespace))
+
+	source := "namespace_show_columns"
+	read, truncated, err := session.NamespaceColumns(ctx)
+	if err == nil && truncated {
+		log.Infon("SHOW COLUMNS reached its row limit, reading the batch's tables one at a time instead",
+			logger.NewIntField("limit", showColumnsLimit), logger.NewIntField("tables", int64(len(tables))))
+		source = "namespace_per_table"
+		read = m.readTables(ctx, session, tables)
+	}
+	if err != nil {
+		log.Warnn("Failed to read the namespace's columns, reading tables one at a time", obskit.Error(err))
+		m.stats.schemaCacheRefresh("namespace_failed").Increment()
+		return
+	}
+	m.stats.schemaCacheRefresh(source).Increment()
+	m.schemas.replaceNamespace(namespace, read, m.now())
+	log.Infon("Read the namespace's columns", logger.NewIntField("tables", int64(len(read))), logger.NewStringField("source", source))
+}
+
+// readTables reads the given tables' columns, prepareConcurrency at a time. Tables that don't exist, or can't be read,
+// are left out.
+func (m *ManagerV2) readTables(ctx context.Context, session warehouseSession, tables []string) map[string]whutils.ModelTableSchema {
+	var (
+		mu   sync.Mutex
+		read = make(map[string]whutils.ModelTableSchema, len(tables))
+		g    errgroup.Group
+	)
+	g.SetLimit(m.config.prepareConcurrency.Load())
+	for _, table := range tables {
+		g.Go(func() error {
+			schema, err := session.Columns(ctx, table)
+			if err != nil {
+				if !errors.Is(err, errTableNotFound) {
+					m.logger.Warnn("Failed to read a table's columns", logger.NewStringField("table", table), obskit.Error(err))
+				}
+				return nil
+			}
+			mu.Lock()
+			read[table] = schema
+			mu.Unlock()
+			return nil
+		})
+	}
+	_ = g.Wait() // the goroutines never fail: tables not read are read again by ensureSchema
+	return read
 }
 
 // createTable creates the table, and its schema if that is missing too.

@@ -20,32 +20,47 @@ func (ch *hpChannel) writesTo(database, schema string) bool {
 	return ch.ref.Database == database && ch.ref.Schema == schema
 }
 
-// channel returns the open channel for the table, opening it if needed.
+// channel returns the open channel for the table, opening it if needed, and records it in the pod state.
 // A new column is accepted on an open channel, so unlike the classic path, adding columns never reopens it.
 func (m *ManagerV2) channel(ctx context.Context, session warehouseSession, destConf *destConfig, table string, eventSchema whutils.ModelTableSchema) (*hpChannel, error) {
-	if ch, ok := m.state.channels[table]; ok && !ch.isBroken && ch.writesTo(destConf.Database, destConf.Namespace) {
-		return ch, nil
+	ch, err := m.tableChannel(ctx, session, destConf, table, eventSchema, m.state.channels[table])
+	m.recordChannel(table, ch, err)
+	return ch, err
+}
+
+// tableChannel returns the table's existing channel if it is still usable, or opens one. It doesn't record the
+// channel, so that tables can be prepared in parallel: see [ManagerV2.recordChannel].
+func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, destConf *destConfig, table string, eventSchema whutils.ModelTableSchema, existing *hpChannel) (*hpChannel, error) {
+	if existing != nil && !existing.isBroken && existing.writesTo(destConf.Database, destConf.Namespace) {
+		return existing, nil
 	}
 	ref := restapi.ChannelRef{PipeRef: restapi.DefaultPipe(destConf.Database, destConf.Namespace, table), Channel: m.channelName}
 	ch, err := m.openChannel(ctx, ref)
 	if isTableGone(err) {
 		// The table was dropped after its schema was cached: recreate it and try once more.
 		m.logger.Infon("Table missing on channel open, recreating it", logger.NewStringField("table", table), obskit.Error(err))
-		delete(m.schemas.cache, schemaKey(destConf.Namespace, table))
+		m.schemas.forget(schemaKey(destConf.Namespace, table))
 		if _, err := m.ensureSchema(ctx, session, destConf.Namespace, table, eventSchema); err != nil {
 			return nil, err
 		}
 		ch, err = m.openChannel(ctx, ref)
 	}
 	if err != nil {
-		delete(m.state.channels, table)
 		if isAuthError(err) {
 			return nil, fmt.Errorf("%w: %w", errAbort, err)
 		}
 		return nil, err
 	}
-	m.state.channels[table] = ch
 	return ch, nil
+}
+
+// recordChannel keeps the table's channel in the pod state, or forgets it if it couldn't be opened.
+func (m *ManagerV2) recordChannel(table string, ch *hpChannel, err error) {
+	if err != nil || ch == nil {
+		delete(m.state.channels, table)
+		return
+	}
+	m.state.channels[table] = ch
 }
 
 // openChannel opens (or reopens) a channel. Reopening discards the channel's uncommitted rows.

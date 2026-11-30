@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -51,6 +53,7 @@ func (u *uploadResult) add(res tableResult) {
 	u.out.ImportingJobIDs = append(u.out.ImportingJobIDs, res.importingJobs...)
 	if res.imported != nil {
 		u.importInfos = append(u.importInfos, res.imported)
+		u.setJobTable(res.importingJobs, res.imported.Table)
 	}
 	if res.discards != nil {
 		if u.discards == nil {
@@ -62,6 +65,21 @@ func (u *uploadResult) add(res tableResult) {
 	}
 	u.fail(res.failedJobs, res.failedReason)
 	u.abort(res.abortedJobs, res.abortReason)
+}
+
+// setJobTable records each importing job's table, which the batch router stores in the job's importing status, so that
+// GetUploadStats can map the job to its import without the job's payload.
+func (u *uploadResult) setJobTable(jobIDs []int64, table string) {
+	params, err := jsonrs.Marshal(jobImportingParameters{Table: table})
+	if err != nil || len(jobIDs) == 0 {
+		return // can't happen for a struct of one string; GetUploadStats falls back to the payload
+	}
+	if u.out.JobImportingParameters == nil {
+		u.out.JobImportingParameters = make(map[int64]json.RawMessage)
+	}
+	for _, jobID := range jobIDs {
+		u.out.JobImportingParameters[jobID] = params
+	}
 }
 
 // fail adds failed jobs, keeping the first reason.
@@ -100,7 +118,13 @@ func (u *uploadResult) output(destinationID string) (common.AsyncUploadOutput, e
 	return u.out, nil
 }
 
-// Upload sends the batch to Snowflake, one channel per table, and returns the jobs to poll.
+// Upload sends the batch to Snowflake, one channel per table, and returns the jobs to poll:
+//  1. The namespace's columns are read at once, when the cache is cold or expired.
+//  2. Tables are prepared in parallel, prepareConcurrency at a time: missing tables and columns are created, discards
+//     detected, channels opened. The schema cache and SQL session are locked; channels are recorded afterwards.
+//  3. Channels are recorded, and every table's discards are sent together, in one stream of appends on the one
+//     discards channel, before any rows.
+//  4. Rows are appended in parallel, uploadConcurrency tables at a time, each table on its own channel.
 func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestinationStruct) common.AsyncUploadOutput {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
@@ -118,7 +142,7 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 		m.logger.Warnn("Failed to create snowflake client", obskit.Error(err))
 		return m.abortJobs(asyncDest, err.Error())
 	}
-	events, err := m.base.eventsFromFile(asyncDest.FileName, asyncDest.Count)
+	events, err := m.base.readEvents(asyncDest.FileName, asyncDest.Count, wholeFileLines)
 	if err != nil {
 		return m.abortJobs(asyncDest, fmt.Errorf("reading events from file: %w", err).Error())
 	}
@@ -126,15 +150,35 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 	session := m.newSession(&destConf)
 	defer session.Close(ctx)
 
-	maxInsertRequestSizeBytes := m.base.config.maxInsertRequestSizeBytes.Load()
-	infos, overflowed, oversized := tablesToSend(events, maxInsertRequestSizeBytes)
+	infos := tablesToSend(events)
+	m.readNamespace(ctx, session, destConf.Namespace, append(lo.Map(infos, func(info *uploadInfo, _ int) string { return info.tableName }), discardsTable()))
 
-	var result uploadResult
-	for _, info := range infos {
-		result.add(m.sendTable(ctx, session, &destConf, info))
+	var (
+		result uploadResult
+		sends  []*tableSend
+	)
+	var ready []*preparedTable
+	for _, prep := range m.prepareTables(ctx, session, &destConf, infos) {
+		if prep.ch != nil || prep.chErr != nil {
+			m.recordChannel(prep.info.tableName, prep.ch, prep.chErr)
+		}
+		if prep.failed != nil {
+			result.add(*prep.failed)
+			continue
+		}
+		ready = append(ready, prep)
 	}
-	result.fail(jobIDsOf(overflowed), fmt.Sprintf("some events were not uploaded because they exceeded the max insert request size: %d bytes", maxInsertRequestSizeBytes))
-	result.abort(jobIDsOf(oversized), fmt.Sprintf("some events were aborted because they exceeded the max insert request size: %d bytes", maxInsertRequestSizeBytes))
+	ready = m.sendAllDiscards(ctx, session, &destConf, ready, &result)
+	for _, prep := range ready {
+		m.countDuplicates(prep.log, prep.ch, prep.info)
+		sends = append(sends, &tableSend{info: prep.info, ch: prep.ch, log: prep.log})
+	}
+	for _, sent := range m.sendRows(ctx, sends) {
+		if sent.reopened != nil {
+			m.state.channels[sent.table] = sent.reopened
+		}
+		result.add(sent.tableResult)
+	}
 
 	out, err := result.output(asyncDest.Destination.ID)
 	if err != nil {
@@ -151,17 +195,27 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 	return out
 }
 
-// tablesToSend groups the events by table, in job ID order, and splits off those exceeding the max insert request size
-// (see [splitEventsExceedingMaxInsertRequestSize]). Events are sorted before splitting, so that the jobs left for a
-// retry come after the ones sent. Tables come in ascending latest job ID, so that offsets on the shared discards
-// channel only grow.
-func tablesToSend(events []*event, maxInsertRequestSizeBytes int64) (infos []*uploadInfo, overflowed, oversized []*event) {
+// wholeFileLines lets the batch file's lines be as long as the file itself. Unlike the classic path, whose per-line
+// limit (SnowpipeStreaming.maxBufferCapacity) fails the whole batch, a single large event never stops the others: an
+// event too large for any request is aborted alone when its table is sent.
+func wholeFileLines(file *os.File) (int, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return int(info.Size()) + 1, nil
+}
+
+// tablesToSend groups the events by table, in job ID order, so that each append's offsets are its first and last job
+// ID. Each table is sent whole, however large, across as many appends as it needs: unlike the classic path, whose single
+// insert per table is capped at SnowpipeStreaming.maxInsertRequestSizeBytes, nothing waits for the next batch. Tables
+// come in ascending latest job ID, so that uploads are deterministic.
+func tablesToSend(events []*event) []*uploadInfo {
 	grouped := lo.GroupBy(events, func(e *event) string { return e.Message.Metadata.Table })
 	for _, tableEvents := range grouped {
 		slices.SortStableFunc(tableEvents, func(a, b *event) int { return cmp.Compare(a.Metadata.JobID, b.Metadata.JobID) })
 	}
-	included, overflowed, oversized := splitEventsExceedingMaxInsertRequestSize(grouped, maxInsertRequestSizeBytes)
-	infos = lo.MapToSlice(included, func(table string, tableEvents []*event) *uploadInfo {
+	infos := lo.MapToSlice(grouped, func(table string, tableEvents []*event) *uploadInfo {
 		return &uploadInfo{
 			tableName:    table,
 			events:       tableEvents,
@@ -171,53 +225,124 @@ func tablesToSend(events []*event, maxInsertRequestSizeBytes int64) (infos []*up
 		}
 	})
 	slices.SortFunc(infos, func(a, b *uploadInfo) int { return cmp.Compare(a.latestJobID, b.latestJobID) })
-	return infos, overflowed, oversized
+	return infos
 }
 
-// sendTable sends one table's events: it makes sure the table has all their columns, prepares their values, sends
-// their discards, then appends their rows to the table's channel.
-func (m *ManagerV2) sendTable(ctx context.Context, session warehouseSession, destConf *destConfig, info *uploadInfo) tableResult {
-	log := m.logger.Withn(
+// tableSend is a table whose rows are ready to be appended to its channel.
+type tableSend struct {
+	info *uploadInfo
+	ch   *hpChannel
+	log  logger.Logger
+}
+
+// sentRows is the outcome of appending one table's rows, and the channel reopened along the way, if any.
+type sentRows struct {
+	tableResult
+	table    string
+	reopened *hpChannel
+}
+
+// preparedTable is a table whose schema, discards and channel were prepared, or the reason it can't be sent.
+type preparedTable struct {
+	info     *uploadInfo
+	log      logger.Logger
+	discards []discardInfo
+	existing *hpChannel // the channel the table had before preparing, to tell whether it changed
+	ch       *hpChannel
+	chErr    error // opening the channel failed: it is forgotten
+	failed   *tableResult
+}
+
+// prepareTables prepares the tables in parallel, prepareConcurrency at a time, and returns them in their order.
+// Each only reads the pod's channels; Upload records them afterwards with [ManagerV2.recordChannel].
+func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession, destConf *destConfig, infos []*uploadInfo) []*preparedTable {
+	prepared := make([]*preparedTable, len(infos))
+	for i, info := range infos {
+		prepared[i] = &preparedTable{info: info, existing: m.state.channels[info.tableName]}
+	}
+	var g errgroup.Group
+	g.SetLimit(m.config.prepareConcurrency.Load())
+	for _, prep := range prepared {
+		g.Go(func() error {
+			m.prepareTable(ctx, session, destConf, prep)
+			return nil
+		})
+	}
+	_ = g.Wait() // the goroutines never fail: every outcome is in prepared
+	return prepared
+}
+
+// prepareTable makes sure the table has all the events' columns, detects their discards and opens the table's channel.
+func (m *ManagerV2) prepareTable(ctx context.Context, session warehouseSession, destConf *destConfig, prep *preparedTable) {
+	info := prep.info
+	prep.log = m.logger.Withn(
 		append([]logger.Field{
 			logger.NewStringField("table", info.tableName),
 			logger.NewIntField("events", int64(len(info.events))),
 		}, jobIDRangeFields(info.jobIDs)...)...,
 	)
-
 	schema, err := m.ensureSchema(ctx, session, destConf.Namespace, info.tableName, info.eventsSchema)
 	if err != nil {
-		return failedTable(log, info, fmt.Errorf("preparing table %s: %w", info.tableName, err))
+		res := failedTable(prep.log, info, fmt.Errorf("preparing table %s: %w", info.tableName, err))
+		prep.failed = &res
+		return
 	}
-
-	// Discards are sent before the table's rows, as on the classic path: if the rows then fail, the retry
-	// duplicates discards rather than rows.
-	var discardsImport *importInfo
-	if discards := m.prepareEvents(info, schema); len(discards) > 0 {
-		imported, sent, err := m.sendDiscards(ctx, session, destConf, discards, info.latestJobID)
-		if err != nil {
-			return failedTable(log, info, fmt.Errorf("sending discards for %s: %w", info.tableName, err))
-		}
-		if sent {
-			discardsImport = imported
-		}
+	prep.discards = m.prepareEvents(info, schema)
+	prep.ch, prep.chErr = m.tableChannel(ctx, session, destConf, info.tableName, info.eventsSchema, prep.existing)
+	if prep.chErr != nil {
+		res := failedTable(prep.log, info, prep.chErr) // the error names the table's pipe
+		prep.failed = &res
 	}
+}
 
-	ch, err := m.channel(ctx, session, destConf, info.tableName, info.eventsSchema)
+// sendAllDiscards sends every prepared table's discards together, before any rows: as on the classic path, if rows
+// then fail, the retry duplicates discards rather than rows. The discards were detected in parallel while preparing;
+// they share one discards channel, whose appends go one at a time, so one stream for all tables is the fastest way to
+// send them. If it fails, the tables that had discards fail; the others are returned, ready to send.
+func (m *ManagerV2) sendAllDiscards(ctx context.Context, session warehouseSession, destConf *destConfig, prepared []*preparedTable, result *uploadResult) []*preparedTable {
+	var discards []discardInfo
+	for _, prep := range prepared {
+		discards = append(discards, prep.discards...)
+	}
+	if len(discards) == 0 {
+		return prepared
+	}
+	imported, sent, err := m.sendDiscards(ctx, session, destConf, discards)
 	if err != nil {
-		res := failedTable(log, info, err) // the error names the table's pipe
-		res.discards = discardsImport
-		return res
+		return lo.Filter(prepared, func(prep *preparedTable, _ int) bool {
+			if len(prep.discards) == 0 {
+				return true
+			}
+			result.add(failedTable(prep.log, prep.info, fmt.Errorf("sending discards for %s: %w", prep.info.tableName, err)))
+			return false
+		})
 	}
-	m.countDuplicates(log, ch, info)
+	if sent {
+		result.add(tableResult{discards: imported})
+	}
+	return prepared
+}
 
-	rows, rowJobIDs, unmarshalable, marshalErr := marshalRows(info.events)
-	res := m.appendRows(ctx, ch, info.tableName, rows, rowJobIDs, log)
-	res.discards = discardsImport
-	if len(unmarshalable) > 0 {
-		res.abort(unmarshalable, fmt.Sprintf("marshalling event: %v", marshalErr))
+// sendRows appends each table's rows to its channel, up to uploadConcurrency tables at a time, and returns their
+// outcomes in the tables' order. Each table only touches its own channel, so nothing is shared between them.
+func (m *ManagerV2) sendRows(ctx context.Context, sends []*tableSend) []sentRows {
+	results := make([]sentRows, len(sends))
+	var g errgroup.Group
+	g.SetLimit(m.config.uploadConcurrency.Load())
+	for i, send := range sends {
+		g.Go(func() error {
+			rows, rowJobIDs, unmarshalable, marshalErr := marshalRows(send.info.events)
+			res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, rows, rowJobIDs, send.log)
+			if len(unmarshalable) > 0 {
+				res.abort(unmarshalable, fmt.Sprintf("marshalling event: %v", marshalErr))
+			}
+			send.log.Infon("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
+			results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
+			return nil
+		})
 	}
-	log.Infon("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
-	return res
+	_ = g.Wait() // the goroutines never fail: every outcome is in results
+	return results
 }
 
 // failedTable fails all of a table's jobs, or aborts them if retrying can't help.
@@ -259,13 +384,12 @@ func marshalRows(events []*event) (rows [][]byte, jobIDs, unmarshalable []int64,
 
 // appendRows chunks the rows and appends the chunks in order, each chunk's end offset being its last job ID.
 // Rows too large for any request are aborted. If an append fails, [ManagerV2.settleFailedAppend] decides which
-// chunks stay importing.
-func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string, rows [][]byte, jobIDs []int64, log logger.Logger) tableResult {
-	var res tableResult
+// chunks stay importing, and the reopened channel is returned for the caller to record.
+func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string, rows [][]byte, jobIDs []int64, log logger.Logger) (res tableResult, reopened *hpChannel) {
 	chunks, oversized := restapi.NewChunker(m.config.maxChunkRawBytes.Load()).Chunk(rows)
 	if len(oversized) > 0 {
 		res.abort(lo.Map(oversized, func(i, _ int) int64 { return jobIDs[i] }),
-			"some events were aborted because they exceed the 4 MiB request limit even when compressed")
+			"some events were aborted because they exceed the 4 MB request limit even when compressed")
 	}
 	for i, chunk := range chunks {
 		if err := m.appendChunk(ctx, ch, chunk.Body, jobIDs[chunk.First], jobIDs[chunk.Last]); err != nil {
@@ -274,7 +398,7 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 				logger.NewIntField("chunks", int64(len(chunks))),
 				obskit.Error(err),
 			)
-			res.importingJobs, res.failedJobs = m.settleFailedAppend(ctx, ch, table, chunks, i, jobIDs, log)
+			res.importingJobs, res.failedJobs, reopened = m.settleFailedAppend(ctx, ch, chunks, i, jobIDs, log)
 			res.failedReason = err.Error()
 			break
 		}
@@ -283,7 +407,7 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 	if n := len(res.importingJobs); n > 0 {
 		res.imported = newImportInfo(ch, table, res.importingJobs[0], res.importingJobs[n-1], n)
 	}
-	return res
+	return res, reopened
 }
 
 // settleFailedAppend decides the outcome of every chunk once the chunk at index failed did.
@@ -297,15 +421,14 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 // committed offset moved during this upload to its end offset, or to that of a later chunk sent before the failure.
 // Comparing offsets for equality rather than order also holds when job IDs are below the channel's earlier committed
 // offset, e.g. after a partition migration. When it can't tell, it fails the chunk: a retry may duplicate a row, but
-// never loses one.
-func (m *ManagerV2) settleFailedAppend(ctx context.Context, ch *hpChannel, table string, chunks []restapi.Chunk, failed int, jobIDs []int64, log logger.Logger) (importing, failedJobs []int64) {
+// never loses one. The reopened channel is returned rather than recorded, as tables are sent in parallel.
+func (m *ManagerV2) settleFailedAppend(ctx context.Context, ch *hpChannel, chunks []restapi.Chunk, failed int, jobIDs []int64, log logger.Logger) (importing, failedJobs []int64, reopened *hpChannel) {
 	reopened, err := m.openChannel(ctx, ch.ref)
 	if err != nil {
 		log.Warnn("Failed to reopen channel after a failed append", obskit.Error(err))
 		ch.isBroken = true
-		return chunkJobIDs(chunks[:failed], jobIDs), chunkJobIDs(chunks[failed:], jobIDs)
+		return chunkJobIDs(chunks[:failed], jobIDs), chunkJobIDs(chunks[failed:], jobIDs), nil
 	}
-	m.state.channels[table] = reopened
 
 	landed := -1 // index of the last chunk known to have landed
 	if committed := reopened.committedOffset; committed != ch.committedOffset {
@@ -316,7 +439,7 @@ func (m *ManagerV2) settleFailedAppend(ctx context.Context, ch *hpChannel, table
 			}
 		}
 	}
-	return chunkJobIDs(chunks[:landed+1], jobIDs), chunkJobIDs(chunks[landed+1:], jobIDs)
+	return chunkJobIDs(chunks[:landed+1], jobIDs), chunkJobIDs(chunks[landed+1:], jobIDs), reopened
 }
 
 // chunkRows returns the job IDs of the rows in the chunk.
@@ -347,9 +470,13 @@ func chunkJobIDs(chunks []restapi.Chunk, jobIDs []int64) []int64 {
 	return ids
 }
 
-// sendDiscards sends the discarded values of one table to the discards table, with that table's latest job ID as offset.
-// sent is false when every discard was too large to send: nothing was appended, so there is no import to poll.
-func (m *ManagerV2) sendDiscards(ctx context.Context, session warehouseSession, destConf *destConfig, discards []discardInfo, offset int64) (imported *importInfo, sent bool, err error) {
+// sendDiscards sends discarded values to the discards table, as one stream of appends on the discards channel.
+//
+// Discards aren't jobs: batchrouter maps imports back to jobs by table, and no job belongs to the discards table, so
+// a discards import only tells Poll when the discards are committed. Its offsets are therefore the discards channel's
+// own sequence, one per append, rather than job IDs. sent is false when every discard was too large to send: nothing
+// was appended, so there is no import to poll.
+func (m *ManagerV2) sendDiscards(ctx context.Context, session warehouseSession, destConf *destConfig, discards []discardInfo) (imported *importInfo, sent bool, err error) {
 	table := discardsTable()
 	if _, err := m.ensureSchema(ctx, session, destConf.Namespace, table, discardsSchema()); err != nil {
 		return nil, false, fmt.Errorf("preparing discards table: %w", err)
@@ -358,10 +485,6 @@ func (m *ManagerV2) sendDiscards(ctx context.Context, session warehouseSession, 
 	if err != nil {
 		return nil, false, fmt.Errorf("opening discards channel: %w", err)
 	}
-	// Every table's discards share this channel, and a retried batch can carry job IDs below ones already sent.
-	// The offset must still grow, or poll would see an earlier, higher offset as this import's commit.
-	offset = max(offset, lastOffset(ch)+1)
-
 	rows := make([][]byte, 0, len(discards))
 	for _, row := range discardRowsHP(discards) {
 		b, err := jsonrs.Marshal(row)
@@ -374,18 +497,24 @@ func (m *ManagerV2) sendDiscards(ctx context.Context, session warehouseSession, 
 	if len(oversizedRows) > 0 {
 		m.logger.Warnn("Dropping discards too large to send", logger.NewIntField("count", int64(len(oversizedRows))))
 	}
-	for _, chunk := range chunks {
+	first, last := int64(0), int64(0)
+	for i, chunk := range chunks {
+		offset := max(lastOffset(ch)+1, 1) // the channel's next offset: every append gets its own
 		if err := m.appendChunk(ctx, ch, chunk.Body, offset, offset); err != nil {
 			ch.isBroken = true
 			return nil, false, err
 		}
+		if i == 0 {
+			first = offset
+		}
+		last = offset
 	}
 	count := len(discards) - len(oversizedRows)
 	if count == 0 {
 		return nil, false, nil
 	}
 	m.stats.discards.Count(count)
-	return newImportInfo(ch, table, offset, offset, count), true, nil
+	return newImportInfo(ch, table, first, last, count), true, nil
 }
 
 // countDuplicates reports events that are likely duplicates, without dropping them: job IDs repeated in the batch,

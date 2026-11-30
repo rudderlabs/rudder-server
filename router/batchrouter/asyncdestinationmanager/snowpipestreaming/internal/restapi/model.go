@@ -15,6 +15,9 @@ const (
 	CodePipeDoesNotExist       = "ERR_PIPE_DOES_NOT_EXIST_OR_NOT_AUTHORIZED" // the table was dropped or replaced
 	CodeStaleContinuationToken = "STALE_CONTINUATION_TOKEN_SEQUENCER"
 	CodeRequestBodyTooLarge    = "REQUEST_BODY_TOO_LARGE"
+	// CodeOpenChannelInProgress answers an open while an earlier open of the same channel is still running, e.g. one
+	// whose response was lost. Snowflake asks for it to be retried.
+	CodeOpenChannelInProgress = "ERR_OPEN_CHANNEL_IN_PROGRESS"
 )
 
 // ChannelStatusSuccess is the status code of a healthy channel.
@@ -22,7 +25,7 @@ const ChannelStatusSuccess = "SUCCESS"
 
 const (
 	defaultPipeSuffix                 = "-STREAMING"
-	maxRequestBodyBytes               = 4 * 1024 * 1024 // 4 MiB, compressed: larger bodies are rejected with 413
+	maxRequestBodyBytes               = 4_000_000 // 4 MB after compression, Snowflake's limit for an append body
 	contentTypeNDJSON                 = "application/x-ndjson"
 	contentTypeJSON                   = "application/json"
 	headerSnowflakeAuthorizationToken = "X-Snowflake-Authorization-Token-Type"
@@ -73,7 +76,7 @@ type (
 		ContinuationToken string
 		StartOffsetToken  string
 		EndOffsetToken    string
-		// Body is zstd-compressed NDJSON, at most 4 MiB. See [Chunker].
+		// Body is zstd-compressed NDJSON, at most 4 MB. See [Chunker].
 		Body []byte
 	}
 
@@ -114,6 +117,8 @@ type APIError struct {
 	StatusCode int
 	Code       string
 	Message    string
+	// unstructured is set when the body has neither a code nor a message, so it didn't come from the streaming API.
+	unstructured bool
 }
 
 func (e *APIError) Error() string {
@@ -132,7 +137,9 @@ func (e *APIError) retryable() bool {
 		e.StatusCode == 499, // client closed request, as reported by Snowflake's proxy
 		e.StatusCode >= http.StatusInternalServerError:
 		return true
-	case e.StatusCode == http.StatusNotFound && e.Code == "":
+	case e.StatusCode == http.StatusNotFound && e.unstructured:
+		return true // not an answer from the streaming API, e.g. a proxy's HTML page
+	case e.Code == CodeOpenChannelInProgress:
 		return true
 	}
 	return false
@@ -145,13 +152,14 @@ func HasCode(err error, code string) bool {
 }
 
 func newAPIError(statusCode int, body []byte) *APIError {
-	apiErr := &APIError{StatusCode: statusCode, Message: string(body)}
+	apiErr := &APIError{StatusCode: statusCode, Message: string(body), unstructured: true}
 	var parsed struct {
 		Code      string `json:"code"`
 		ErrorCode string `json:"error_code"`
 		Message   string `json:"message"`
 	}
 	if jsonrs.Unmarshal(body, &parsed) == nil {
+		apiErr.unstructured = parsed.Code == "" && parsed.ErrorCode == "" && parsed.Message == ""
 		apiErr.Code = parsed.Code
 		if apiErr.Code == "" {
 			apiErr.Code = parsed.ErrorCode

@@ -27,7 +27,7 @@ type Chunk struct {
 	Last  int
 }
 
-// Chunker splits rows into request bodies that stay under the 4 MiB compressed limit, at row boundaries and in order.
+// Chunker splits rows into request bodies that stay under the 4 MB compressed limit, at row boundaries and in order.
 type Chunker struct {
 	// maxRawBytes bounds the uncompressed size of a chunk before compressing it.
 	// Chunks that still compress above the request limit are halved until they fit.

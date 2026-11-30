@@ -28,6 +28,8 @@ type hpStats struct {
 	requestBodySize            stats.Histogram
 	// rowErrors counts rows Snowflake skipped: the only signal that it rejected rows.
 	rowErrors stats.Counter
+	// abortedOnRejection counts jobs aborted because Snowflake rejected rows of their import.
+	abortedOnRejection stats.Counter
 	// schemaCacheMissOnSend must stay at zero: non-zero means a batch had columns the table still lacked.
 	schemaCacheMissOnSend stats.Counter
 }
@@ -56,6 +58,7 @@ func newHPStats(factory stats.Stats, destination *backendconfig.DestinationT) hp
 	s.duplicateEventsDueToOffset = factory.NewTaggedStat("snowpipe_streaming_duplicate_events", stats.CountType, s.with(stats.Tags{"reason": "offset"}))
 	s.requestBodySize = factory.NewTaggedStat("snowpipe_streaming_request_body_size", stats.HistogramType, s.with(stats.Tags{"api": "append_rows"}))
 	s.rowErrors = factory.NewTaggedStat("snowpipe_streaming_row_errors", stats.CountType, s.tags)
+	s.abortedOnRejection = factory.NewTaggedStat("snowpipe_streaming_aborted_on_rejection", stats.CountType, s.tags)
 	s.schemaCacheMissOnSend = factory.NewTaggedStat("snowpipe_streaming_schema_cache_miss_on_send", stats.CountType, s.tags)
 	return s
 }
@@ -64,7 +67,8 @@ func (s *hpStats) with(extra stats.Tags) stats.Tags {
 	return lo.Assign(s.tags, extra)
 }
 
-// schemaCacheRefresh counts schema reads, by what triggered them: a cold cache, an expired entry or an unknown column.
+// schemaCacheRefresh counts schema reads, by what triggered them: a namespace read (SHOW COLUMNS IN SCHEMA, SHOW COLUMNS
+// IN TABLE per table once it reached its row limit, or a failure), and per table a cold cache, an expired entry or an unknown column.
 func (s *hpStats) schemaCacheRefresh(trigger string) stats.Counter {
 	return s.factory.NewTaggedStat("snowpipe_streaming_schema_cache_refresh", stats.CountType, s.with(stats.Tags{"trigger": trigger}))
 }

@@ -87,7 +87,6 @@ func runHPIntegration(t *testing.T, credsKey string, full bool) {
 	conf := config.New()
 	conf.Set("INSTANCE_ID", "hp-it-0")
 	conf.Set("SnowpipeStreaming.maxBufferCapacity", 64*1024*1024)
-	conf.Set("SnowpipeStreaming.maxInsertRequestSizeBytes", 64*1024*1024)
 	// Short, so that imports Snowflake never commits (e.g. right after a table is recreated) are recovered within a test.
 	conf.Set("SnowpipeStreaming.stuckPipelineThresholdInMinutes", 1)
 	live := &hpLive{t: t, ctx: ctx, conf: conf, destination: &destination, namespace: namespace, db: sm.DB.DB}
@@ -179,15 +178,18 @@ func runHPIntegration(t *testing.T, credsKey string, full bool) {
 		require.Equal(t, 5, live.int(`SELECT COUNT(*) FROM %s WHERE ID IN ('id-20','id-21','id-22','id-23','id-25')`, "TRACKS"))
 	})
 
-	t.Run("rows Snowflake rejects are counted, and don't fail the import", func(t *testing.T) {
+	t.Run("rows Snowflake rejects abort the import's jobs, while the other rows still land", func(t *testing.T) {
 		e := liveTrack(30, "g")
 		e.columns["AMOUNT"] = "int"
 		e.data["AMOUNT"] = "not-a-number" // same declared type as the column, so no discard: Snowflake skips the row
 		file, jobIDs := writeBatch(t, e, liveTrack(31, "h"))
 		out := m.Upload(ctx, live.asyncDest(file, jobIDs))
 		importID, _ := importIDOf(t, out)
-		res := live.pollUntilDone(m, importID, false)
-		require.False(t, res.HasFailed)
+		res := live.pollUntilDone(m, importID, true)
+		require.True(t, res.HasFailed, "reported, so that the batch router asks for the jobs' outcome")
+		outcome := uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
+		require.ElementsMatch(t, jobIDs, outcome.Metadata.AbortedKeys, "aborted, not retried: a retry would duplicate id-31")
+		require.Contains(t, outcome.Metadata.AbortedReasons[30], "Snowflake rejected 1 rows")
 		require.Equal(t, 0, live.int(`SELECT COUNT(*) FROM %s WHERE ID = 'id-30'`, "TRACKS"))
 		require.Equal(t, 1, live.int(`SELECT COUNT(*) FROM %s WHERE ID = 'id-31'`, "TRACKS"))
 		require.Eventually(t, func() bool {
@@ -254,7 +256,7 @@ func runHPIntegration(t *testing.T, credsKey string, full bool) {
 			_, err := live.db.ExecContext(ctx, fmt.Sprintf(tc.ddl, fmt.Sprintf("%q.%q", namespace, "PAGES")))
 			require.NoError(t, err)
 			if strings.Contains(tc.ddl, "DROP COLUMN") {
-				live.clockOffset.Store(int64(time.Hour)) // the schema cache expires
+				live.clockOffset.Store(int64(13 * time.Hour)) // the schema cache expires
 				defer live.clockOffset.Store(0)
 			}
 

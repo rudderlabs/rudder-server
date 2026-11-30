@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
@@ -125,8 +126,8 @@ func New(conf Config, opts ...Opt) (*Client, error) {
 		RetryWaitMax: c.maxWait,
 		RetryMax:     c.maxRetries,
 		CheckRetry:   c.checkRetry,
-		Backoff:      retryablehttp.DefaultBackoff, // exponential, honouring Retry-After on 429 and 503
-		PrepareRetry: c.authorize,                  // a retry after a 401 carries the refreshed token
+		Backoff:      jitteredBackoff, // exponential with jitter, honouring Retry-After on 429 and 503
+		PrepareRetry: c.authorize,     // a retry after a 401 carries the refreshed token
 		ErrorHandler: retryablehttp.PassthroughErrorHandler,
 	}
 	fingerprint, err := publicKeyFingerprint(conf.PrivateKey)
@@ -327,6 +328,16 @@ func retryableResponse(resp *http.Response) bool {
 	body, err := io.ReadAll(resp.Body)
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	return err != nil || newAPIError(resp.StatusCode, body).retryable()
+}
+
+// jitteredBackoff is retryablehttp's exponential backoff, which honours Retry-After, plus up to half of it again at
+// random, as Snowflake asks, so that clients retrying after the same failure don't retry in step.
+func jitteredBackoff(minWait, maxWait time.Duration, attempt int, resp *http.Response) time.Duration {
+	wait := retryablehttp.DefaultBackoff(minWait, maxWait, attempt, resp)
+	if wait <= 1 {
+		return wait
+	}
+	return wait + rand.N(wait/2+1) //nolint:gosec // jitter, not security
 }
 
 // host returns the account's ingest host, discovering it on first use.
