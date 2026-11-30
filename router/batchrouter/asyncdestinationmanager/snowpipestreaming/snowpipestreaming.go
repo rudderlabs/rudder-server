@@ -377,6 +377,12 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 }
 
 func (m *Manager) eventsFromFile(fileName string, eventsCount int) ([]*event, error) {
+	return m.readEvents(fileName, eventsCount, func(*os.File) (int, error) { return int(m.config.maxBufferCapacity.Load()), nil })
+}
+
+// readEvents reads the batch file's events, one per line. maxLineBytes gives the longest line it can read: a longer one
+// fails the whole read.
+func (m *Manager) readEvents(fileName string, eventsCount int, maxLineBytes func(*os.File) (int, error)) ([]*event, error) {
 	file, err := os.Open(fileName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file %s: %w", fileName, err)
@@ -384,12 +390,16 @@ func (m *Manager) eventsFromFile(fileName string, eventsCount int) ([]*event, er
 	defer func() {
 		_ = file.Close()
 	}()
+	maxLine, err := maxLineBytes(file)
+	if err != nil {
+		return nil, fmt.Errorf("sizing lines of file %s: %w", fileName, err)
+	}
 
 	events := make([]*event, 0, eventsCount)
 
 	formattedTS := m.Now().Format(misc.RFC3339Milli)
 	scanner := bufio.NewScanner(file)
-	scanner.Buffer(nil, int(m.config.maxBufferCapacity.Load()))
+	scanner.Buffer(nil, maxLine)
 
 	for scanner.Scan() {
 		line := scanner.Bytes()

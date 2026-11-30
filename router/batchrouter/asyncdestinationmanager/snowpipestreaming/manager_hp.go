@@ -43,6 +43,12 @@ type (
 		committedOffset string
 		// rowsErrorBaseline is the channel's cumulative rows_error_count when it was opened or last polled.
 		rowsErrorBaseline int64
+		// rejectedRows counts the rows Snowflake rejected since the channel's last import was settled, with the end
+		// offset of the last append that had errors and Snowflake's message. Errors can show up on a poll before the
+		// import commits, so they are kept until it settles.
+		rejectedRows       int64
+		lastRejectedOffset string
+		lastRejectMessage  string
 		// isBroken is set when an append failed: the channel is reopened before its next append.
 		isBroken bool
 	}
@@ -56,7 +62,7 @@ type (
 	//
 	// Compared to the classic [Manager], it owns the table schema (HP doesn't return it), validates and creates columns
 	// before sending (HP silently drops unknown fields), sends JSON values natively, and treats an empty committed offset
-	// as "nothing committed yet". Offsets are job IDs: rows are sent in job ID order, split in chunks of at most 4 MiB
+	// as "nothing committed yet". Offsets are job IDs: rows are sent in job ID order, split in chunks of at most 4 MB
 	// compressed, each chunk's end offset being its last job ID.
 	ManagerV2 struct {
 		base         *Manager // shared helpers: reading the batch file, discards, abort and fail outputs
@@ -82,15 +88,17 @@ type (
 		pollingStartTime time.Time
 
 		config struct {
-			schemaCacheTTL    config.ValueLoader[time.Duration] // cached table schemas are read again after this long
-			maxChunkRawBytes  config.ValueLoader[int]           // uncompressed bytes compressed per chunk attempt
-			pollConcurrency   config.ValueLoader[int]           // concurrent bulk channel status calls per poll
-			maxRetries        int                               // retries of a retryable REST call
-			retryWaitMin      time.Duration                     // minimum backoff between retries
-			retryWaitMax      time.Duration                     // maximum backoff between retries
-			timeout           time.Duration                     // timeout of a single REST call
-			maxConnsPerHost   int                               // HTTP connections per Snowflake host
-			stuckPipelineTime config.ValueLoader[time.Duration] // polling longer than this fails the in-progress imports
+			schemaCacheTTL     config.ValueLoader[time.Duration] // cached table schemas are read again after this long
+			maxChunkRawBytes   config.ValueLoader[int]           // uncompressed bytes compressed per chunk attempt
+			pollConcurrency    config.ValueLoader[int]           // concurrent bulk channel status calls per poll
+			uploadConcurrency  config.ValueLoader[int]           // tables whose rows are appended at the same time per upload
+			prepareConcurrency config.ValueLoader[int]           // tables prepared (schema, channel) at the same time per upload
+			maxRetries         int                               // retries of a retryable REST call
+			retryWaitMin       time.Duration                     // minimum backoff between retries
+			retryWaitMax       time.Duration                     // maximum backoff between retries
+			timeout            time.Duration                     // timeout of a single REST call
+			maxConnsPerHost    int                               // HTTP connections per Snowflake host
+			stuckPipelineTime  config.ValueLoader[time.Duration] // polling longer than this fails the in-progress imports
 		}
 
 		stats hpStats
@@ -147,17 +155,19 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 		now:          timeutil.Now,
 		channelName:  destination.ID + "-" + base.config.instanceID,
 		state:        processHPStates.get(destination.ID),
-		schemas:      hpSchemas{cache: make(map[string]cachedSchema)},
+		schemas:      hpSchemas{cache: make(map[string]cachedSchema), namespaces: make(map[string]time.Time)},
 		polled:       make(map[string]*importInfo),
 	}
-	m.config.schemaCacheTTL = conf.GetReloadableDurationVar(30, time.Minute, "SnowpipeStreaming.HP.schemaCacheTTL")
+	m.config.schemaCacheTTL = conf.GetReloadableDurationVar(720, time.Minute, "SnowpipeStreaming.HP.schemaCacheTTL")
 	m.config.maxChunkRawBytes = conf.GetReloadableIntVar(16, int(bytesize.MB), "SnowpipeStreaming.HP.maxChunkRawBytesInMB")
 	m.config.pollConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.pollConcurrency")
+	m.config.uploadConcurrency = conf.GetReloadableIntVar(8, 1, "SnowpipeStreaming.HP.uploadConcurrency")
+	m.config.prepareConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.prepareConcurrency")
 	m.config.maxRetries = conf.GetIntVar(5, 1, "SnowpipeStreaming.HP.retryMax")
 	m.config.retryWaitMin = conf.GetDurationVar(100, time.Millisecond, "SnowpipeStreaming.HP.retryWaitMin")
 	m.config.retryWaitMax = conf.GetDurationVar(10, time.Second, "SnowpipeStreaming.HP.retryWaitMax")
 	m.config.timeout = conf.GetDurationVar(60, time.Second, "SnowpipeStreaming.HP.timeout")
-	m.config.maxConnsPerHost = conf.GetIntVar(10, 1, "SnowpipeStreaming.HP.maxHTTPConnections")
+	m.config.maxConnsPerHost = conf.GetIntVar(16, 1, "SnowpipeStreaming.HP.maxHTTPConnections")
 	m.config.stuckPipelineTime = base.config.stuckPipelineThreshold
 	m.stats = newHPStats(statsFactory, destination)
 	m.newAPI = m.newRESTClient

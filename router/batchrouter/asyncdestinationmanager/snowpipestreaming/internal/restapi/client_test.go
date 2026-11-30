@@ -20,6 +20,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/hashicorp/go-retryablehttp"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"github.com/youmark/pkcs8"
@@ -303,7 +304,7 @@ func TestClient(t *testing.T) {
 		require.Equal(t, 2, f.tokensIssued)
 	})
 
-	t.Run("bodies above 4 MiB are refused before sending", func(t *testing.T) {
+	t.Run("bodies above 4 MB are refused before sending", func(t *testing.T) {
 		key := newTestKey(t)
 		f := newFakeSnowflake(t, &key.PublicKey)
 		c := newTestClient(t, f, key)
@@ -415,4 +416,44 @@ func decompress(t *testing.T, body []byte) []byte {
 	out, err := dec.DecodeAll(body, nil)
 	require.NoError(t, err)
 	return out
+}
+
+// TestErrorHandlingFollowsSnowflakeDocs pins the retry rules of Snowflake's high-performance error-handling page.
+func TestErrorHandlingFollowsSnowflakeDocs(t *testing.T) {
+	retryable := func(status int, body string) bool { return newAPIError(status, []byte(body)).retryable() }
+
+	t.Run("5xx, 429, 408 and 499 are retried", func(t *testing.T) {
+		for _, status := range []int{500, 502, 503, 429, 408, 499} {
+			require.True(t, retryable(status, `{"code":"X","message":"m"}`), status)
+		}
+	})
+	t.Run("a 404 is retried only when it carries neither a code nor a message", func(t *testing.T) {
+		require.True(t, retryable(404, `<html>not found</html>`), "HTML")
+		require.True(t, retryable(404, `{"code":"","message":""}`), "empty JSON error")
+		require.False(t, retryable(404, `{"code":"","message":"channel not found"}`), "a message: an answer from the API")
+		require.False(t, retryable(404, `{"code":"ERR_X","message":"m"}`))
+	})
+	t.Run("an open still in progress is retried; other 409s aren't", func(t *testing.T) {
+		require.True(t, retryable(409, `{"code":"ERR_OPEN_CHANNEL_IN_PROGRESS","message":"m"}`))
+		require.False(t, retryable(409, `{"code":"ERR_CHANNEL_HAS_UNCOMMITTED_DATA","message":"m"}`))
+	})
+	t.Run("other 4xx, including 403, aren't retried", func(t *testing.T) {
+		for _, status := range []int{400, 403, 413} {
+			require.False(t, retryable(status, `{"code":"X","message":"m"}`), status)
+		}
+	})
+	t.Run("the body limit is 4 MB, not 4 MiB", func(t *testing.T) {
+		require.Equal(t, 4_000_000, maxRequestBodyBytes)
+	})
+	t.Run("backoff adds up to half again as jitter, and honours Retry-After", func(t *testing.T) {
+		minWait, maxWait := 100*time.Millisecond, 10*time.Second
+		base := retryablehttp.DefaultBackoff(minWait, maxWait, 3, nil)
+		for range 100 {
+			wait := jitteredBackoff(minWait, maxWait, 3, nil)
+			require.GreaterOrEqual(t, wait, base)
+			require.LessOrEqual(t, wait, base+base/2+1)
+		}
+		resp := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{"7"}}}
+		require.GreaterOrEqual(t, jitteredBackoff(minWait, maxWait, 0, resp), 7*time.Second)
+	})
 }
