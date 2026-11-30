@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,6 +59,7 @@ func TestWorkerBatchLoop(t *testing.T) {
 				return nil
 			},
 			throughputStat: metric.NewSimpleMovingAverage(1),
+			maxJobsPerCall: metric.NewSimpleMovingAverage(1),
 		}
 
 		// Start the worker loop in a goroutine
@@ -167,6 +169,7 @@ func TestWorkerBatchLoop(t *testing.T) {
 				return nil
 			},
 			throughputStat: metric.NewSimpleMovingAverage(1),
+			maxJobsPerCall: metric.NewSimpleMovingAverage(1),
 		}
 
 		// Start the worker loop in a goroutine
@@ -275,6 +278,7 @@ func TestWorkerBatchLoop(t *testing.T) {
 				}
 			},
 			throughputStat: metric.NewSimpleMovingAverage(1),
+			maxJobsPerCall: metric.NewSimpleMovingAverage(1),
 		}
 
 		// Start the worker loop in a goroutine
@@ -383,6 +387,7 @@ func TestWorkerBatchLoop(t *testing.T) {
 				return nil
 			},
 			throughputStat: metric.NewSimpleMovingAverage(1),
+			maxJobsPerCall: metric.NewSimpleMovingAverage(1),
 		}
 
 		// Start the worker loop in a goroutine
@@ -476,6 +481,7 @@ func TestWorkerBatchLoop(t *testing.T) {
 				}
 			},
 			throughputStat: metric.NewSimpleMovingAverage(1),
+			maxJobsPerCall: metric.NewSimpleMovingAverage(1),
 		}
 
 		// Start the worker loop in a goroutine
@@ -534,4 +540,200 @@ func TestWorkerBatchLoop(t *testing.T) {
 		assert.Len(t, processedBatches[0], batchSize, "First batch should have correct size")
 		assert.Len(t, processedBatches[1], batchSize, "Second batch should have correct size")
 	})
+}
+
+func TestWorkerBatchLoopMaxJobsPerCall(t *testing.T) {
+	type transformFunc = func(routerJobs []types.RouterJobT) []types.DestinationJobT
+	const jobsPerBatch = 4
+	// run feeds the loop one batch of jobsPerBatch jobs per transform, in order
+	run := func(t *testing.T, transforms ...transformFunc) metric.SimpleMovingAverage {
+		t.Helper()
+		inputCh := make(chan *workerJob, 10)
+		processed := make(chan struct{}, 10)
+		maxJobsPerCall := metric.NewSimpleMovingAverage(20)
+		var calls int
+		wl := &workerBatchLoop{
+			ctx:                      context.Background(),
+			jobsBatchTimeout:         config.SingleValueLoader(time.Hour),
+			noOfJobsToBatchInAWorker: config.SingleValueLoader(jobsPerBatch),
+			inputCh:                  inputCh,
+			transform: func(routerJobs []types.RouterJobT) []types.DestinationJobT {
+				defer func() { calls++ }()
+				return transforms[calls](routerJobs)
+			},
+			process: func([]types.DestinationJobT) { processed <- struct{}{} },
+			acceptWorkerJob: func(workerJob workerJob) *types.RouterJobT {
+				return &types.RouterJobT{JobMetadata: types.JobMetadataT{JobID: workerJob.job.JobID}}
+			},
+			throughputStat: metric.NewSimpleMovingAverage(1),
+			maxJobsPerCall: maxJobsPerCall,
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			wl.runLoop()
+		}()
+		var jobID int64
+		for range transforms {
+			for range jobsPerBatch {
+				jobID++
+				inputCh <- &workerJob{job: &jobsdb.JobT{JobID: jobID}, parameters: &routerutils.JobParameters{TransformAt: "router"}}
+			}
+			<-processed
+		}
+		close(inputCh)
+		<-done
+		return maxJobsPerCall
+	}
+	noDestinationJobs := func([]types.RouterJobT) []types.DestinationJobT { return nil }
+	// mergeTwoAndFailTheRest returns the first two router jobs as a single destination job and an error destination job for every other router job
+	mergeTwoAndFailTheRest := func(routerJobs []types.RouterJobT) []types.DestinationJobT {
+		djs := mergeRouterJobs(routerJobs[:2])
+		for _, rj := range routerJobs[2:] {
+			djs = append(djs, types.DestinationJobT{JobMetadataArray: []types.JobMetadataT{rj.JobMetadata}, StatusCode: 400})
+		}
+		return djs
+	}
+
+	t.Run("one destination job carrying multiple jobs", func(t *testing.T) {
+		maxJobsPerCall := run(t, mergeRouterJobs)
+		require.Equal(t, float64(jobsPerBatch), maxJobsPerCall.Load())
+		require.True(t, batchingByMaxJobsPerCall(maxJobsPerCall)())
+	})
+
+	t.Run("one destination job per job", func(t *testing.T) {
+		maxJobsPerCall := run(t, oneDestinationJobPerRouterJob)
+		require.Equal(t, 1.0, maxJobsPerCall.Load())
+		require.False(t, batchingByMaxJobsPerCall(maxJobsPerCall)())
+	})
+
+	t.Run("a multi-job destination job among single-job error destination jobs", func(t *testing.T) {
+		maxJobsPerCall := run(t, mergeTwoAndFailTheRest)
+		require.Equal(t, 2.0, maxJobsPerCall.Load())
+		require.True(t, batchingByMaxJobsPerCall(maxJobsPerCall)())
+	})
+
+	t.Run("no destination jobs observe nothing", func(t *testing.T) {
+		require.Zero(t, run(t, noDestinationJobs).Load())
+		require.Equal(t, 1.0, run(t, oneDestinationJobPerRouterJob, noDestinationJobs).Load())
+	})
+
+	t.Run("a single unbatched batch after batched ones keeps batching", func(t *testing.T) {
+		maxJobsPerCall := run(t, mergeRouterJobs, mergeRouterJobs, mergeRouterJobs, oneDestinationJobPerRouterJob)
+		require.Equal(t, (3*jobsPerBatch+1)/4.0, maxJobsPerCall.Load())
+		require.True(t, batchingByMaxJobsPerCall(maxJobsPerCall)())
+	})
+}
+
+// TestWorkerBufferBatchingFeedbackLoop runs a batch loop against a worker buffer sized by the dynamic calculator,
+// with a slow process step that keeps the measured throughput below 1 job/s.
+func TestWorkerBufferBatchingFeedbackLoop(t *testing.T) {
+	const (
+		noOfJobsToBatchInAWorker = 100
+		scalingFactor            = 2.0
+		maxCapacity              = 1000
+		processDuration          = 50 * time.Millisecond
+		lowThroughputBufferSize  = 5
+	)
+	run := func(t *testing.T, transform func(routerJobs []types.RouterJobT) []types.DestinationJobT) int {
+		t.Helper()
+		throughput := metric.NewSimpleMovingAverage(20)
+		maxJobsPerCall := metric.NewSimpleMovingAverage(20)
+		wb := newWorkerBuffer(maxCapacity, newBufferSizeCalculatorSwitcher(
+			config.SingleValueLoader(true),
+			config.SingleValueLoader(0),
+			1,
+			config.SingleValueLoader(noOfJobsToBatchInAWorker),
+			throughput,
+			config.SingleValueLoader(scalingFactor),
+			noOfJobsToBatchInAWorker,
+			config.SingleValueLoader(1),
+			config.SingleValueLoader(lowThroughputBufferSize),
+			batchingByMaxJobsPerCall(maxJobsPerCall),
+		), nil)
+		require.Equal(t, lowThroughputBufferSize, wb.refreshCapacity(), "no throughput yet")
+
+		var batches atomic.Int64
+		wl := &workerBatchLoop{
+			ctx:                      context.Background(),
+			jobsBatchTimeout:         config.SingleValueLoader(10 * time.Millisecond),
+			noOfJobsToBatchInAWorker: config.SingleValueLoader(noOfJobsToBatchInAWorker),
+			inputCh:                  wb.Jobs(),
+			transform:                transform,
+			process: func([]types.DestinationJobT) {
+				time.Sleep(processDuration) // a delivery that waits on the throttler
+				batches.Add(1)
+			},
+			acceptWorkerJob: func(workerJob workerJob) *types.RouterJobT {
+				return &types.RouterJobT{JobMetadata: types.JobMetadataT{JobID: workerJob.job.JobID}}
+			},
+			// every millisecond of real time counts as a second, so that a few short batches measure below 1 job/s
+			throughputStat: scaledHistogram{SimpleMovingAverage: throughput, scale: 1.0 / 1000},
+			maxJobsPerCall: maxJobsPerCall,
+		}
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			wl.runLoop()
+		}()
+
+		// the feeder fills the buffer at one job per millisecond, respecting its capacity
+		ctx, cancel := context.WithCancel(context.Background())
+		feederDone := make(chan struct{})
+		go func() {
+			defer close(feederDone)
+			for jobID := int64(1); ctx.Err() == nil; {
+				wb.refreshCapacity()
+				if slot := wb.ReserveSlot(); slot != nil {
+					slot.Use(workerJob{job: &jobsdb.JobT{JobID: jobID}, parameters: &routerutils.JobParameters{TransformAt: "router"}})
+					jobID++
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}()
+
+		require.Eventually(t, func() bool { return batches.Load() >= 4 }, 2*time.Second, time.Millisecond)
+		cancel()
+		<-feederDone
+		capacity := wb.refreshCapacity()
+		wb.Close()
+		<-loopDone
+		return capacity
+	}
+
+	t.Run("batching transform grows the buffer", func(t *testing.T) {
+		require.Equal(t, noOfJobsToBatchInAWorker*scalingFactor, float64(run(t, mergeRouterJobs)))
+	})
+
+	t.Run("one destination job per job keeps the low-throughput buffer size", func(t *testing.T) {
+		require.Equal(t, lowThroughputBufferSize, run(t, oneDestinationJobPerRouterJob))
+	})
+}
+
+// scaledHistogram observes values multiplied by scale
+type scaledHistogram struct {
+	metric.SimpleMovingAverage
+	scale float64
+}
+
+func (s scaledHistogram) Observe(v float64) {
+	s.SimpleMovingAverage.Observe(v * s.scale)
+}
+
+// mergeRouterJobs returns all router jobs as a single destination job
+func mergeRouterJobs(routerJobs []types.RouterJobT) []types.DestinationJobT {
+	dj := types.DestinationJobT{Batched: true}
+	for _, rj := range routerJobs {
+		dj.JobMetadataArray = append(dj.JobMetadataArray, rj.JobMetadata)
+	}
+	return []types.DestinationJobT{dj}
+}
+
+// oneDestinationJobPerRouterJob returns a destination job for every router job
+func oneDestinationJobPerRouterJob(routerJobs []types.RouterJobT) []types.DestinationJobT {
+	djs := make([]types.DestinationJobT, 0, len(routerJobs))
+	for _, rj := range routerJobs {
+		djs = append(djs, types.DestinationJobT{JobMetadataArray: []types.JobMetadataT{rj.JobMetadata}})
+	}
+	return djs
 }

@@ -3,6 +3,7 @@ package router
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -70,7 +71,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 20}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(10)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// max(100/5, 20, 10) * 1.2 = max(20, 20, 10) * 1.2 = 20 * 1.2 = 24
 			expectedSize := 24
@@ -78,16 +79,16 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			require.Equal(t, expectedSize, result)
 		})
 
-		t.Run("respects minimum size when all values are zero", func(t *testing.T) {
+		t.Run("returns the low-throughput buffer size when all values are zero", func(t *testing.T) {
 			jobQueryBatchSize := &mockValueLoader[int]{value: 0}
 			noOfWorkers := 10
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 0}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(0)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			result := calculator()
-			require.Equal(t, 1, result)
+			require.Equal(t, testLowThroughputBufferSize.Load(), result)
 		})
 
 		t.Run("uses work loop throughput when it's the maximum", func(t *testing.T) {
@@ -96,7 +97,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 5}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(50) // This will be the maximum
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// max(20/10, 5, 50) * 1.2 = max(2, 5, 50) * 1.2 = 50 * 1.2 = 60
 			expectedSize := 60
@@ -110,7 +111,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 100} // This will be the maximum
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(1)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// max(50/10, 100, 1) * 1.2 = max(5, 100, 1) * 1.2 = 100 * 1.2 = 120
 			expectedSize := 120
@@ -123,7 +124,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 10}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(5)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// max(1000/5, 10, 5) * 1.2 = max(200, 10, 5) * 1.2 = 200 * 1.2 = 240
 			expectedSize := 240
@@ -132,15 +133,15 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 	})
 
 	t.Run("Edge Cases", func(t *testing.T) {
-		t.Run("zero throughput returns minimum size", func(t *testing.T) {
+		t.Run("zero throughput returns the low-throughput buffer size", func(t *testing.T) {
 			jobQueryBatchSize := &mockValueLoader[int]{value: 100}
 			noOfWorkers := 5
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 20}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			// No observation made, throughput is 0
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
-			require.Equal(t, 1, calculator())
+			require.Equal(t, testLowThroughputBufferSize.Load(), calculator())
 		})
 
 		t.Run("handles single worker correctly", func(t *testing.T) {
@@ -149,7 +150,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 10}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(5)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// max(100/1, 10, 5) * 1.2 = max(100, 10, 5) * 1.2 = 100 * 1.2 = 120
 			expectedSize := 120
@@ -162,7 +163,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 500}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(200)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// max(10000/100 * 1.2, 500, 200) * 1.2 = max(120, 500, 200) * 1.2 = 500 * 1.2 = 600
 			expectedSize := 600
@@ -175,7 +176,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 3}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(2.5)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// max(10/5 * 1.2, 3, 2.5) * 1.2 = max(2.4, 3, 2.5) * 1.2 = 3 * 1.2 = 3.6, ceil = 4
 			expectedSize := 4
@@ -190,7 +191,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 10}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(5)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// Initial calculation: max(100/5, 10, 5) * 1.2 = max(20, 10, 5) * 1.2 = 20 * 1.2 = 24
 			result1 := calculator()
@@ -209,7 +210,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 10}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(5)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// Initial calculation: max(50/5, 10, 5) * 1.2 = max(10, 10, 5) * 1.2 = 10 * 1.2 = 12
 			require.Equal(t, 12, calculator())
@@ -226,7 +227,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 10}
 			workLoopThroughput := metric.NewSimpleMovingAverage(2)
 			workLoopThroughput.Observe(5)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// Initial calculation: max(50/5, 10, 5) * 1.2 = max(10, 10, 5) * 1.2 = 10 * 1.2 = 12
 			require.Equal(t, 12, calculator())
@@ -245,7 +246,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 10}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(10)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// All three metrics are equal: 100/10 = 10, 10, 10
 			// max(10, 10, 10) * 1.2 = 10 * 1.2 = 12
@@ -260,7 +261,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 20}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(10)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// Call calculator multiple times to ensure stats are captured
 			expectedSize := 24
@@ -276,7 +277,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 10}
 			workLoopThroughput := metric.NewSimpleMovingAverage(1)
 			workLoopThroughput.Observe(5)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			// Call calculator - first call should capture the stat
 			expectedSize := 12 // max(50/5, 10, 5) * 1.2 = max(10, 10, 5) * 1.2 = 10 * 1.2 = 12
@@ -295,7 +296,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 20}
 			workLoopThroughput := metric.NewSimpleMovingAverage(10)
 			workLoopThroughput.Observe(10)
-			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 			var wg sync.WaitGroup
 			results := make([]int, 100)
@@ -340,7 +341,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 
 			for _, tc := range testCases {
 				t.Run(fmt.Sprintf("workers=%d", tc.workers), func(t *testing.T) {
-					calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, tc.workers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+					calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, tc.workers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 					require.Equal(t, tc.expectedSize, calculator())
 				})
 			}
@@ -358,7 +359,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 					workLoopThroughput.Observe(float64(i * 50)) // 50, 100, 150, ..., 500
 				}
 
-				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 				// Average throughput = (50+100+...+500)/10 = 2750/10 = 275
 				// max(10000/20, 100, 275) * 1.2 = max(500, 100, 275) * 1.2 = 500 * 1.2 = 600
@@ -376,7 +377,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 					workLoopThroughput.Observe(2.0) // Steady low throughput
 				}
 
-				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 				// max(100/10, 10, 2) * 1.2 = max(10, 10, 2) * 1.2 = 10 * 1.2 = 12
 				require.Equal(t, 12, calculator())
@@ -394,7 +395,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 					workLoopThroughput.Observe(val)
 				}
 
-				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 				// Average = (10+50+30+80+20+40)/6 = 230/6 ≈ 38.33
 				// max(500/8, 25, 38.33) * 1.2 = max(62.5, 25, 38.33) * 1.2 = 62.5 * 1.2 = 75
@@ -409,10 +410,10 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 				noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 50}
 				workLoopThroughput := metric.NewSimpleMovingAverage(10) // No observations yet
 
-				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
-				// Throughput is 0, so return minimum size
-				require.Equal(t, 1, calculator())
+				// Throughput is 0, so return the low-throughput buffer size
+				require.Equal(t, testLowThroughputBufferSize.Load(), calculator())
 			})
 
 			t.Run("single worker system", func(t *testing.T) {
@@ -422,7 +423,7 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 				workLoopThroughput := metric.NewSimpleMovingAverage(3)
 				workLoopThroughput.Observe(50)
 
-				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 				// max(500/1, 100, 50) * 1.2 = max(500, 100, 50) * 1.2 = 500 * 1.2 = 600
 				require.Equal(t, 600, calculator())
@@ -435,14 +436,102 @@ func TestDynamicBufferSizeCalculator(t *testing.T) {
 				workLoopThroughput := metric.NewSimpleMovingAverage(5)
 				workLoopThroughput.Observe(3)
 
-				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1))
+				calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, notBatching)
 
 				// max(10/5 * 1.2, 1, 3) * 1.2 = max(2.4, 1, 3) * 1.2 = 3 * 1.2 = 3.6, ceil = 4
 				require.Equal(t, 4, calculator())
 			})
 		})
 	})
+
+	t.Run("Batching", func(t *testing.T) {
+		t.Run("throughput less than 1 with batching returns the scaled buffer size", func(t *testing.T) {
+			jobQueryBatchSize := &mockValueLoader[int]{value: 100}
+			noOfWorkers := 10
+			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 50}
+			workLoopThroughput := metric.NewSimpleMovingAverage(1)
+			workLoopThroughput.Observe(0.3)
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, isBatching)
+
+			// max(0.3, 100/10, 50) * 1.2 = 60
+			require.Equal(t, 60, calculator())
+		})
+
+		t.Run("no throughput yet with batching returns the scaled buffer size", func(t *testing.T) {
+			jobQueryBatchSize := &mockValueLoader[int]{value: 100}
+			noOfWorkers := 10
+			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 50}
+			workLoopThroughput := metric.NewSimpleMovingAverage(1)
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, isBatching)
+
+			require.Equal(t, 60, calculator())
+		})
+
+		t.Run("throughput less than 1 with batching respects the minimum buffer size", func(t *testing.T) {
+			jobQueryBatchSize := &mockValueLoader[int]{value: 0}
+			noOfWorkers := 10
+			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 0}
+			workLoopThroughput := metric.NewSimpleMovingAverage(1)
+			workLoopThroughput.Observe(0.3)
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(500), testLowThroughputBufferSize, isBatching)
+
+			require.Equal(t, 500, calculator())
+		})
+
+		t.Run("throughput less than 1 without batching returns the low-throughput buffer size", func(t *testing.T) {
+			jobQueryBatchSize := &mockValueLoader[int]{value: 100}
+			noOfWorkers := 10
+			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 50}
+			workLoopThroughput := metric.NewSimpleMovingAverage(1)
+			workLoopThroughput.Observe(0.3)
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(500), testLowThroughputBufferSize, notBatching)
+
+			require.Equal(t, testLowThroughputBufferSize.Load(), calculator())
+		})
+
+		t.Run("follows batching", func(t *testing.T) {
+			jobQueryBatchSize := &mockValueLoader[int]{value: 100}
+			noOfWorkers := 10
+			noOfJobsToBatchInAWorker := &mockValueLoader[int]{value: 50}
+			workLoopThroughput := metric.NewSimpleMovingAverage(1)
+			workLoopThroughput.Observe(0.3)
+			var batched atomic.Bool
+			calculator := newDynamicBufferSizeCalculator(jobQueryBatchSize, noOfWorkers, noOfJobsToBatchInAWorker, workLoopThroughput, scalingFactor, config.SingleValueLoader(1), testLowThroughputBufferSize, batched.Load)
+
+			require.Equal(t, testLowThroughputBufferSize.Load(), calculator())
+			batched.Store(true)
+			require.Equal(t, 60, calculator())
+			batched.Store(false)
+			require.Equal(t, testLowThroughputBufferSize.Load(), calculator())
+		})
+	})
+
+	t.Run("Low Throughput", func(t *testing.T) {
+		newCalculator := func(lowThroughputBufferSize config.ValueLoader[int]) bufferSizeCalculator {
+			workLoopThroughput := metric.NewSimpleMovingAverage(1)
+			workLoopThroughput.Observe(0.3)
+			return newDynamicBufferSizeCalculator(&mockValueLoader[int]{value: 100}, 10, &mockValueLoader[int]{value: 50}, workLoopThroughput, scalingFactor, config.SingleValueLoader(500), lowThroughputBufferSize, notBatching)
+		}
+
+		t.Run("returns the configured value", func(t *testing.T) {
+			lowThroughputBufferSize := &mockValueLoader[int]{value: 7}
+			calculator := newCalculator(lowThroughputBufferSize)
+			require.Equal(t, 7, calculator())
+			lowThroughputBufferSize.value = 1
+			require.Equal(t, 1, calculator())
+		})
+
+		t.Run("returns at least 1", func(t *testing.T) {
+			require.Equal(t, 1, newCalculator(config.SingleValueLoader(0))())
+		})
+	})
 }
+
+var testLowThroughputBufferSize = config.SingleValueLoader(5)
+
+func notBatching() bool { return false }
+
+func isBatching() bool { return true }
 
 func TestBufferSizeCalculatorSwitcher(t *testing.T) {
 	t.Run("switches between new and legacy calculator based on flag", func(t *testing.T) {
@@ -464,6 +553,8 @@ func TestBufferSizeCalculatorSwitcher(t *testing.T) {
 			config.SingleValueLoader(1.2),
 			noOfJobsPerChannel,
 			config.SingleValueLoader(1),
+			testLowThroughputBufferSize,
+			notBatching,
 		)
 
 		t.Run("uses legacy calculator when flag is false", func(t *testing.T) {
