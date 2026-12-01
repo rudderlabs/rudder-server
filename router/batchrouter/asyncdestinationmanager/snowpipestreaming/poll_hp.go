@@ -80,6 +80,8 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 	ctx := context.Background() // see Upload
+	start := time.Now()
+	defer func() { m.stats.pollStep("total").Since(start) }()
 
 	var infos []*importInfo
 	if err := jsonrs.Unmarshal([]byte(pollInput.ImportId), &infos); err != nil {
@@ -105,6 +107,7 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 		_, done := m.polled[info.Table]
 		return !done
 	})
+	m.stats.pollImports.Observe(float64(len(pending)))
 	inProgress := m.checkImports(ctx, destConf.Database, pending)
 	if len(inProgress) > 0 {
 		m.stats.pollingInProgress.Increment()
@@ -128,7 +131,9 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 
 	results := lo.Map(infos, func(info *importInfo, _ int) *importInfo { return m.polled[info.Table] })
 	isFailed := func(info *importInfo, _ int) bool { return info.Failed }
+	recoverStart := time.Now()
 	m.recoverFailedImports(ctx, destConf.Database, lo.Filter(results, isFailed))
+	m.stats.pollStep("recover_failed").Since(recoverStart)
 	m.updateJobStatistics(results)
 	m.resetPolling()
 	// Filtered again: recovering a failed import can find it committed after all.
@@ -144,13 +149,16 @@ type statusResult struct {
 // checkImports reads the status of each import's channel and records the imports that reached a terminal state.
 // It returns the imports still in progress, including those whose status couldn't be read.
 func (m *ManagerV2) checkImports(ctx context.Context, database string, infos []*importInfo) []*importInfo {
+	steps := newStepTimer(m.stats.pollStep)
 	statuses := m.fetchStatuses(ctx, database, infos)
+	steps.done("fetch_statuses")
 	var inProgress []*importInfo
 	for _, info := range infos {
 		if m.resolve(info, statuses[info]) == importInProgress {
 			inProgress = append(inProgress, info)
 		}
 	}
+	steps.done("resolve")
 	return inProgress
 }
 
@@ -221,6 +229,9 @@ func (m *ManagerV2) resolve(info *importInfo, res statusResult) importState {
 		}
 		if ch != nil {
 			clearRejections(ch) // rejections outside the import's offsets came from an earlier append: only counted
+			if ch.appendedOffset == info.Offset && !ch.appendedAt.IsZero() {
+				m.stats.commitLatency.Since(ch.appendedAt)
+			}
 		}
 		m.polled[info.Table] = info
 	case importFailed:
