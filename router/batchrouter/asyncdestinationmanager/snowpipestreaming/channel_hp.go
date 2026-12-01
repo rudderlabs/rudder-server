@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
@@ -101,7 +102,7 @@ func (m *ManagerV2) appendChunk(ctx context.Context, ch *hpChannel, body []byte,
 		return err
 	}
 	ch.continuationToken = res.NextContinuationToken
-	ch.appendedOffset = endOffset
+	ch.appendedOffset, ch.appendedAt = endOffset, time.Now()
 	return nil
 }
 

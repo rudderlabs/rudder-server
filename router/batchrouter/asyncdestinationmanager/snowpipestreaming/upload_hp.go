@@ -9,6 +9,8 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
@@ -129,6 +131,8 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 	m.logger.Infon("Uploading data to snowpipe streaming destination")
+	start := time.Now()
+	defer func() { m.stats.uploadStep("total").Since(start) }()
 
 	// Not the manager's context: cancelling requests in flight leaves their outcome unknown, causing duplicates on retry.
 	// Request timeouts still bound every call.
@@ -142,16 +146,21 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 		m.logger.Warnn("Failed to create snowflake client", obskit.Error(err))
 		return m.abortJobs(asyncDest, err.Error())
 	}
+	steps := newStepTimer(m.stats.uploadStep)
 	events, err := m.base.readEvents(asyncDest.FileName, asyncDest.Count, wholeFileLines)
 	if err != nil {
 		return m.abortJobs(asyncDest, fmt.Errorf("reading events from file: %w", err).Error())
 	}
+	steps.done("read_events")
 
 	session := m.newSession(&destConf)
 	defer session.Close(ctx)
 
 	infos := tablesToSend(events)
+	m.stats.uploadTables.Observe(float64(len(infos)))
+	steps.done("group_tables")
 	m.readNamespace(ctx, session, destConf.Namespace, append(lo.Map(infos, func(info *uploadInfo, _ int) string { return info.tableName }), discardsTable()))
+	steps.done("read_namespace")
 
 	var (
 		result uploadResult
@@ -168,7 +177,9 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 		}
 		ready = append(ready, prep)
 	}
+	steps.done("prepare_tables")
 	ready = m.sendAllDiscards(ctx, session, &destConf, ready, &result)
+	steps.done("send_discards")
 	for _, prep := range ready {
 		m.countDuplicates(prep.log, prep.ch, prep.info)
 		sends = append(sends, &tableSend{info: prep.info, ch: prep.ch, log: prep.log})
@@ -179,6 +190,7 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 		}
 		result.add(sent.tableResult)
 	}
+	steps.done("send_rows")
 
 	out, err := result.output(asyncDest.Destination.ID)
 	if err != nil {
@@ -281,14 +293,18 @@ func (m *ManagerV2) prepareTable(ctx context.Context, session warehouseSession, 
 			logger.NewIntField("events", int64(len(info.events))),
 		}, jobIDRangeFields(info.jobIDs)...)...,
 	)
+	steps := newStepTimer(m.stats.tableStep)
 	schema, err := m.ensureSchema(ctx, session, destConf.Namespace, info.tableName, info.eventsSchema)
+	steps.done("ensure_schema")
 	if err != nil {
 		res := failedTable(prep.log, info, fmt.Errorf("preparing table %s: %w", info.tableName, err))
 		prep.failed = &res
 		return
 	}
 	prep.discards = m.prepareEvents(info, schema)
+	steps.done("prepare_events")
 	prep.ch, prep.chErr = m.tableChannel(ctx, session, destConf, info.tableName, info.eventsSchema, prep.existing)
+	steps.done("channel")
 	if prep.chErr != nil {
 		res := failedTable(prep.log, info, prep.chErr) // the error names the table's pipe
 		prep.failed = &res
@@ -327,12 +343,26 @@ func (m *ManagerV2) sendAllDiscards(ctx context.Context, session warehouseSessio
 // outcomes in the tables' order. Each table only touches its own channel, so nothing is shared between them.
 func (m *ManagerV2) sendRows(ctx context.Context, sends []*tableSend) []sentRows {
 	results := make([]sentRows, len(sends))
-	var g errgroup.Group
+	var (
+		g           errgroup.Group
+		mu          sync.Mutex
+		slowest     time.Duration
+		slowestRows int
+	)
 	g.SetLimit(m.config.uploadConcurrency.Load())
 	for i, send := range sends {
 		g.Go(func() error {
+			start := time.Now()
 			rows, rowJobIDs, unmarshalable, marshalErr := marshalRows(send.info.events)
+			m.stats.tableStep("marshal").Since(start)
 			res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, rows, rowJobIDs, send.log)
+			if took := time.Since(start); took > 0 {
+				mu.Lock()
+				if took > slowest {
+					slowest, slowestRows = took, len(send.info.events)
+				}
+				mu.Unlock()
+			}
 			if len(unmarshalable) > 0 {
 				res.abort(unmarshalable, fmt.Sprintf("marshalling event: %v", marshalErr))
 			}
@@ -342,6 +372,10 @@ func (m *ManagerV2) sendRows(ctx context.Context, sends []*tableSend) []sentRows
 		})
 	}
 	_ = g.Wait() // the goroutines never fail: every outcome is in results
+	if len(sends) > 0 {
+		m.stats.slowestTable.SendTiming(slowest)
+		m.stats.slowestTableRows.Observe(float64(slowestRows))
+	}
 	return results
 }
 
@@ -386,7 +420,11 @@ func marshalRows(events []*event) (rows [][]byte, jobIDs, unmarshalable []int64,
 // Rows too large for any request are aborted. If an append fails, [ManagerV2.settleFailedAppend] decides which
 // chunks stay importing, and the reopened channel is returned for the caller to record.
 func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string, rows [][]byte, jobIDs []int64, log logger.Logger) (res tableResult, reopened *hpChannel) {
+	steps := newStepTimer(m.stats.tableStep)
 	chunks, oversized := restapi.NewChunker(m.config.maxChunkRawBytes.Load()).Chunk(rows)
+	steps.done("chunk")
+	m.stats.tableChunks.Observe(float64(len(chunks)))
+	defer steps.done("append")
 	if len(oversized) > 0 {
 		res.abort(lo.Map(oversized, func(i, _ int) int64 { return jobIDs[i] }),
 			"some events were aborted because they exceed the 4 MB request limit even when compressed")

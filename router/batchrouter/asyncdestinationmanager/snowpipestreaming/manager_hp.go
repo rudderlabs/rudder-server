@@ -39,6 +39,8 @@ type (
 		// appendedOffset is the end offset of the last chunk Snowflake accepted since the channel was opened.
 		// It is empty after an open, since opening a channel discards its uncommitted rows.
 		appendedOffset string
+		// appendedAt is when the chunk ending at appendedOffset was accepted, to time its commit.
+		appendedAt time.Time
 		// committedOffset is the committed offset Snowflake last reported for the channel.
 		committedOffset string
 		// rowsErrorBaseline is the channel's cumulative rows_error_count when it was opened or last polled.
