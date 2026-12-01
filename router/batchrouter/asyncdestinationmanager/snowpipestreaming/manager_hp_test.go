@@ -1239,7 +1239,11 @@ func TestPrepareValuesHP(t *testing.T) {
 	}
 	schema["J2"] = "json"
 	prepareValuesHP(&e, schema)
-	require.Equal(t, map[string]any{"a": []any{float64(1), float64(2)}}, e.Message.Data["J"], "JSON strings in json columns are parsed")
+	require.IsType(t, json.RawMessage{}, e.Message.Data["J"], "JSON strings in json columns are kept as raw JSON, not decoded")
+	require.JSONEq(t, `{"a":[1,2]}`, string(e.Message.Data["J"].(json.RawMessage)))
+	row, err := jsonrs.Marshal(e.Message.Data)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"J":{"a":[1,2]},"S":"[\"x\"]","N":1,"J2":"plain"}`, string(row), "raw JSON is sent as a JSON value, not a string")
 	require.Equal(t, `["x"]`, e.Message.Data["S"])
 	require.Equal(t, 1, e.Message.Data["N"])
 	require.Equal(t, "plain", e.Message.Data["J2"], "scalar strings stay strings")

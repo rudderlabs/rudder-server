@@ -353,13 +353,16 @@ func (m *ManagerV2) sendRows(ctx context.Context, sends []*tableSend) []sentRows
 	for i, send := range sends {
 		g.Go(func() error {
 			start := time.Now()
+			eventCount := len(send.info.events)
 			rows, rowJobIDs, unmarshalable, marshalErr := marshalRows(send.info.events)
+			// The rows hold everything that is sent: release the decoded events while the other tables are still sent.
+			send.info.events = nil
 			m.stats.tableStep("marshal").Since(start)
 			res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, rows, rowJobIDs, send.log)
 			if took := time.Since(start); took > 0 {
 				mu.Lock()
 				if took > slowest {
-					slowest, slowestRows = took, len(send.info.events)
+					slowest, slowestRows = took, eventCount
 				}
 				mu.Unlock()
 			}
@@ -416,12 +419,14 @@ func marshalRows(events []*event) (rows [][]byte, jobIDs, unmarshalable []int64,
 	return rows, jobIDs, unmarshalable, lastErr
 }
 
-// appendRows chunks the rows and appends the chunks in order, each chunk's end offset being its last job ID.
+// appendRows chunks the rows and appends the chunks in order, each chunk's end offset being its last job ID. The rows
+// are released once chunked, and each chunk's body once appended, so a table's memory goes as soon as it's sent.
 // Rows too large for any request are aborted. If an append fails, [ManagerV2.settleFailedAppend] decides which
 // chunks stay importing, and the reopened channel is returned for the caller to record.
 func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string, rows [][]byte, jobIDs []int64, log logger.Logger) (res tableResult, reopened *hpChannel) {
 	steps := newStepTimer(m.stats.tableStep)
 	chunks, oversized := restapi.NewChunker(m.config.maxChunkRawBytes.Load()).Chunk(rows)
+	rows = nil //nolint:ineffassign,wastedassign // releases the rows: the chunks hold what is sent
 	steps.done("chunk")
 	m.stats.tableChunks.Observe(float64(len(chunks)))
 	defer steps.done("append")
@@ -441,6 +446,7 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 			break
 		}
 		res.importingJobs = append(res.importingJobs, chunkRows(chunk, jobIDs)...)
+		chunks[i].Body = nil // appended: only its row range is needed from here on, by settleFailedAppend
 	}
 	if n := len(res.importingJobs); n > 0 {
 		res.imported = newImportInfo(ch, table, res.importingJobs[0], res.importingJobs[n-1], n)

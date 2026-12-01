@@ -1,6 +1,7 @@
 package snowpipestreaming
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -15,8 +16,9 @@ const jsonDataType = "json"
 //
 // The classic SDK re-parses JSON strings, the high-performance architecture doesn't: a JSON string lands as text in a
 // VARIANT column, or wrapped in an ARRAY column (verified). So for json columns, arrays and objects are sent as native
-// JSON, and strings holding a JSON array or object are parsed. For every other column, arrays and objects are sent
-// as their JSON text, as the classic path does.
+// JSON, and strings holding a JSON array or object are sent as that JSON, unchanged: they are validated rather than
+// decoded, so no decoded copy of them is built or re-encoded. For every other column, arrays and objects are sent as
+// their JSON text, as the classic path does.
 func prepareValuesHP(e *event, schema whutils.ModelTableSchema) {
 	for column, value := range e.Message.Data {
 		switch v := value.(type) {
@@ -34,24 +36,25 @@ func prepareValuesHP(e *event, schema whutils.ModelTableSchema) {
 			if schema[column] != jsonDataType {
 				continue
 			}
-			if parsed, ok := parseJSONContainer(v); ok {
-				e.Message.Data[column] = parsed
+			if raw, ok := rawJSONContainer(v); ok {
+				e.Message.Data[column] = raw
 			}
 		}
 	}
 }
 
-// parseJSONContainer parses s if it holds a JSON array or object. Scalars stay strings: "123" is a string value.
-func parseJSONContainer(s string) (any, bool) {
+// rawJSONContainer returns s as raw JSON if it holds a valid JSON array or object, which marshalling writes as a JSON
+// value rather than a string. Scalars stay strings: "123" is a string value.
+func rawJSONContainer(s string) (json.RawMessage, bool) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return nil, false
 	}
-	var parsed any
-	if err := jsonrs.Unmarshal([]byte(trimmed), &parsed); err != nil {
+	raw := []byte(trimmed)
+	if !jsonrs.Valid(raw) {
 		return nil, false
 	}
-	return parsed, true
+	return raw, true
 }
 
 // discardRowsHP converts discards to rows. Fields are matched to columns by name, so they are provider-cased.
