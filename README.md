@@ -52,7 +52,7 @@
 
 As the leading open source Customer Data Platform (CDP), [**RudderStack**](https://www.rudderstack.com/) provides data pipelines that make it easy to collect data from every application, website and SaaS platform, then activate it in your warehouse and business tools.
 
-With RudderStack, you can build customer data pipelines that connect your whole customer data stack and then make them smarter by triggering enrichment and activation in customer tools based on analysis in your data warehouse. It's easy-to-use SDKs and event source integrations, Cloud Extract integrations, transformations, and expansive library of destination and warehouse integrations makes building customer data pipelines for both event streaming and cloud-to-warehouse ELT simple.
+With RudderStack, you can build customer data pipelines that connect your whole customer data stack and then make them smarter by triggering enrichment and activation in customer tools based on analysis in your data warehouse. Its SDKs, event source integrations, transformations and library of destination and warehouse integrations make it simple to build event streaming pipelines into your warehouse and tools.
 
 <p align="center">
   <a href="https://www.rudderstack.com/">
@@ -69,7 +69,7 @@ With RudderStack, you can build customer data pipelines that connect your whole 
 
 - **Developer-focused**: RudderStack is built API-first. It integrates seamlessly with the tools that the developers already use and love.
 
-- **High Availability**: RudderStack comes with at least 99.99% uptime. We have built a sophisticated error handling and retry system that ensures that your data will be delivered even in the event of network partitions or destinations downtime.
+- **High Availability**: RudderStack Cloud delivers 99.95% uptime. We have built a sophisticated error handling and retry system that ensures that your data will be delivered even in the event of network partitions or destinations downtime.
 
 - **Privacy and Security**: You can collect and store your customer data without sending everything to a third-party vendor. With RudderStack, you get fine-grained control over what data to forward to which analytical tool.
 
