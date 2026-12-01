@@ -2,6 +2,10 @@ package googlepubsub
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"testing"
 	"time"
@@ -13,7 +17,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	"github.com/rudderlabs/rudder-go-kit/googleutil"
+	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
@@ -156,6 +165,76 @@ func TestNewProducer_ConfigurationValidation(t *testing.T) {
 			require.NotNil(t, producer)
 			require.NotNil(t, producer.client)
 			require.NotNil(t, producer.conf)
+		})
+	}
+}
+
+func TestNewProducer_AuthMethods(t *testing.T) {
+	// The shared federation helper uses an AWS HTTP client that cannot apply AWS_CA_BUNDLE.
+	t.Setenv("AWS_CA_BUNDLE", "")
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	credentials, err := jsonrs.Marshal(map[string]string{
+		"type":         "service_account",
+		"project_id":   projectId,
+		"client_email": "publisher@example.com",
+		"private_key": string(pem.EncodeToMemory(&pem.Block{
+			Type:  "PRIVATE KEY",
+			Bytes: x509.MarshalPKCS1PrivateKey(key),
+		})),
+	})
+	require.NoError(t, err)
+
+	wifConfig := func(field string, value any) map[string]any {
+		cfg := map[string]any{
+			"projectId":                     projectId,
+			"authMethod":                    googleutil.AuthMethodWorkloadIdentityFederation,
+			"credentials":                   "not a service account key",
+			"workloadIdentityProjectNumber": "123456789",
+			"workloadIdentityPoolId":        "pool",
+			"workloadIdentityProviderId":    "provider",
+		}
+		if field != "" {
+			if value == nil {
+				delete(cfg, field)
+			} else {
+				cfg[field] = value
+			}
+		}
+		return cfg
+	}
+
+	tests := []struct {
+		name    string
+		config  map[string]any
+		wantErr string
+	}{
+		{name: "legacy key", config: map[string]any{"projectId": projectId, "credentials": string(credentials)}},
+		{name: "explicit key", config: map[string]any{"projectId": projectId, "authMethod": "serviceAccountKey", "credentials": string(credentials)}},
+		{name: "WIF without key", config: wifConfig("", nil)},
+		{name: "WIF with impersonation", config: wifConfig("workloadIdentityTargetServiceAccount", "publisher@example.com")},
+		{name: "missing WIF project number", config: wifConfig("workloadIdentityProjectNumber", nil), wantErr: "project number is required"},
+		{name: "missing WIF pool", config: wifConfig("workloadIdentityPoolId", nil), wantErr: "pool id is required"},
+		{name: "missing WIF provider", config: wifConfig("workloadIdentityProviderId", nil), wantErr: "provider id is required"},
+		{name: "test endpoint takes precedence over WIF", config: map[string]any{
+			"projectId":  projectId,
+			"authMethod": googleutil.AuthMethodWorkloadIdentityFederation,
+			"testConfig": TestConfig{Endpoint: "localhost:8085"},
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			destination := backendconfig.DestinationT{WorkspaceID: "workspace-123", Config: tt.config}
+			producer, err := NewProducer(&destination, common.Opts{})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, producer.client.pbs)
+			require.NoError(t, producer.Close())
 		})
 	}
 }
@@ -343,28 +422,39 @@ func TestClose_ProducerCleanup(t *testing.T) {
 	}
 }
 
-// TestGetError_DefaultCase tests the error code mapping function with default case
-func TestGetError_DefaultCase(t *testing.T) {
+func TestGetError(t *testing.T) {
 	t.Parallel()
 
-	testCases := []struct {
-		name           string
-		err            error
-		expectedStatus int
+	tests := []struct {
+		name string
+		err  error
+		want int
 	}{
-		{
-			name:           "regular error should return 0 (codes.OK)",
-			err:            fmt.Errorf("mock error"),
-			expectedStatus: 0,
-		},
+		{name: "ordinary error", err: fmt.Errorf("mock error"), want: 400},
+		{name: "client credential exchange failure", err: status.Error(codes.Unauthenticated, "transport: per-RPC creds failed: token exchange unavailable"), want: 503},
+		{name: "plain unauthenticated", err: status.Error(codes.Unauthenticated, "invalid authentication credentials"), want: 401},
+		{name: "other error mentioning per-RPC creds failed", err: status.Error(codes.PermissionDenied, "per-RPC creds failed"), want: 403},
+		{name: "canceled", err: status.Error(codes.Canceled, "test"), want: 499},
+		{name: "unknown", err: status.Error(codes.Unknown, "test"), want: 400},
+		{name: "invalid argument", err: status.Error(codes.InvalidArgument, "test"), want: 400},
+		{name: "deadline exceeded", err: status.Error(codes.DeadlineExceeded, "test"), want: 504},
+		{name: "not found", err: status.Error(codes.NotFound, "test"), want: 404},
+		{name: "already exists", err: status.Error(codes.AlreadyExists, "test"), want: 409},
+		{name: "permission denied", err: status.Error(codes.PermissionDenied, "test"), want: 403},
+		{name: "resource exhausted", err: status.Error(codes.ResourceExhausted, "test"), want: 429},
+		{name: "failed precondition", err: status.Error(codes.FailedPrecondition, "test"), want: 400},
+		{name: "aborted", err: status.Error(codes.Aborted, "test"), want: 400},
+		{name: "out of range", err: status.Error(codes.OutOfRange, "test"), want: 400},
+		{name: "unimplemented", err: status.Error(codes.Unimplemented, "test"), want: 400},
+		{name: "internal", err: status.Error(codes.Internal, "test"), want: 500},
+		{name: "unavailable", err: status.Error(codes.Unavailable, "test"), want: 503},
+		{name: "data loss", err: status.Error(codes.DataLoss, "test"), want: 400},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-
-			statusCode := getError(tc.err)
-			require.Equal(t, tc.expectedStatus, statusCode, "Status code should match expected value")
+			require.Equal(t, tt.want, getError(tt.err))
 		})
 	}
 }

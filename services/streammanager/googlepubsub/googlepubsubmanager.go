@@ -27,13 +27,19 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
 	"github.com/rudderlabs/rudder-server/utils/backoffvoid"
+	"github.com/rudderlabs/rudder-server/utils/misc"
 )
 
 type PubSubConfig struct {
-	Credentials     string              `json:"credentials"`
-	ProjectId       string              `json:"projectId"`
-	EventToTopicMap []map[string]string `json:"eventToTopicMap"`
-	TestConfig      TestConfig          `json:"testConfig"`
+	Credentials                          string              `json:"credentials"`
+	ProjectId                            string              `json:"projectId"`
+	EventToTopicMap                      []map[string]string `json:"eventToTopicMap"`
+	TestConfig                           TestConfig          `json:"testConfig"`
+	AuthMethod                           string              `json:"authMethod"`
+	WorkloadIdentityProjectNumber        string              `json:"workloadIdentityProjectNumber"`
+	WorkloadIdentityPoolID               string              `json:"workloadIdentityPoolId"`
+	WorkloadIdentityProviderID           string              `json:"workloadIdentityProviderId"`
+	WorkloadIdentityTargetServiceAccount string              `json:"workloadIdentityTargetServiceAccount"`
 }
 
 type TestConfig struct {
@@ -87,6 +93,21 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Googl
 			option.WithEndpoint(pubsubConfig.TestConfig.Endpoint),
 		}
 		options = append(options, opts...)
+	} else if pubsubConfig.AuthMethod == googleutil.AuthMethodWorkloadIdentityFederation {
+		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(config.Default)
+		ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
+			ProjectNumber:        pubsubConfig.WorkloadIdentityProjectNumber,
+			PoolID:               pubsubConfig.WorkloadIdentityPoolID,
+			ProviderID:           pubsubConfig.WorkloadIdentityProviderID,
+			TargetServiceAccount: pubsubConfig.WorkloadIdentityTargetServiceAccount,
+			WorkspaceID:          destination.WorkspaceID,
+			RoleARN:              roleARN,
+			Region:               region,
+		}, []string{pubsub.ScopePubSub})
+		if err != nil {
+			return nil, fmt.Errorf("creating Google Pub/Sub workload identity credentials: %w", err)
+		}
+		options = append(options, option.WithTokenSource(ts))
 	} else if !googleutil.ShouldSkipCredentialsInit(pubsubConfig.Credentials) { // Test configuration requires a custom endpoint
 		credsBytes := []byte(pubsubConfig.Credentials)
 		if err := googleutil.CompatibleServiceAccountJSON(credsBytes); err != nil {
@@ -280,16 +301,13 @@ func (producer *GooglePubSubProducer) Close() error {
 }
 
 func getError(err error) (statusCode int) {
+	if status.Code(err) == codes.Unauthenticated && strings.Contains(status.Convert(err).Message(), "per-RPC creds failed") {
+		return 503
+	}
 	switch status.Code(err) {
 	case codes.Canceled:
 		statusCode = 499
-	case codes.Unknown:
-	case codes.InvalidArgument:
-	case codes.FailedPrecondition:
-	case codes.Aborted:
-	case codes.OutOfRange:
-	case codes.Unimplemented:
-	case codes.DataLoss:
+	case codes.Unknown, codes.InvalidArgument, codes.FailedPrecondition, codes.Aborted, codes.OutOfRange, codes.Unimplemented, codes.DataLoss:
 		statusCode = 400
 	case codes.DeadlineExceeded:
 		statusCode = 504
