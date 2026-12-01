@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -333,6 +334,110 @@ func TestForward(t *testing.T) {
 
 		require.Empty(t, statsStore.GetByName("processor_pyt_forward_rpc_time"))
 	})
+}
+
+// TestForwardTestCredentialResponse compares the direct pyt /test response with the
+// processor's Forward response using the real HTTP forwarder. The stub stands in
+// for pyt: it does not run customer code or assert how getCredential behaves.
+func TestForwardTestCredentialResponse(t *testing.T) {
+	const workspaceID = "ws-1"
+	payload := []byte(`{"events":[{"context":{}}],"trRevCode":"def transformEvent(event, metadata):\n event['context']['credential'] = getCredential('nonExistantKey')\n return event","credentials":[{"key":"first","value":"fixture"},{"key":"second","value":"fixture"}]}`)
+
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		body       string
+		noArg      bool
+	}{
+		{"missing key yields null", http.StatusOK, `{"events":[{"context":{"credential":null}}]}`, false},
+		{"no-argument error is not converted to success", http.StatusBadRequest, `{"message":"Internal server error"}`, true},
+	} {
+		for _, production := range []bool{false, true} {
+			route := "ephemeral"
+			if production {
+				route = "production"
+			}
+			t.Run(tc.name+"/"+route, func(t *testing.T) {
+				testPayload := payload
+				if tc.noArg {
+					testPayload = []byte(strings.Replace(string(payload), "getCredential('nonExistantKey')", "getCredential()", 1))
+				}
+				type request struct {
+					path, method, contentType, workspaceID string
+					body                                   []byte
+				}
+				requests := make(chan request, 2)
+				pyt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					requests <- request{
+						r.URL.Path, r.Method, r.Header.Get("Content-Type"),
+						r.Header.Get(transformerclient.HeaderWorkspaceID), body,
+					}
+					w.WriteHeader(tc.statusCode)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				t.Cleanup(pyt.Close)
+
+				// Record what the same payload receives from pyt directly, before forwarding it.
+				directReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, pyt.URL+"/test", strings.NewReader(string(testPayload)))
+				require.NoError(t, err)
+				directReq.Header.Set("Content-Type", "application/json")
+				directReq.Header.Set(transformerclient.HeaderWorkspaceID, workspaceID)
+				directResp, err := http.DefaultClient.Do(directReq)
+				require.NoError(t, err)
+				directBody, err := io.ReadAll(directResp.Body)
+				require.NoError(t, err)
+				require.NoError(t, directResp.Body.Close())
+				require.Equal(t, tc.statusCode, directResp.StatusCode)
+				require.JSONEq(t, tc.body, string(directBody))
+
+				conf := config.New()
+				deployer := &fakeDeployer{baseURL: pyt.URL}
+				if production {
+					conf.Set("Processor.pytTestOverrides.routeToProduction", map[string]any{workspaceID: true})
+					conf.Set("Processor.UserTransformer.perWorkspacePyTURLTemplate", pyt.URL)
+					deployer.err = errors.New("must never be called")
+				}
+				svc := newService(t, conf, deployer, user_transformer.New(conf, logger.NOP, stats.NOP))
+				// Exercise the gRPC response over the same dataplane-initiated channel
+				// that cp-router uses, including protobuf status/body serialization.
+				t.Setenv("DEPLOYMENT_TYPE", "DEDICATED")
+				t.Setenv("WORKSPACE_TOKEN", "test-token")
+				cpRouter := newMockCPRouter(t)
+				conf.Set("CP_ROUTER_USE_TLS", false)
+				conf.Set("Processor.cpRouterConnection.retryInterval", "10ms")
+				connector, err := NewConnector(conf, logger.NOP, stats.NOP, nil, svc)
+				require.NoError(t, err)
+				t.Cleanup(func() { connector.cm.Apply(cpRouter.addr, false) })
+				connector.cm.Apply(cpRouter.addr, true)
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				resp, err := cpRouter.forward(ctx, &proto.ForwardRequest{
+					Op: proto.Op_OP_TEST, WorkspaceId: workspaceID, Payload: testPayload,
+				})
+				require.NoError(t, err)
+				require.Equal(t, int32(directResp.StatusCode), resp.StatusCode)
+				require.Equal(t, directBody, resp.Body)
+				if production {
+					require.Zero(t, deployer.calls.Load())
+				} else {
+					require.Equal(t, int32(1), deployer.calls.Load())
+				}
+
+				for range 2 {
+					got := <-requests
+					require.Equal(t, "/test", got.path)
+					require.Equal(t, http.MethodPost, got.method)
+					require.Equal(t, "application/json", got.contentType)
+					require.Equal(t, workspaceID, got.workspaceID)
+					require.Equal(t, testPayload, got.body, "credentials and code must pass through unchanged")
+				}
+				if tc.statusCode == http.StatusOK {
+					require.JSONEq(t, `{"events":[{"context":{"credential":null}}]}`, string(resp.Body))
+				}
+			})
+		}
+	}
 }
 
 // TestForwardProductionRouteSendsWorkspaceHeader runs Forward with the real user_transformer client, so the header the
