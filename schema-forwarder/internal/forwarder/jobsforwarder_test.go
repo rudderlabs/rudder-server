@@ -523,3 +523,25 @@ func PulsarResource(t *testing.T) *pulsardocker.Resource {
 	require.NoError(t, err)
 	return pulsarContainer
 }
+
+func TestJobsForwarderCompressionType(t *testing.T) {
+	for value, expected := range map[string]pulsarType.CompressionType{
+		"":        pulsarType.SNAPPY, // default
+		"none":    pulsarType.NoCompression,
+		"lz4":     pulsarType.LZ4,
+		"zlib":    pulsarType.ZLib,
+		"ZSTD":    pulsarType.ZSTD,
+		"snappy":  pulsarType.SNAPPY,
+		"unknown": pulsarType.NoCompression,
+	} {
+		t.Run(value, func(t *testing.T) {
+			conf := config.New()
+			if value != "" {
+				conf.Set("SchemaForwarder.compressionType", value)
+			}
+			jf := &JobsForwarder{conf: conf}
+			jf.log = logger.NOP
+			require.Equal(t, expected, jf.compressionType())
+		})
+	}
+}
