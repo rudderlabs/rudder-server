@@ -362,11 +362,11 @@ jobs:
           cache: false
       - run: go version
       - run: go mod download
-      - name: Set Redshift Ginkgo AWS Credentials
+      - name: Set AWS Credentials
         # the google pubsub test uses them to assume the workload identity federation test role
         if: matrix.package == 'services'
         run: |
-          echo "Setting Redshift Ginkgo AWS Credentials..."
+          echo "Setting AWS Credentials..."
           echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_REDSHIFT_GINKGO_ACCESS_KEY_ID }}" >> $GITHUB_ENV
           echo "AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_REDSHIFT_GINKGO_SECRET_ACCESS_KEY }}" >> $GITHUB_ENV
       - name: Package Unit [ ${{ matrix.package }} ]
