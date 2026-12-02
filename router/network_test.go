@@ -16,7 +16,6 @@ import (
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
-	"github.com/rudderlabs/rudder-go-kit/netutil"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	"github.com/rudderlabs/rudder-go-kit/stats/memstats"
 
@@ -69,9 +68,8 @@ func TestSendPostWithGzipData(t *testing.T) {
 		defer testServer.Close()
 
 		network := &netHandle{
-			logger:               logger.NewLogger().Child("network"),
-			httpClient:           http.DefaultClient,
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
+			logger:     logger.NewLogger().Child("network"),
+			httpClient: http.DefaultClient,
 		}
 		eventData := `[{"event":"Signed Up"}]`
 		var structData integrations.PostParametersT
@@ -95,10 +93,8 @@ func TestSendPostWithGzipData(t *testing.T) {
 
 	t.Run("should fail to send Gzip data when payload is missing", func(r *testing.T) {
 		network := &netHandle{
-			logger:               logger.NewLogger().Child("network"),
-			httpClient:           http.DefaultClient,
-			blockPrivateIPs:      false,
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
+			logger:     logger.NewLogger().Child("network"),
+			httpClient: http.DefaultClient,
 		}
 		eventData := `[{"event":"Signed Up"}]`
 		var structData integrations.PostParametersT
@@ -122,8 +118,7 @@ func TestSendPostWithGzipData(t *testing.T) {
 		const destType = "TEST"
 		statsStore := replaceDefaultStatsWithMemStats(r)
 		network := &netHandle{
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
-			destType:             destType,
+			destType: destType,
 		}
 		network.logger = logger.NewLogger().Child("network")
 		network.httpClient = http.DefaultClient
@@ -145,8 +140,7 @@ func TestSendPostWithGzipData(t *testing.T) {
 		const destType = "TEST"
 		statsStore := replaceDefaultStatsWithMemStats(r)
 		network := &netHandle{
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
-			destType:             destType,
+			destType: destType,
 		}
 		network.logger = logger.NewLogger().Child("network")
 		network.httpClient = http.DefaultClient
@@ -166,9 +160,7 @@ func TestSendPostWithGzipData(t *testing.T) {
 	})
 
 	t.Run("should not error with valid body", func(r *testing.T) {
-		network := &netHandle{
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
-		}
+		network := &netHandle{}
 		network.logger = logger.NewLogger().Child("network")
 		httpClient := mocksSysUtils.NewMockHTTPClientI(gomock.NewController(t))
 		network.httpClient = httpClient
@@ -195,9 +187,8 @@ func TestSendPostWithGzipData(t *testing.T) {
 
 	t.Run("should fail when gzip compression fails", func(r *testing.T) {
 		network := &netHandle{
-			logger:               logger.NewLogger().Child("network"),
-			httpClient:           http.DefaultClient,
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
+			logger:     logger.NewLogger().Child("network"),
+			httpClient: http.DefaultClient,
 		}
 		var structData integrations.PostParametersT
 		structData.RequestMethod = "POST"
@@ -236,9 +227,8 @@ func TestSendPostWithGzipData(t *testing.T) {
 		defer testServer.Close()
 
 		network := &netHandle{
-			logger:               logger.NewLogger().Child("network"),
-			httpClient:           http.DefaultClient,
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
+			logger:     logger.NewLogger().Child("network"),
+			httpClient: http.DefaultClient,
 		}
 		var structData integrations.PostParametersT
 		structData.RequestMethod = "POST"
@@ -282,9 +272,8 @@ func TestSendPostWithGzipData(t *testing.T) {
 		defer testServer.Close()
 
 		network := &netHandle{
-			logger:               logger.NewLogger().Child("network"),
-			httpClient:           http.DefaultClient,
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
+			logger:     logger.NewLogger().Child("network"),
+			httpClient: http.DefaultClient,
 		}
 		eventData := `[{"event":"Signed Up"}]`
 		var structData integrations.PostParametersT
@@ -360,8 +349,7 @@ func TestSendPostJSONMarshalPanic(t *testing.T) {
 
 func TestSendPost(t *testing.T) {
 	network := &netHandle{
-		logger:               logger.NewLogger().Child("network"),
-		blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
+		logger: logger.NewLogger().Child("network"),
 	}
 
 	t.Run("should successfully send the request to google analytics", func(t *testing.T) {
@@ -518,9 +506,8 @@ func TestSendPost(t *testing.T) {
 		defer config.Set("Router.blockPrivateIPs", originalValue)
 
 		network := &netHandle{
-			logger:               logger.NewLogger().Child("network"),
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
-			destType:             "TEST", // Set a destType for the test
+			logger:   logger.NewLogger().Child("network"),
+			destType: "TEST", // Set a destType for the test
 		}
 
 		// Properly setup the network handler with private IP blocking
@@ -540,9 +527,8 @@ func TestSendPost(t *testing.T) {
 
 	t.Run("should handle egress disabled", func(t *testing.T) {
 		network := &netHandle{
-			logger:               logger.NewLogger().Child("network"),
-			disableEgress:        true,
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
+			logger:        logger.NewLogger().Child("network"),
+			disableEgress: true,
 		}
 
 		structData := integrations.PostParametersT{
@@ -561,9 +547,8 @@ func TestSendPost(t *testing.T) {
 		defer mockCtrl.Finish()
 		mockHTTPClient := mocksSysUtils.NewMockHTTPClientI(mockCtrl)
 		network := &netHandle{
-			logger:               logger.NewLogger().Child("network"),
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
-			httpClient:           mockHTTPClient,
+			logger:     logger.NewLogger().Child("network"),
+			httpClient: mockHTTPClient,
 		}
 
 		structData := integrations.PostParametersT{
@@ -599,9 +584,8 @@ func TestSendPost(t *testing.T) {
 		defer mockCtrl.Finish()
 		mockHTTPClient := mocksSysUtils.NewMockHTTPClientI(mockCtrl)
 		network := &netHandle{
-			logger:               logger.NewLogger().Child("network"),
-			blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
-			httpClient:           mockHTTPClient,
+			logger:     logger.NewLogger().Child("network"),
+			httpClient: mockHTTPClient,
 		}
 
 		structData := integrations.PostParametersT{
@@ -635,8 +619,7 @@ func TestSendPost(t *testing.T) {
 
 func TestResponseContentType(t *testing.T) {
 	network := &netHandle{
-		logger:               logger.NewLogger().Child("network"),
-		blockPrivateIPsCIDRs: netutil.DefaultPrivateCidrRanges,
+		logger: logger.NewLogger().Child("network"),
 	}
 
 	tests := []struct {

@@ -25,6 +25,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
 	"github.com/rudderlabs/rudder-server/utils/httputil"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 type Config struct {
@@ -113,8 +114,13 @@ func NewProducer(destination *backendconfig.DestinationT, _ common.Opts) (*Googl
 	client := &GoogleCloudFunctionClientImpl{}
 	destConfig := getFunctionConfig(fnConfig)
 
+	transport, err := privateip.NewTransport(config.Default, destination.DestinationDefinition.Name)
+	if err != nil {
+		return nil, fmt.Errorf("[GoogleCloudFunction] creating transport: %w", err)
+	}
+
 	return &GoogleCloudFunctionProducer{
-		httpClient: &http.Client{Timeout: 1 * time.Second},
+		httpClient: &http.Client{Transport: transport, Timeout: 1 * time.Second},
 		client:     client,
 		config:     destConfig,
 	}, err
@@ -131,7 +137,9 @@ func (producer *GoogleCloudFunctionProducer) Produce(jsonData json.RawMessage, _
 	// Set the appropriate headers
 	req.Header.Set("Content-Type", "application/json")
 	if producer.config.shouldGenerateToken() {
-		err := producer.config.generateToken(context.Background(), producer.client)
+		// Token requests go to the token URI from the credentials, so they share the producer's transport.
+		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Transport: producer.httpClient.Transport})
+		err := producer.config.generateToken(ctx, producer.client)
 		if err != nil {
 			pkgLogger.Errorn("failed to receive token", obskit.Error(err))
 			return http.StatusUnauthorized, "Failure", fmt.Sprintf("[GoogleCloudFunction] Failed to receive token: %s", err.Error())
