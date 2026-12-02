@@ -358,6 +358,14 @@ func setupMainFlow(svcCtx context.Context, cancel context.CancelFunc, t *testing
 		t.Setenv("RSERVER_DB_POOL_SHARED", strconv.FormatBool(commonPool))
 	}
 
+	httpPortInt, err := kithelper.GetFreePort()
+	require.NoError(t, err)
+
+	httpPort = strconv.Itoa(httpPortInt)
+	t.Setenv("RSERVER_GATEWAY_WEB_PORT", httpPort)
+	// we need to use the internal rETL endpoints in this test, even for open source
+	t.Setenv("RSERVER_GATEWAY_INTERNAL_ENDPOINTS_ENABLED", "true")
+
 	t.Setenv("RSERVER_ENABLE_STATS", "false")
 	t.Setenv("RSERVER_JOBS_DB_GW_PENDING_EVENTS_ENABLED", "true")
 	t.Setenv("RSERVER_JOBS_DB_READ_CURSOR_MODE", "on")
@@ -370,15 +378,6 @@ func setupMainFlow(svcCtx context.Context, cancel context.CancelFunc, t *testing
 	disableDestinationWebhook = whUtil.NewRecorder()
 	t.Cleanup(disableDestinationWebhook.Close)
 	disableDestinationWebhookURL = disableDestinationWebhook.Server.URL
-
-	// Bind the webhooks before choosing a gateway port so their ports cannot be reused.
-	httpPortInt, err := kithelper.GetFreePort()
-	require.NoError(t, err)
-
-	httpPort = strconv.Itoa(httpPortInt)
-	t.Setenv("RSERVER_GATEWAY_WEB_PORT", httpPort)
-	// we need to use the internal rETL endpoints in this test, even for open source
-	t.Setenv("RSERVER_GATEWAY_INTERNAL_ENDPOINTS_ENABLED", "true")
 
 	kafkaHost, kafkaPort, err := net.SplitHostPort(kafkaContainer.Brokers[0])
 	require.NoError(t, err)
