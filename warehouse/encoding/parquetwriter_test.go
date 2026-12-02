@@ -1,6 +1,7 @@
 package encoding
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/xitongsys/parquet-go-source/local"
@@ -44,22 +46,34 @@ func TestParquetWriterQueuedBytesCap(t *testing.T) {
 		require.Len(t, pw.writer.Objs, 4)
 		require.NoError(t, pw.WriteRow(row))
 		require.Empty(t, pw.writer.Objs)
+
+		// The count restarts after a flush, so the next row is queued again.
+		require.NoError(t, pw.WriteRow(row))
+		require.Len(t, pw.writer.Objs, 1)
 	})
 
-	t.Run("empty strings count toward cap", func(t *testing.T) {
-		schema := make(model.TableSchema, 64)
-		row := make([]any, 64)
-		for i := range row {
-			schema[fmt.Sprintf("column_%02d", i)] = "string"
-			row[i] = ""
-		}
-		pw := newWriter(t, schema, bytesize.MB)
-		pw.maxQueuedBytes = bytesize.KB
-		for range 10 {
-			require.NoError(t, pw.WriteRow(row))
-			require.Empty(t, pw.writer.Objs)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		cell any
+	}{
+		{"empty strings", ""},
+		{"nil cells", nil},
+	} {
+		t.Run(tc.name+" count toward cap", func(t *testing.T) {
+			schema := make(model.TableSchema, 64)
+			row := make([]any, 64)
+			for i := range row {
+				schema[fmt.Sprintf("column_%02d", i)] = "string"
+				row[i] = tc.cell
+			}
+			pw := newWriter(t, schema, bytesize.MB)
+			pw.maxQueuedBytes = bytesize.KB
+			for range 10 {
+				require.NoError(t, pw.WriteRow(row))
+				require.Empty(t, pw.writer.Objs)
+			}
+		})
+	}
 }
 
 func TestParquetWriterLoadFileMemory(t *testing.T) {
@@ -81,7 +95,10 @@ func TestParquetWriterLoadFileMemory(t *testing.T) {
 	measure := func(shape string, pageSize int64) [2]uint64 {
 		t.Helper()
 		// Use a fresh process for each page size so prior runs do not change GC pacing.
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestParquetWriterLoadFileMemory$")
+		// t.Context() is only canceled once the test returns, so bound the child explicitly.
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestParquetWriterLoadFileMemory$")
 		cmd.Env = append(os.Environ(), pageSizeEnv+"="+strconv.FormatInt(pageSize, 10), shapeEnv+"="+shape)
 		output, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(output))
@@ -197,7 +214,8 @@ func writeParquetMemoryTestFile(t *testing.T, shape string, pageSize int64) [2]u
 			}
 			runtime.GC()
 			runtime.ReadMemStats(&memory)
-			live[checkpoint] = memory.HeapAlloc - baseline
+			// Live heap can drop below the baseline; clamp instead of wrapping.
+			live[checkpoint] = memory.HeapAlloc - min(memory.HeapAlloc, baseline)
 		}
 	}
 	require.NoError(t, writer.Close())
