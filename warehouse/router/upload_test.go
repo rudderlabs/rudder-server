@@ -758,7 +758,7 @@ func TestUploadJob_GetLoadFilesMetadata(t *testing.T) {
 	}{
 		{
 			name:              "query with upload ID",
-			expectedLoadFiles: 4,
+			expectedLoadFiles: 5,
 		},
 		{
 			name:              "query with upload ID and table name",
@@ -774,6 +774,11 @@ func TestUploadJob_GetLoadFilesMetadata(t *testing.T) {
 		{
 			name:              "query with upload ID and limit",
 			limit:             1,
+			expectedLoadFiles: 1,
+		},
+		{
+			name:              "query with table name containing a quote",
+			tableName:         "test'table",
 			expectedLoadFiles: 1,
 		},
 	}
@@ -808,6 +813,10 @@ func TestUploadJob_GetLoadFilesMetadata(t *testing.T) {
 				{
 					UploadID:  job.upload.ID,
 					TableName: "test_table2",
+				},
+				{
+					UploadID:  job.upload.ID,
+					TableName: "test'table",
 				},
 			}
 			err := repo.NewLoadFiles(db, conf).Insert(ctx, loadFiles)
