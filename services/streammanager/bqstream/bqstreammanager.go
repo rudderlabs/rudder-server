@@ -183,6 +183,9 @@ func handleInsertError(err error) (statusCode int, responseMessage string) {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return http.StatusGatewayTimeout, createErr(err, "timeout in data insertion").Error()
 	}
+	if errors.Is(err, privateip.ErrDenied) {
+		return http.StatusForbidden, createErr(err, "error in data insertion").Error()
+	}
 	if _, ok := errors.AsType[bigquery.PutMultiError](err); ok {
 		return http.StatusBadRequest, createErr(err, "error in data insertion").Error()
 	}

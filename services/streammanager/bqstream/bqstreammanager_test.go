@@ -460,7 +460,7 @@ func TestProduceBlocksPrivateIPTokenURI(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	produce := func(t *testing.T, blockPrivateIPs bool) string {
+	produce := func(t *testing.T, blockPrivateIPs bool) (int, string) {
 		config.Set("Router.BQSTREAM.blockPrivateIPs", blockPrivateIPs)
 		t.Cleanup(config.Reset)
 		tokenRequests.Store(0)
@@ -470,19 +470,21 @@ func TestProduceBlocksPrivateIPTokenURI(t *testing.T) {
 		}, common.Opts{Timeout: 10 * time.Second})
 		require.NoError(t, err)
 		defer func() { _ = producer.Close() }()
-		_, respStatus, responseMessage := producer.Produce([]byte(`{"datasetId":"dataset","tableId":"table","properties":{"id":"1"}}`), nil)
+		statusCode, respStatus, responseMessage := producer.Produce([]byte(`{"datasetId":"dataset","tableId":"table","properties":{"id":"1"}}`), nil)
 		require.Equal(t, "Failure", respStatus)
-		return responseMessage
+		return statusCode, responseMessage
 	}
 
 	t.Run("blocked", func(t *testing.T) {
-		responseMessage := produce(t, true)
+		statusCode, responseMessage := produce(t, true)
+		require.Equal(t, http.StatusForbidden, statusCode)
 		require.Contains(t, responseMessage, privateip.ErrDenied.Error())
 		require.Zero(t, tokenRequests.Load())
 	})
 
 	t.Run("allowed", func(t *testing.T) {
-		responseMessage := produce(t, false)
+		statusCode, responseMessage := produce(t, false)
+		require.NotEqual(t, http.StatusForbidden, statusCode)
 		require.NotContains(t, responseMessage, privateip.ErrDenied.Error())
 		require.Positive(t, tokenRequests.Load())
 	})
