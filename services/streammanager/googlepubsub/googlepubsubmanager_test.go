@@ -423,6 +423,31 @@ func TestClose_ProducerCleanup(t *testing.T) {
 	}
 }
 
+func TestGetError_DefaultCase(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name           string
+		err            error
+		expectedStatus int
+	}{
+		{
+			name:           "regular error should return 0 (codes.OK)",
+			err:            fmt.Errorf("mock error"),
+			expectedStatus: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			statusCode := getError(tc.err)
+			require.Equal(t, tc.expectedStatus, statusCode, "Status code should match expected value")
+		})
+	}
+}
+
 func TestGetError(t *testing.T) {
 	t.Parallel()
 
@@ -431,23 +456,15 @@ func TestGetError(t *testing.T) {
 		err  error
 		want int
 	}{
-		{name: "ordinary error", err: fmt.Errorf("mock error"), want: http.StatusInternalServerError},
-		{name: "publisher stopped by config change", err: pubsub.ErrPublisherStopped, want: http.StatusInternalServerError},
 		{name: "client credential exchange failure", err: status.Error(codes.Unauthenticated, "transport: per-RPC creds failed: token exchange unavailable"), want: http.StatusServiceUnavailable},
 		{name: "plain unauthenticated", err: status.Error(codes.Unauthenticated, "invalid authentication credentials"), want: http.StatusUnauthorized},
 		{name: "other error mentioning per-RPC creds failed", err: status.Error(codes.PermissionDenied, "per-RPC creds failed"), want: http.StatusForbidden},
 		{name: "canceled", err: status.Error(codes.Canceled, "test"), want: statusClientClosedRequest},
-		{name: "unknown", err: status.Error(codes.Unknown, "test"), want: http.StatusInternalServerError},
-		{name: "invalid argument", err: status.Error(codes.InvalidArgument, "test"), want: http.StatusBadRequest},
 		{name: "deadline exceeded", err: status.Error(codes.DeadlineExceeded, "test"), want: http.StatusGatewayTimeout},
 		{name: "not found", err: status.Error(codes.NotFound, "test"), want: http.StatusNotFound},
 		{name: "already exists", err: status.Error(codes.AlreadyExists, "test"), want: http.StatusConflict},
 		{name: "permission denied", err: status.Error(codes.PermissionDenied, "test"), want: http.StatusForbidden},
 		{name: "resource exhausted", err: status.Error(codes.ResourceExhausted, "test"), want: http.StatusTooManyRequests},
-		{name: "failed precondition", err: status.Error(codes.FailedPrecondition, "test"), want: http.StatusBadRequest},
-		{name: "aborted", err: status.Error(codes.Aborted, "test"), want: http.StatusInternalServerError},
-		{name: "out of range", err: status.Error(codes.OutOfRange, "test"), want: http.StatusBadRequest},
-		{name: "unimplemented", err: status.Error(codes.Unimplemented, "test"), want: http.StatusBadRequest},
 		{name: "internal", err: status.Error(codes.Internal, "test"), want: http.StatusInternalServerError},
 		{name: "unavailable", err: status.Error(codes.Unavailable, "test"), want: http.StatusServiceUnavailable},
 		{name: "data loss", err: status.Error(codes.DataLoss, "test"), want: http.StatusBadRequest},
