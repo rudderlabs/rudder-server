@@ -341,6 +341,16 @@ func (lt *loadTable) Validate(ctx context.Context) error {
 	return nil
 }
 
+// tempFilePath returns a unique path inside the connection testing folder.
+// It must not include any caller-supplied value (e.g. the destination type), since that would allow escaping the folder.
+func tempFilePath(tmpDirPath, loadFileType string) string {
+	return filepath.Join(
+		tmpDirPath,
+		connectionTestingFolder,
+		fmt.Sprintf("%s.%d.%s", warehouseutils.RandHex(), time.Now().Unix(), warehouseutils.GetLoadFileFormat(loadFileType)),
+	)
+}
+
 // CreateTempLoadFile creates a temporary load file.
 func CreateTempLoadFile(dest *backendconfig.DestinationT) (string, error) {
 	var (
@@ -356,14 +366,7 @@ func CreateTempLoadFile(dest *backendconfig.DestinationT) (string, error) {
 	if tmpDirPath, err = misc.GetTmpDir(); err != nil {
 		return "", fmt.Errorf("create tmp dir: %w", err)
 	}
-	filePath = fmt.Sprintf("%v/%v/%v.%v.%v.%v",
-		tmpDirPath,
-		connectionTestingFolder,
-		destinationType,
-		warehouseutils.RandHex(),
-		time.Now().Unix(),
-		warehouseutils.GetLoadFileFormat(loadFileType),
-	)
+	filePath = tempFilePath(tmpDirPath, loadFileType)
 	if err = os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
 		return "", fmt.Errorf("create directory: %w", err)
 	}
@@ -404,6 +407,9 @@ func uploadFile(ctx context.Context, dest *backendconfig.DestinationT, filePath 
 		prefixes        = []string{connectionTestingFolder, destinationType, warehouseutils.RandHex(), time.Now().Format("01-02-2006")}
 	)
 
+	// cleanup, regardless of whether the upload is attempted
+	defer misc.RemoveFilePaths(filePath)
+
 	if fm, err = createFileManager(dest); err != nil {
 		return filemanager.UploadedFile{}, err
 	}
@@ -412,8 +418,6 @@ func uploadFile(ctx context.Context, dest *backendconfig.DestinationT, filePath 
 		return filemanager.UploadedFile{}, fmt.Errorf("opening file: %w", err)
 	}
 
-	// cleanup
-	defer misc.RemoveFilePaths(filePath)
 	defer func() { _ = uploadFile.Close() }()
 
 	if output, err = fm.Upload(ctx, uploadFile, prefixes...); err != nil {
@@ -457,14 +461,7 @@ func downloadFile(ctx context.Context, dest *backendconfig.DestinationT, locatio
 		return fmt.Errorf("create tmp dir: %w", err)
 	}
 
-	filePath = fmt.Sprintf("%v/%v/%v.%v.%v.%v",
-		tmpDirPath,
-		connectionTestingFolder,
-		destinationType,
-		warehouseutils.RandHex(),
-		time.Now().Unix(),
-		warehouseutils.GetLoadFileFormat(loadFileType),
-	)
+	filePath = tempFilePath(tmpDirPath, loadFileType)
 	if err = os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
 		return fmt.Errorf("create directory: %w", err)
 	}
