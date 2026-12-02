@@ -526,7 +526,7 @@ func PulsarResource(t *testing.T) *pulsardocker.Resource {
 
 func TestJobsForwarderCompressionType(t *testing.T) {
 	for value, expected := range map[string]pulsarType.CompressionType{
-		"":        pulsarType.SNAPPY, // default
+		"":        pulsarType.NoCompression, // default
 		"none":    pulsarType.NoCompression,
 		"lz4":     pulsarType.LZ4,
 		"zlib":    pulsarType.ZLib,
