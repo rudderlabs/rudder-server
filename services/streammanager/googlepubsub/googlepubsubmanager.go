@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -195,7 +196,7 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 	if pbs == nil {
 		respStatus = "Failure"
 		responseMessage = "[GooglePubSub] error :: Could not create producer"
-		return 400, respStatus, responseMessage
+		return http.StatusBadRequest, respStatus, responseMessage
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), pbs.opts.Timeout)
 	defer cancel()
@@ -206,13 +207,13 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 	} else {
 		respStatus = "Failure"
 		responseMessage = "[GooglePubSub] error :: message from payload not found"
-		return 400, respStatus, responseMessage
+		return http.StatusBadRequest, respStatus, responseMessage
 	}
 	value, err := jsonrs.Marshal(data)
 	if err != nil {
 		respStatus = "Failure"
 		pkgLogger.Errorn("[GooglePubSub] error", obskit.Error(err))
-		statusCode := 400
+		statusCode := http.StatusBadRequest
 		responseMessage = "[GooglePubSub] error  :: " + err.Error()
 		return statusCode, respStatus, responseMessage
 	}
@@ -220,24 +221,24 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 	if parsedJSON.Get("topicId").Value() == nil {
 		respStatus = "Failure"
 		responseMessage = "[GooglePubSub] error  :: Topic Id not found"
-		return 400, respStatus, responseMessage
+		return http.StatusBadRequest, respStatus, responseMessage
 	}
 	topicIdString, ok := parsedJSON.Get("topicId").Value().(string)
 	if !ok {
 		respStatus = "Failure"
 		responseMessage = "[GooglePubSub] error :: Could not parse topic id to string"
 		pkgLogger.Errorn("[GooglePubSub] response error", logger.NewStringField("responseMessage", responseMessage))
-		statusCode := 400
+		statusCode := http.StatusBadRequest
 		return statusCode, respStatus, responseMessage
 	}
 	if topicIdString == "" {
 		respStatus = "Failure"
 		responseMessage = "[GooglePubSub] error :: empty topic id string"
-		return 400, respStatus, responseMessage
+		return http.StatusBadRequest, respStatus, responseMessage
 	}
 	topic := pbs.topicMap[topicIdString]
 	if topic == nil {
-		statusCode = 400
+		statusCode = http.StatusBadRequest
 		responseMessage = "[GooglePubSub] error :: Topic not found in project"
 		respStatus = "Failure"
 		return statusCode, respStatus, responseMessage
@@ -270,7 +271,7 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
-			statusCode = 504
+			statusCode = http.StatusGatewayTimeout
 		} else {
 			statusCode = getError(err)
 		}
@@ -281,7 +282,7 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 		responseMessage = "Message publish with serverID" + serverID
 	}
 	respStatus = "Success"
-	return 200, respStatus, responseMessage
+	return http.StatusOK, respStatus, responseMessage
 }
 
 // Close closes a given producer
@@ -300,37 +301,40 @@ func (producer *GooglePubSubProducer) Close() error {
 	return err
 }
 
+// statusClientClosedRequest is the non-standard 499 Client Closed Request status, which net/http has no constant for.
+const statusClientClosedRequest = 499
+
 func getError(err error) (statusCode int) {
 	if status.Code(err) == codes.Unauthenticated && strings.Contains(status.Convert(err).Message(), "per-RPC creds failed") {
-		return 503
+		return http.StatusServiceUnavailable
 	}
 	switch status.Code(err) {
 	case codes.Canceled:
-		statusCode = 499
+		statusCode = statusClientClosedRequest
 	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange, codes.Unimplemented, codes.DataLoss:
-		statusCode = 400
+		statusCode = http.StatusBadRequest
 	case codes.Unknown, codes.Aborted:
 		// Retryable, as in the Pub/Sub client's own Publish retry policy. Non-gRPC errors such as
 		// pubsub.ErrPublisherStopped (producer closed by a config change mid-publish) also land here.
-		statusCode = 500
+		statusCode = http.StatusInternalServerError
 	case codes.DeadlineExceeded:
-		statusCode = 504
+		statusCode = http.StatusGatewayTimeout
 	case codes.NotFound:
-		statusCode = 404
+		statusCode = http.StatusNotFound
 	case codes.AlreadyExists:
-		statusCode = 409
+		statusCode = http.StatusConflict
 	case codes.PermissionDenied:
-		statusCode = 403
+		statusCode = http.StatusForbidden
 	case codes.ResourceExhausted:
-		statusCode = 429
+		statusCode = http.StatusTooManyRequests
 	case codes.Internal:
-		statusCode = 500
+		statusCode = http.StatusInternalServerError
 	case codes.Unavailable:
-		statusCode = 503
+		statusCode = http.StatusServiceUnavailable
 	case codes.Unauthenticated:
-		statusCode = 401
+		statusCode = http.StatusUnauthorized
 	default:
-		statusCode = 400
+		statusCode = http.StatusBadRequest
 	}
 	return statusCode
 }

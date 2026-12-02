@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -57,7 +58,7 @@ func Test_Timeout(t *testing.T) {
 	json := `{"topicId": "my-topic", "message": "{}"}`
 	statusCode, respStatus, responseMessage := producer.Produce([]byte(json), nil)
 
-	const expectedStatusCode = 504
+	const expectedStatusCode = http.StatusGatewayTimeout
 	if statusCode != expectedStatusCode {
 		t.Errorf("Expected status code %d, got %d.", expectedStatusCode, statusCode)
 	}
@@ -266,56 +267,56 @@ func TestProduce_MessageValidation(t *testing.T) {
 		{
 			name:               "valid message should succeed",
 			jsonData:           `{"topicId": "my-topic", "message": {"key": "value"}}`,
-			expectedStatusCode: 200,
+			expectedStatusCode: http.StatusOK,
 			expectedRespStatus: "Success",
 			expectedMessage:    "Message publish with serverID",
 		},
 		{
 			name:               "message with attributes should succeed",
 			jsonData:           `{"topicId": "my-topic", "message": {"key": "value"}, "attributes": {"attr1": "value1", "attr2": "value2"}}`,
-			expectedStatusCode: 200,
+			expectedStatusCode: http.StatusOK,
 			expectedRespStatus: "Success",
 			expectedMessage:    "Message publish with serverID",
 		},
 		{
 			name:               "missing message should fail with 400",
 			jsonData:           `{"topicId": "my-topic"}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "message from payload not found",
 		},
 		{
 			name:               "missing topic ID should fail with 400",
 			jsonData:           `{"message": {"key": "value"}}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "Topic Id not found",
 		},
 		{
 			name:               "empty topic ID should fail with 400",
 			jsonData:           `{"topicId": "", "message": {"key": "value"}}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "empty topic id string",
 		},
 		{
 			name:               "non-string topic ID should fail with 400",
 			jsonData:           `{"topicId": 123, "message": {"key": "value"}}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "Could not parse topic id to string",
 		},
 		{
 			name:               "topic not found should fail with 400",
 			jsonData:           `{"topicId": "non-existent-topic", "message": {"key": "value"}}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "Topic not found in project",
 		},
 		{
 			name:               "invalid JSON should fail with 400",
 			jsonData:           `invalid json`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "[GooglePubSub] error",
 		},
@@ -430,26 +431,26 @@ func TestGetError(t *testing.T) {
 		err  error
 		want int
 	}{
-		{name: "ordinary error", err: fmt.Errorf("mock error"), want: 500},
-		{name: "publisher stopped by config change", err: pubsub.ErrPublisherStopped, want: 500},
-		{name: "client credential exchange failure", err: status.Error(codes.Unauthenticated, "transport: per-RPC creds failed: token exchange unavailable"), want: 503},
-		{name: "plain unauthenticated", err: status.Error(codes.Unauthenticated, "invalid authentication credentials"), want: 401},
-		{name: "other error mentioning per-RPC creds failed", err: status.Error(codes.PermissionDenied, "per-RPC creds failed"), want: 403},
-		{name: "canceled", err: status.Error(codes.Canceled, "test"), want: 499},
-		{name: "unknown", err: status.Error(codes.Unknown, "test"), want: 500},
-		{name: "invalid argument", err: status.Error(codes.InvalidArgument, "test"), want: 400},
-		{name: "deadline exceeded", err: status.Error(codes.DeadlineExceeded, "test"), want: 504},
-		{name: "not found", err: status.Error(codes.NotFound, "test"), want: 404},
-		{name: "already exists", err: status.Error(codes.AlreadyExists, "test"), want: 409},
-		{name: "permission denied", err: status.Error(codes.PermissionDenied, "test"), want: 403},
-		{name: "resource exhausted", err: status.Error(codes.ResourceExhausted, "test"), want: 429},
-		{name: "failed precondition", err: status.Error(codes.FailedPrecondition, "test"), want: 400},
-		{name: "aborted", err: status.Error(codes.Aborted, "test"), want: 500},
-		{name: "out of range", err: status.Error(codes.OutOfRange, "test"), want: 400},
-		{name: "unimplemented", err: status.Error(codes.Unimplemented, "test"), want: 400},
-		{name: "internal", err: status.Error(codes.Internal, "test"), want: 500},
-		{name: "unavailable", err: status.Error(codes.Unavailable, "test"), want: 503},
-		{name: "data loss", err: status.Error(codes.DataLoss, "test"), want: 400},
+		{name: "ordinary error", err: fmt.Errorf("mock error"), want: http.StatusInternalServerError},
+		{name: "publisher stopped by config change", err: pubsub.ErrPublisherStopped, want: http.StatusInternalServerError},
+		{name: "client credential exchange failure", err: status.Error(codes.Unauthenticated, "transport: per-RPC creds failed: token exchange unavailable"), want: http.StatusServiceUnavailable},
+		{name: "plain unauthenticated", err: status.Error(codes.Unauthenticated, "invalid authentication credentials"), want: http.StatusUnauthorized},
+		{name: "other error mentioning per-RPC creds failed", err: status.Error(codes.PermissionDenied, "per-RPC creds failed"), want: http.StatusForbidden},
+		{name: "canceled", err: status.Error(codes.Canceled, "test"), want: statusClientClosedRequest},
+		{name: "unknown", err: status.Error(codes.Unknown, "test"), want: http.StatusInternalServerError},
+		{name: "invalid argument", err: status.Error(codes.InvalidArgument, "test"), want: http.StatusBadRequest},
+		{name: "deadline exceeded", err: status.Error(codes.DeadlineExceeded, "test"), want: http.StatusGatewayTimeout},
+		{name: "not found", err: status.Error(codes.NotFound, "test"), want: http.StatusNotFound},
+		{name: "already exists", err: status.Error(codes.AlreadyExists, "test"), want: http.StatusConflict},
+		{name: "permission denied", err: status.Error(codes.PermissionDenied, "test"), want: http.StatusForbidden},
+		{name: "resource exhausted", err: status.Error(codes.ResourceExhausted, "test"), want: http.StatusTooManyRequests},
+		{name: "failed precondition", err: status.Error(codes.FailedPrecondition, "test"), want: http.StatusBadRequest},
+		{name: "aborted", err: status.Error(codes.Aborted, "test"), want: http.StatusInternalServerError},
+		{name: "out of range", err: status.Error(codes.OutOfRange, "test"), want: http.StatusBadRequest},
+		{name: "unimplemented", err: status.Error(codes.Unimplemented, "test"), want: http.StatusBadRequest},
+		{name: "internal", err: status.Error(codes.Internal, "test"), want: http.StatusInternalServerError},
+		{name: "unavailable", err: status.Error(codes.Unavailable, "test"), want: http.StatusServiceUnavailable},
+		{name: "data loss", err: status.Error(codes.DataLoss, "test"), want: http.StatusBadRequest},
 	}
 
 	for _, tt := range tests {
@@ -479,7 +480,7 @@ func TestProducerNilClient_ErrorHandling(t *testing.T) {
 				conf:   nil,
 			},
 			jsonData:           `{"topicId": "my-topic", "message": {"key": "value"}}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "Could not create producer",
 		},
@@ -516,13 +517,13 @@ func TestProducerWithTimeout_Behavior(t *testing.T) {
 		{
 			name:               "very short timeout should result in 504 gateway timeout",
 			timeout:            1 * time.Microsecond,
-			expectedStatusCode: 504,
+			expectedStatusCode: http.StatusGatewayTimeout,
 			expectedBehavior:   "Gateway Timeout",
 		},
 		{
 			name:               "reasonable timeout should result in 200 success",
 			timeout:            10 * time.Second,
-			expectedStatusCode: 200,
+			expectedStatusCode: http.StatusOK,
 			expectedBehavior:   "Success",
 		},
 	}

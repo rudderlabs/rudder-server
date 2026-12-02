@@ -1,6 +1,7 @@
 package googlepubsub
 
 import (
+	"net/http"
 	"os"
 	"testing"
 	"time"
@@ -80,14 +81,14 @@ func TestIntegrationWorkloadIdentityFederation(t *testing.T) {
 			poolID:               fixture.ServiceAccount.PoolID,
 			providerID:           fixture.ServiceAccount.ProviderID,
 			targetServiceAccount: fixture.ServiceAccount.TargetServiceAccount,
-			wantStatusCode:       200,
+			wantStatusCode:       http.StatusOK,
 		},
 		{
 			name:           "federated identities",
 			workspaceID:    fixture.WorkspaceID,
 			poolID:         fixture.FederatedIdentities.PoolID,
 			providerID:     fixture.FederatedIdentities.ProviderID,
-			wantStatusCode: 200,
+			wantStatusCode: http.StatusOK,
 		},
 		{
 			name:                 "service account impersonation rejects another workspace",
@@ -95,14 +96,14 @@ func TestIntegrationWorkloadIdentityFederation(t *testing.T) {
 			poolID:               fixture.ServiceAccount.PoolID,
 			providerID:           fixture.ServiceAccount.ProviderID,
 			targetServiceAccount: fixture.ServiceAccount.TargetServiceAccount,
-			wantStatusCode:       503,
+			wantStatusCode:       http.StatusServiceUnavailable,
 		},
 		{
 			name:           "federated identities reject another workspace",
 			workspaceID:    wifOtherWorkspaceID,
 			poolID:         fixture.FederatedIdentities.PoolID,
 			providerID:     fixture.FederatedIdentities.ProviderID,
-			wantStatusCode: 503,
+			wantStatusCode: http.StatusServiceUnavailable,
 		},
 	}
 	for _, tc := range tests {
@@ -132,7 +133,7 @@ func TestIntegrationWorkloadIdentityFederation(t *testing.T) {
 			require.NoError(t, err)
 			statusCode, _, responseMessage := producer.Produce(payload, nil)
 			require.Equal(t, tc.wantStatusCode, statusCode, responseMessage)
-			if tc.wantStatusCode != 200 {
+			if tc.wantStatusCode != http.StatusOK {
 				require.Contains(t, responseMessage, "per-RPC creds failed")
 			}
 		})
