@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.94.1](https://github.com/rudderlabs/rudder-server/compare/v1.94.0...v1.94.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* streammanager clients ignore the private IP block ([#7664](https://github.com/rudderlabs/rudder-server/issues/7664)) ([5c73416](https://github.com/rudderlabs/rudder-server/commit/5c73416e30eee5a2cc74a914899778789e2f8ac4))
+
 ## [1.94.0](https://github.com/rudderlabs/rudder-server/compare/v1.93.0...v1.94.0) (2026-11-23)
 
 
