@@ -316,6 +316,7 @@ jobs:
           - services/dedup
           - suppression-backup-service
           - warehouse
+          - warehouse/encoding
         include:
           - package: services
             exclude: services/rsources
@@ -323,6 +324,7 @@ jobs:
             exclude: services/dedup
           - package: warehouse
             race: true
+            exclude: warehouse/encoding
           - package: router
             exclude: router/batchrouter/asyncdestinationmanager/bing-ads
           - package: integration_test/snowpipestreaming

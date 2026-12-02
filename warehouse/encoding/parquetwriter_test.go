@@ -88,9 +88,6 @@ func TestParquetWriterLoadFileMemory(t *testing.T) {
 		fmt.Printf("%s%d,%d\n", livePrefix, live[0], live[1])
 		return
 	}
-	if os.Getenv("SLOW") != "1" {
-		t.Skip("set SLOW=1 to run the parquet load-file memory test")
-	}
 
 	measure := func(shape string, pageSize int64) [2]uint64 {
 		t.Helper()
