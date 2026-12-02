@@ -307,8 +307,12 @@ func getError(err error) (statusCode int) {
 	switch status.Code(err) {
 	case codes.Canceled:
 		statusCode = 499
-	case codes.Unknown, codes.InvalidArgument, codes.FailedPrecondition, codes.Aborted, codes.OutOfRange, codes.Unimplemented, codes.DataLoss:
+	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange, codes.Unimplemented, codes.DataLoss:
 		statusCode = 400
+	case codes.Unknown, codes.Aborted:
+		// Retryable, as in the Pub/Sub client's own Publish retry policy. Non-gRPC errors such as
+		// pubsub.ErrPublisherStopped (producer closed by a config change mid-publish) also land here.
+		statusCode = 500
 	case codes.DeadlineExceeded:
 		statusCode = 504
 	case codes.NotFound:

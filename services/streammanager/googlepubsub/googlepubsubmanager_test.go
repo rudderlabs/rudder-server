@@ -430,12 +430,13 @@ func TestGetError(t *testing.T) {
 		err  error
 		want int
 	}{
-		{name: "ordinary error", err: fmt.Errorf("mock error"), want: 400},
+		{name: "ordinary error", err: fmt.Errorf("mock error"), want: 500},
+		{name: "publisher stopped by config change", err: pubsub.ErrPublisherStopped, want: 500},
 		{name: "client credential exchange failure", err: status.Error(codes.Unauthenticated, "transport: per-RPC creds failed: token exchange unavailable"), want: 503},
 		{name: "plain unauthenticated", err: status.Error(codes.Unauthenticated, "invalid authentication credentials"), want: 401},
 		{name: "other error mentioning per-RPC creds failed", err: status.Error(codes.PermissionDenied, "per-RPC creds failed"), want: 403},
 		{name: "canceled", err: status.Error(codes.Canceled, "test"), want: 499},
-		{name: "unknown", err: status.Error(codes.Unknown, "test"), want: 400},
+		{name: "unknown", err: status.Error(codes.Unknown, "test"), want: 500},
 		{name: "invalid argument", err: status.Error(codes.InvalidArgument, "test"), want: 400},
 		{name: "deadline exceeded", err: status.Error(codes.DeadlineExceeded, "test"), want: 504},
 		{name: "not found", err: status.Error(codes.NotFound, "test"), want: 404},
@@ -443,7 +444,7 @@ func TestGetError(t *testing.T) {
 		{name: "permission denied", err: status.Error(codes.PermissionDenied, "test"), want: 403},
 		{name: "resource exhausted", err: status.Error(codes.ResourceExhausted, "test"), want: 429},
 		{name: "failed precondition", err: status.Error(codes.FailedPrecondition, "test"), want: 400},
-		{name: "aborted", err: status.Error(codes.Aborted, "test"), want: 400},
+		{name: "aborted", err: status.Error(codes.Aborted, "test"), want: 500},
 		{name: "out of range", err: status.Error(codes.OutOfRange, "test"), want: 400},
 		{name: "unimplemented", err: status.Error(codes.Unimplemented, "test"), want: 400},
 		{name: "internal", err: status.Error(codes.Internal, "test"), want: 500},
