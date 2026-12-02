@@ -23,6 +23,7 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 type Config struct {
@@ -106,7 +107,11 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*BQStr
 	// insertAll endpoint accepts gzipped bodies via Content-Encoding: gzip
 	// (see https://github.com/googleapis/google-cloud-go/issues/1919).
 	compress := config.GetBoolVar(false, "Router.BQSTREAM.enableCompression")
-	httpClient, err := newHTTPClient(ctx, compress, opts...)
+	dialer, err := privateip.NewDialer(config.Default, destination.DestinationDefinition.Name)
+	if err != nil {
+		return nil, createErr(err, "error while creating dialer")
+	}
+	httpClient, err := newHTTPClient(ctx, dialer, compress, opts...)
 	if err != nil {
 		return nil, createErr(err, "error while creating http client")
 	}

@@ -9,12 +9,16 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"golang.org/x/oauth2"
+
+	"github.com/rudderlabs/rudder-go-kit/config"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	mock_googlecloudfunction "github.com/rudderlabs/rudder-server/mocks/services/streammanager/googlecloudfunction"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 var validData = "{\"type\": \"track\", \"event\": \"checkout started\"}"
@@ -263,4 +267,35 @@ func TestNewProduceWhenRequestTimedout(t *testing.T) {
 	assert.Equal(t, http.StatusAccepted, statusCode)
 	assert.Equal(t, "Success", responseStatus)
 	assert.Contains(t, responseMessage, "Function is called")
+}
+
+func TestProduceBlocksPrivateIPs(t *testing.T) {
+	testSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(validData))
+	}))
+	defer testSrv.Close()
+
+	newProducer := func(t *testing.T, blockPrivateIPs bool) *GoogleCloudFunctionProducer {
+		config.Set("Router.GOOGLE_CLOUD_FUNCTION.blockPrivateIPs", blockPrivateIPs)
+		t.Cleanup(config.Reset)
+		producer, err := NewProducer(&backendconfig.DestinationT{
+			Config:                map[string]any{"googleCloudFunctionUrl": testSrv.URL},
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "GOOGLE_CLOUD_FUNCTION"},
+		}, common.Opts{})
+		require.NoError(t, err)
+		return producer
+	}
+
+	t.Run("blocked", func(t *testing.T) {
+		statusCode, responseStatus, responseMessage := newProducer(t, true).Produce([]byte(validData), nil)
+		require.Equal(t, http.StatusBadRequest, statusCode)
+		require.Equal(t, "Failure", responseStatus)
+		require.Contains(t, responseMessage, privateip.ErrDenied.Error())
+	})
+
+	t.Run("allowed", func(t *testing.T) {
+		statusCode, responseStatus, _ := newProducer(t, false).Produce([]byte(validData), nil)
+		require.Equal(t, http.StatusOK, statusCode)
+		require.Equal(t, "Success", responseStatus)
+	})
 }
