@@ -94,7 +94,7 @@ require (
 	github.com/rudderlabs/compose-test v0.1.5
 	github.com/rudderlabs/keydb v1.6.0
 	github.com/rudderlabs/rudder-cp-sdk v1.6.0
-	github.com/rudderlabs/rudder-go-kit v0.86.1
+	github.com/rudderlabs/rudder-go-kit v0.86.2
 	github.com/rudderlabs/rudder-observability-kit v0.0.8
 	github.com/rudderlabs/rudder-schemas v0.12.1
 	github.com/rudderlabs/rudder-transformer/go v1.164.0
