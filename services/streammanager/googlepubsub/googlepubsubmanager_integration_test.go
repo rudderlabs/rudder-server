@@ -15,9 +15,7 @@ import (
 )
 
 const (
-	wifCredentialsKey        = "BIGQUERY_WIF_INTEGRATION_TEST_CREDENTIALS"
-	wifAWSAccessKeyIDKey     = "WIF_INTEGRATION_TEST_AWS_ACCESS_KEY_ID"
-	wifAWSSecretAccessKeyKey = "WIF_INTEGRATION_TEST_AWS_SECRET_ACCESS_KEY"
+	wifCredentialsKey = "BIGQUERY_WIF_INTEGRATION_TEST_CREDENTIALS"
 	// wifTestTopic lives in the fixture's project and grants roles/pubsub.publisher to the
 	// impersonated service account and to the fixture workspace's federated principal.
 	wifTestTopic = "rudder-server-wif-integration-test"
@@ -30,13 +28,11 @@ const (
 // account impersonation and federated identities, and checks that another workspace's
 // credentials are rejected with a retryable status.
 func TestIntegrationWorkloadIdentityFederation(t *testing.T) {
-	for _, key := range []string{wifCredentialsKey, wifAWSAccessKeyIDKey, wifAWSSecretAccessKeyKey} {
-		if os.Getenv(key) == "" {
-			if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
-				t.Fatalf("%s environment variable not set", key)
-			}
-			t.Skipf("%s environment variable not set", key)
+	if os.Getenv(wifCredentialsKey) == "" {
+		if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
+			t.Fatalf("%s environment variable not set", wifCredentialsKey)
 		}
+		t.Skipf("%s environment variable not set", wifCredentialsKey)
 	}
 
 	var fixture struct {
@@ -65,10 +61,8 @@ func TestIntegrationWorkloadIdentityFederation(t *testing.T) {
 	require.NotEmpty(t, fixture.FederatedIdentities.PoolID)
 	require.NotEmpty(t, fixture.FederatedIdentities.ProviderID)
 
-	// The test role is assumed with static AWS keys, scoped to this test so other tests in
-	// the package keep their own AWS configuration.
-	t.Setenv("AWS_ACCESS_KEY_ID", os.Getenv(wifAWSAccessKeyIDKey))
-	t.Setenv("AWS_SECRET_ACCESS_KEY", os.Getenv(wifAWSSecretAccessKeyKey))
+	// CI assumes this role with static AWS keys from the default credential chain, as the
+	// BigQuery integration test does.
 	t.Setenv("RUDDER_GCP_FEDERATION_AWS_ROLE_ARN", fixture.AWSRoleARN)
 	t.Setenv("AWS_CA_BUNDLE", "")
 
