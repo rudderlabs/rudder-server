@@ -18,11 +18,13 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/api/sheets/v4"
 
+	kitconfig "github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 type Config struct {
@@ -64,7 +66,12 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Googl
 		return nil, fmt.Errorf("[GoogleSheets] error  :: error in GoogleSheets while parsing destination config:: %w", err)
 	}
 
-	opts, err := prepareClientOptions(&config)
+	transport, err := privateip.NewTransport(kitconfig.Default, destination.DestinationDefinition.Name)
+	if err != nil {
+		return nil, fmt.Errorf("[GoogleSheets] error :: creating transport :: %w", err)
+	}
+
+	opts, err := prepareClientOptions(&config, transport)
 	if err != nil {
 		return nil, fmt.Errorf("[GoogleSheets] error :: preparing client options :: %w", err)
 	}
@@ -287,8 +294,10 @@ func handleServiceError(err error) (statusCode int, responseMessage string) {
 	return statusCode, responseMessage
 }
 
-func newOAuth2Client(config *Config) (*http.Client, error) {
-	ctx := context.Background()
+// newOAuth2Client returns a client sending both the API requests and the token requests, which go to the token URI
+// from the credentials, through transport.
+func newOAuth2Client(config *Config, transport *http.Transport) (*http.Client, error) {
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Transport: transport})
 	jwtConfig, err := google.JWTConfigFromJSON([]byte(config.Credentials), sheets.SpreadsheetsScope)
 	if err != nil {
 		return nil, fmt.Errorf("[GoogleSheets] error :: parsing credentials :: %w", err)
@@ -297,7 +306,7 @@ func newOAuth2Client(config *Config) (*http.Client, error) {
 	return oauth2Client, nil
 }
 
-func testClientOptions(config *Config) []option.ClientOption {
+func testClientOptions(config *Config, transport *http.Transport) []option.ClientOption {
 	token := &oauth2.Token{
 		AccessToken:  config.TestConfig.AccessToken,
 		RefreshToken: config.TestConfig.RefreshToken,
@@ -309,23 +318,23 @@ func testClientOptions(config *Config) []option.ClientOption {
 	}
 	client := oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(token))
 	trans := client.Transport.(*oauth2.Transport)
-	trans.Base = &http.Transport{TLSClientConfig: tlsConfig}
+	trans.Base = &http.Transport{TLSClientConfig: tlsConfig, DialContext: transport.DialContext}
 	return []option.ClientOption{option.WithEndpoint(config.TestConfig.Endpoint), option.WithHTTPClient(client)}
 }
 
-func realClientOptions(config *Config) ([]option.ClientOption, error) {
-	oauth2Client, err := newOAuth2Client(config)
+func realClientOptions(config *Config, transport *http.Transport) ([]option.ClientOption, error) {
+	oauth2Client, err := newOAuth2Client(config, transport)
 	if err != nil {
 		return nil, err
 	}
 	return []option.ClientOption{option.WithHTTPClient(oauth2Client)}, nil
 }
 
-func prepareClientOptions(config *Config) ([]option.ClientOption, error) {
+func prepareClientOptions(config *Config, transport *http.Transport) ([]option.ClientOption, error) {
 	if config.TestConfig.Endpoint != "" { // test configuration
-		return testClientOptions(config), nil
+		return testClientOptions(config, transport), nil
 	}
-	return realClientOptions(config)
+	return realClientOptions(config, transport)
 }
 
 func (*GoogleSheetsProducer) Close() error {

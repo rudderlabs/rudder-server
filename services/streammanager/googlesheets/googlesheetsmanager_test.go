@@ -129,7 +129,7 @@ func testNewClientWithConfig(t *testing.T, testConfig *TestConfig) {
 	}
 
 	producerOpts := common.Opts{Timeout: 30 * time.Second}
-	serviceOpts := testClientOptions(config)
+	serviceOpts := testClientOptions(config, &http.Transport{})
 
 	service, err := sheets.NewService(context.Background(), serviceOpts...)
 	require.NoError(t, err)
