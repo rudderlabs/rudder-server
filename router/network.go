@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -21,30 +20,28 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
-	"github.com/rudderlabs/rudder-go-kit/netutil"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	"github.com/rudderlabs/rudder-server/processor/integrations"
 	"github.com/rudderlabs/rudder-server/router/utils"
 	"github.com/rudderlabs/rudder-server/utils/httputil"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/sysUtils"
 )
 
 var (
 	contentTypeRegex = regexp.MustCompile(`^(text/[a-z0-9.-]+)|(application/([a-z0-9.-]+\+)?(json|xml))$`)
-	ErrDenyPrivateIP = errors.New("access to private IPs is blocked")
+	ErrDenyPrivateIP = privateip.ErrDenied
 )
 
 // netHandle is the wrapper holding private variables
 type netHandle struct {
-	disableEgress        bool
-	httpClient           sysUtils.HTTPClientI
-	logger               logger.Logger
-	blockPrivateIPs      bool
-	blockPrivateIPsCIDRs netutil.CIDRs
-	destType             string
-	instanceID           string
+	disableEgress bool
+	httpClient    sysUtils.HTTPClientI
+	logger        logger.Logger
+	destType      string
+	instanceID    string
 }
 
 // NetHandle interface
@@ -321,57 +318,20 @@ func (network *netHandle) SendPost(ctx context.Context, structData integrations.
 func (network *netHandle) Setup(config *config.Config, netClientTimeout time.Duration) error {
 	network.logger.Infon("Network Handler Startup")
 
-	network.blockPrivateIPs = getRouterConfigBool("blockPrivateIPs", network.destType, false)
-	network.logger.Infon("blockPrivateIPs", logger.NewBoolField("blockPrivateIPs", network.blockPrivateIPs))
+	network.logger.Infon("blockPrivateIPs", logger.NewBoolField("blockPrivateIPs", privateip.Enabled(config, network.destType)))
 
-	privateIPRanges, err := netutil.NewCidrRanges(strings.Split(config.GetStringVar(netutil.DefaultPrivateIPRanges, "privateIPRanges"), ","))
+	defaultTransportCloned, err := privateip.NewTransport(config, network.destType)
 	if err != nil {
-		network.logger.Errorn("Error loading private IP ranges", obskit.Error(err))
+		network.logger.Errorn("Error creating transport", obskit.Error(err))
 		return err
 	}
-	network.blockPrivateIPsCIDRs = privateIPRanges
-
-	defaultRoundTripper := http.DefaultTransport
-	defaultTransportPointer, ok := defaultRoundTripper.(*http.Transport)
-	if !ok {
-		return fmt.Errorf("typecast of defaultRoundTripper to *http.Transport failed")
-	}
-	defaultTransportCloned := defaultTransportPointer.Clone()
-
-	originalDialContext := defaultTransportCloned.DialContext
-
-	dialContext := func(ctx context.Context, networkType, address string) (net.Conn, error) {
-		if network.blockPrivateIPs {
-			if networkType == "tcp" || networkType == "tcp4" || networkType == "tcp6" {
-				host, _, err := net.SplitHostPort(address)
-				if err != nil {
-					return nil, err
-				}
-				ips, err := net.LookupIP(host)
-				if err != nil {
-					return nil, err
-				}
-				for _, ip := range ips {
-					if network.blockPrivateIPsCIDRs.Contains(ip) {
-						// In block mode, reject the connection
-						if network.blockPrivateIPs {
-							return nil, ErrDenyPrivateIP
-						}
-					}
-				}
-			}
-		}
-		return originalDialContext(ctx, networkType, address)
-	}
-
-	defaultTransportCloned.DialContext = dialContext
 
 	forceHTTP1 := getRouterConfigBool("forceHTTP1", network.destType, false)
 	network.logger.Infon("forceHTTP1", logger.NewBoolField("forceHTTP1", forceHTTP1))
 	if forceHTTP1 {
 		network.logger.Infon("Forcing HTTP1 connection", logger.NewStringField("destType", network.destType))
 		defaultTransportCloned.ForceAttemptHTTP2 = false
-		// Clone above gave us our own TLSClientConfig, so it can be edited in place.
+		// NewTransport returns a clone with its own TLSClientConfig, so it can be edited in place.
 		if defaultTransportCloned.TLSClientConfig == nil {
 			defaultTransportCloned.TLSClientConfig = &tls.Config{}
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
 	"github.com/rudderlabs/rudder-server/utils/backoffvoid"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 type PubSubConfig struct {
@@ -81,12 +83,21 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Googl
 	var client *pubsub.Client
 	var options []option.ClientOption
 	if pubsubConfig.TestConfig.Endpoint != "" { // Normal configuration requires credentials
-		opts := []option.ClientOption{
+		options = append(options,
 			option.WithoutAuthentication(),
 			option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
 			option.WithEndpoint(pubsubConfig.TestConfig.Endpoint),
+		)
+		// A custom gRPC dialer bypasses gRPC's proxy support, so it is only installed when blocking is enabled.
+		if privateip.Enabled(config.Default, destination.DestinationDefinition.Name) {
+			dialer, err := privateip.NewDialer(config.Default, destination.DestinationDefinition.Name)
+			if err != nil {
+				return nil, fmt.Errorf("[GooglePubSub] error :: creating dialer :: %w", err)
+			}
+			options = append(options, option.WithGRPCDialOption(grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "tcp", addr)
+			})))
 		}
-		options = append(options, opts...)
 	} else if !googleutil.ShouldSkipCredentialsInit(pubsubConfig.Credentials) { // Test configuration requires a custom endpoint
 		credsBytes := []byte(pubsubConfig.Credentials)
 		if err := googleutil.CompatibleServiceAccountJSON(credsBytes); err != nil {
