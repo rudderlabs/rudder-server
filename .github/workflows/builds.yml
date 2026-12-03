@@ -12,7 +12,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
   cancel-in-progress: true
 permissions:
-  id-token: write # allows the JWT to be requested from GitHub's OIDC provider
   contents: read  # This is required for actions/checkout
 
 jobs:
@@ -35,6 +34,9 @@ jobs:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
   enterprise-ecr:
     uses: ./.github/workflows/docker-build-ecr.yml
+    permissions:
+      id-token: write # allows the JWT to be requested from GitHub's OIDC provider
+      contents: read
     with:
       image_names: |
         ["rudderstack/develop-rudder-server-enterprise", "rudderstack/rudder-server-enterprise,enable=${{ github.ref == format('refs/heads/{0}', 'master') || github.event_name == 'release' }}"]
@@ -52,6 +54,9 @@ jobs:
       ENTERPRISE_TOKEN: ${{ secrets.ENTERPRISE_TOKEN }}
   enterprise-ecr-race:
     uses: ./.github/workflows/docker-build-ecr.yml
+    permissions:
+      id-token: write # allows the JWT to be requested from GitHub's OIDC provider
+      contents: read
     with:
       image_names: |
         ["rudderstack/develop-rudder-server-enterprise", "rudderstack/rudder-server-enterprise,enable=${{ github.ref == 'refs/heads/master' || github.event_name == 'release' }}"]
@@ -68,6 +73,9 @@ jobs:
       ENTERPRISE_TOKEN: ${{ secrets.ENTERPRISE_TOKEN }}
   sbsvc-ecr:
     uses: ./.github/workflows/docker-build-ecr.yml
+    permissions:
+      id-token: write # allows the JWT to be requested from GitHub's OIDC provider
+      contents: read
     with:
       image_names: |
         ["rudderstack/develop-suppression-backup-service", "rudderstack/suppression-backup-service,enable=${{ github.ref == 'refs/heads/master' || github.event_name == 'release' }}"]
