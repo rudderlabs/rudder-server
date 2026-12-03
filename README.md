@@ -52,7 +52,7 @@
 
 [**RudderStack**](https://www.rudderstack.com/) is a warehouse-native customer data platform, and rudder-server, its data plane, is source available under the Elastic License 2.0. It provides data pipelines that make it easy to collect data from every application, website and SaaS platform, then activate it in your warehouse and business tools.
 
-With RudderStack, you can build customer data pipelines that connect your whole customer data stack and then make them smarter by triggering enrichment and activation in customer tools based on analysis in your data warehouse. It's easy-to-use SDKs and event source integrations, Cloud Extract integrations, transformations, and expansive library of destination and warehouse integrations makes building customer data pipelines for both event streaming and cloud-to-warehouse ELT simple.
+With RudderStack, you can build customer data pipelines that connect your whole customer data stack and then make them smarter by triggering enrichment and activation in customer tools based on analysis in your data warehouse. Its SDKs, event source integrations, transformations and library of destination and warehouse integrations make it simple to build event streaming pipelines into your warehouse and tools.
 
 <p align="center">
   <a href="https://www.rudderstack.com/">
