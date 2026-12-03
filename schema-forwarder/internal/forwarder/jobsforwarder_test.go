@@ -27,6 +27,7 @@ import (
 	"github.com/rudderlabs/rudder-server/jobsdb"
 	mocksBackendConfig "github.com/rudderlabs/rudder-server/mocks/backend-config"
 	mocksJobsDB "github.com/rudderlabs/rudder-server/mocks/jobsdb"
+	proto "github.com/rudderlabs/rudder-server/proto/event-schema"
 	"github.com/rudderlabs/rudder-server/schema-forwarder/internal/testdata"
 	"github.com/rudderlabs/rudder-server/utils/pubsub"
 )
@@ -40,6 +41,7 @@ func Test_JobsForwarder(t *testing.T) {
 
 	conf.Set("Pulsar.Client.url", pulsarContainer.URL)
 	conf.Set("SchemaForwarder.loopSleepTime", time.Millisecond)
+	conf.Set("SchemaForwarder.compressionType", "snappy")
 	mockBackendConfig := mocksBackendConfig.NewMockBackendConfig(gomock.NewController(t))
 
 	postgres, err := pgdocker.Setup(pool, t)
@@ -89,6 +91,14 @@ func Test_JobsForwarder(t *testing.T) {
 			}
 			return js
 		}
+		consumer, err := client.Subscribe(pulsarType.ConsumerOptions{
+			Topic:                       "event-schema",
+			SubscriptionName:            "test",
+			SubscriptionInitialPosition: pulsarType.SubscriptionPositionEarliest,
+		})
+		require.NoError(t, err)
+		defer consumer.Close()
+
 		jobs := generateJobs(10)
 		err = schemasDB.Store(context.Background(), jobs)
 		require.NoError(t, err)
@@ -100,6 +110,16 @@ func Test_JobsForwarder(t *testing.T) {
 			require.NoError(t, err)
 			return len(jobs.Jobs) == 10
 		}, 20*time.Second, 100*time.Millisecond)
+
+		// the producer compresses with snappy, the consumer decompresses it
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		received, err := consumer.Receive(ctx)
+		require.NoError(t, err)
+		msg, err := proto.UnmarshalEventSchemaMessage(received.Payload())
+		require.NoError(t, err)
+		require.Equal(t, testdata.WriteKeyEnabled, msg.Key.WriteKey)
+		require.Contains(t, msg.Schema, "testKey")
 	})
 
 	t.Run("jobs for an invalid source should be aborted", func(t *testing.T) {
@@ -525,22 +545,38 @@ func PulsarResource(t *testing.T) *pulsardocker.Resource {
 }
 
 func TestJobsForwarderCompressionType(t *testing.T) {
-	for value, expected := range map[string]pulsarType.CompressionType{
-		"":        pulsarType.NoCompression, // default
-		"none":    pulsarType.NoCompression,
-		"snappy":  pulsarType.SNAPPY,
-		"SNAPPY":  pulsarType.SNAPPY,
-		"zstd":    pulsarType.NoCompression, // not offered, see compressionTypes
-		"unknown": pulsarType.NoCompression,
+	for _, tc := range []struct {
+		value    string
+		expected pulsarType.CompressionType
+	}{
+		{"", pulsarType.NoCompression}, // default
+		{"none", pulsarType.NoCompression},
+		{"snappy", pulsarType.SNAPPY},
+		{"SNAPPY", pulsarType.SNAPPY},
+		{" snappy\n", pulsarType.SNAPPY},
+		{"zstd", pulsarType.NoCompression}, // not offered, see compressionTypes
+		{"unknown", pulsarType.NoCompression},
 	} {
-		t.Run(value, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%q", tc.value), func(t *testing.T) {
 			conf := config.New()
-			if value != "" {
-				conf.Set("SchemaForwarder.compressionType", value)
+			if tc.value != "" {
+				conf.Set("SchemaForwarder.compressionType", tc.value)
 			}
-			jf := &JobsForwarder{conf: conf}
-			jf.log = logger.NOP
-			require.Equal(t, expected, jf.compressionType())
+			client := &recordingClient{}
+			jf := NewJobsForwarder(nil, nil, &pulsar.Client{Client: client}, conf, nil, logger.NOP, stats.NOP)
+			require.Error(t, jf.Start())
+			require.Equal(t, tc.expected, client.opts.CompressionType)
 		})
 	}
+}
+
+// recordingClient records the options of the producer that the forwarder creates, and fails to create it.
+type recordingClient struct {
+	pulsarType.Client
+	opts pulsarType.ProducerOptions
+}
+
+func (c *recordingClient) CreateProducer(opts pulsarType.ProducerOptions) (pulsarType.Producer, error) {
+	c.opts = opts
+	return nil, errors.New("recorded")
 }
