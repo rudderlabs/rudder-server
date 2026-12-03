@@ -26,17 +26,42 @@ func Enabled(conf *config.Config, destType string) bool {
 }
 
 // NewDialer returns a dialer with the settings of http.DefaultTransport's dialer. When private IPs are blocked
-// for destType, it refuses connections to the ranges in privateIPRanges.
+// for destType, it refuses connections to the ranges from loadRanges.
 func NewDialer(conf *config.Config, destType string) (*net.Dialer, error) {
-	ranges, err := netutil.NewCidrRanges(strings.Split(conf.GetStringVar(netutil.DefaultPrivateIPRanges, "privateIPRanges"), ","))
+	ranges, err := loadRanges(conf, destType)
 	if err != nil {
-		return nil, fmt.Errorf("loading private IP ranges: %w", err)
+		return nil, err
 	}
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	if Enabled(conf, destType) {
 		dialer.Control = Control(ranges)
 	}
 	return dialer, nil
+}
+
+// NewClientDialer is for clients with dial settings of their own (timeouts, keep-alive): the dialer it
+// returns only refuses connections to the ranges from loadRanges. It returns nil when private IPs aren't
+// blocked for destType, so the client keeps its default dialer.
+func NewClientDialer(conf *config.Config, destType string) (*net.Dialer, error) {
+	if !Enabled(conf, destType) {
+		return nil, nil // nolint:nilnil // nil keeps the client's default dialer
+	}
+	ranges, err := loadRanges(conf, destType)
+	if err != nil {
+		return nil, err
+	}
+	return &net.Dialer{Control: Control(ranges)}, nil
+}
+
+// loadRanges returns the IP ranges blocked for destType, read from Router.<destType>.privateIPRanges, then
+// privateIPRanges, as comma-separated CIDRs.
+func loadRanges(conf *config.Config, destType string) (netutil.CIDRs, error) {
+	value := conf.GetStringVar(netutil.DefaultPrivateIPRanges, "Router."+destType+".privateIPRanges", "privateIPRanges")
+	ranges, err := netutil.NewCidrRanges(strings.Split(value, ","))
+	if err != nil {
+		return nil, fmt.Errorf("loading private IP ranges: %w", err)
+	}
+	return ranges, nil
 }
 
 // NewTransport returns a clone of http.DefaultTransport that dials with NewDialer.

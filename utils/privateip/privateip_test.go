@@ -96,6 +96,22 @@ func TestNewDialer(t *testing.T) {
 		require.NoError(t, dialer.Control("tcp", "192.168.1.1:80", nil))
 	})
 
+	t.Run("destination type ranges", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Router.blockPrivateIPs", true)
+		conf.Set("privateIPRanges", "10.0.0.0/8")
+		conf.Set("Router.DEST.privateIPRanges", "169.254.0.0/16")
+		dialer, err := privateip.NewDialer(conf, "DEST")
+		require.NoError(t, err)
+		require.ErrorIs(t, dialer.Control("tcp", "169.254.169.254:80", nil), privateip.ErrDenied)
+		require.NoError(t, dialer.Control("tcp", "10.0.0.1:80", nil))
+
+		other, err := privateip.NewDialer(conf, "OTHER")
+		require.NoError(t, err)
+		require.ErrorIs(t, other.Control("tcp", "10.0.0.1:80", nil), privateip.ErrDenied)
+		require.NoError(t, other.Control("tcp", "169.254.169.254:80", nil))
+	})
+
 	t.Run("disabled", func(t *testing.T) {
 		dialer, err := privateip.NewDialer(config.New(), "DEST")
 		require.NoError(t, err)
@@ -114,5 +130,36 @@ func TestNewDialer(t *testing.T) {
 
 		_, err = dialer.Dial("tcp", l.Addr().String())
 		require.ErrorIs(t, err, privateip.ErrDenied)
+	})
+}
+
+func TestNewClientDialer(t *testing.T) {
+	t.Run("disabled", func(t *testing.T) {
+		dialer, err := privateip.NewClientDialer(config.New(), "DEST")
+		require.NoError(t, err)
+		require.Nil(t, dialer)
+	})
+
+	t.Run("blocked", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }()
+
+		conf := config.New()
+		conf.Set("Router.DEST.blockPrivateIPs", true)
+		dialer, err := privateip.NewClientDialer(conf, "DEST")
+		require.NoError(t, err)
+		require.Zero(t, dialer.Timeout)
+		require.Zero(t, dialer.KeepAlive)
+		_, err = dialer.Dial("tcp", ln.Addr().String())
+		require.ErrorIs(t, err, privateip.ErrDenied)
+	})
+
+	t.Run("invalid ranges", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Router.DEST.blockPrivateIPs", true)
+		conf.Set("privateIPRanges", "not-a-cidr")
+		_, err := privateip.NewClientDialer(conf, "DEST")
+		require.Error(t, err)
 	})
 }
