@@ -932,7 +932,7 @@ func (job *UploadJob) GetLoadFilesMetadata(ctx context.Context, options whutils.
 	job.logger.Debugn("Fetching loadFileLocations", logger.NewStringField("sqlStatement", sqlStatement))
 	rows, err := job.db.QueryContext(ctx, sqlStatement, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query: %s\nfailed with Error : %w", sqlStatement, err)
+		return nil, fmt.Errorf("querying load files metadata for upload %d, table %q: %w", job.upload.ID, options.Table, err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -941,7 +941,7 @@ func (job *UploadJob) GetLoadFilesMetadata(ctx context.Context, options whutils.
 		var metadata json.RawMessage
 		err := rows.Scan(&location, &metadata)
 		if err != nil {
-			return nil, fmt.Errorf("failed to scan result from query: %s\nwith Error : %w", sqlStatement, err)
+			return nil, fmt.Errorf("scanning load files metadata for upload %d, table %q: %w", job.upload.ID, options.Table, err)
 		}
 		loadFiles = append(loadFiles, whutils.LoadFile{
 			Location: location,
@@ -949,7 +949,7 @@ func (job *UploadJob) GetLoadFilesMetadata(ctx context.Context, options whutils.
 		})
 	}
 	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate query results: %s\nwith Error : %w", sqlStatement, err)
+		return nil, fmt.Errorf("iterating load files metadata for upload %d, table %q: %w", job.upload.ID, options.Table, err)
 	}
 	return loadFiles, err
 }
