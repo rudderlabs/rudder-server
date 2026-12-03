@@ -1072,6 +1072,29 @@ func TestGRPC(t *testing.T) {
 					require.Error(t, err)
 					require.Empty(t, res)
 				})
+				t.Run("unsupported destination type", func(t *testing.T) {
+					for _, destType := range []string{"", "invalid", "../../../../../../../../../../etc/hostname/pwn"} {
+						body, err := jsonrs.Marshal(map[string]any{
+							"destination": map[string]any{
+								"destinationDefinition": map[string]any{"name": destType},
+								"config":                map[string]any{"bucketProvider": "MINIO"},
+							},
+						})
+						require.NoError(t, err)
+
+						res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
+							Body: string(body),
+							Path: "validate",
+							Step: "1",
+						})
+						require.Empty(t, res)
+
+						statusError, ok := status.FromError(err)
+						require.True(t, ok)
+						require.Equal(t, codes.InvalidArgument, statusError.Code())
+						require.Equal(t, fmt.Sprintf("unable to validate: unsupported destination type: %q", destType), statusError.Message())
+					}
+				})
 				t.Run("success", func(t *testing.T) {
 					destConfig, err := jsonrs.Marshal(map[string]any{
 						"destination": map[string]any{
