@@ -56,12 +56,30 @@ func NewClientDialer(conf *config.Config, destType string) (*net.Dialer, error) 
 // loadRanges returns the IP ranges blocked for destType, read from Router.<destType>.privateIPRanges, then
 // privateIPRanges, as comma-separated CIDRs.
 func loadRanges(conf *config.Config, destType string) (netutil.CIDRs, error) {
-	value := conf.GetStringVar(netutil.DefaultPrivateIPRanges, "Router."+destType+".privateIPRanges", "privateIPRanges")
+	return parseRanges(conf.GetStringVar(netutil.DefaultPrivateIPRanges, "Router."+destType+".privateIPRanges", "privateIPRanges"))
+}
+
+func parseRanges(value string) (netutil.CIDRs, error) {
 	ranges, err := netutil.NewCidrRanges(strings.Split(value, ","))
 	if err != nil {
 		return nil, fmt.Errorf("loading private IP ranges: %w", err)
 	}
 	return ranges, nil
+}
+
+// NewFileManagerDialer is NewClientDialer for object storage file managers. Private IPs are blocked for
+// provider (an object storage provider such as S3 or MINIO) when FileManager.<provider>.blockPrivateIPs, then
+// FileManager.blockPrivateIPs, is set; the Router settings don't apply. It returns nil when they aren't
+// blocked. The blocked ranges are read from privateIPRanges.
+func NewFileManagerDialer(conf *config.Config, provider string) (*net.Dialer, error) {
+	if !conf.GetBoolVar(false, "FileManager."+provider+".blockPrivateIPs", "FileManager.blockPrivateIPs") {
+		return nil, nil // nolint:nilnil // nil keeps the file manager's default dialer
+	}
+	ranges, err := parseRanges(conf.GetStringVar(netutil.DefaultPrivateIPRanges, "privateIPRanges"))
+	if err != nil {
+		return nil, err
+	}
+	return &net.Dialer{Control: Control(ranges)}, nil
 }
 
 // NewTransport returns a clone of http.DefaultTransport that dials with NewDialer.

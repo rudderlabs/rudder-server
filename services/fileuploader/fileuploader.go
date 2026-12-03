@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net"
 	"reflect"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/utils/filemanagerutil"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
@@ -212,6 +214,10 @@ func (p *provider) updateLoop(ctx context.Context, backendConfig backendconfig.B
 				Type:        bucket.Type,
 				WorkspaceID: workspaceId,
 			}, bucket.Type, customerConfig)
+			var dialer *net.Dialer
+			if storageErr == nil && c.Settings.DataRetention.UseSelfStorage {
+				dialer, storageErr = privateip.NewFileManagerDialer(config.Default, bucket.Type)
+			}
 			filemanagerMap[workspaceId] = sync.OnceValues(func() (filemanager.FileManager, error) {
 				if storageErr != nil {
 					return nil, storageErr
@@ -220,6 +226,7 @@ func (p *provider) updateLoop(ctx context.Context, backendConfig backendconfig.B
 					Provider: bucket.Type,
 					Config:   bucket.Config,
 					Conf:     config.Default,
+					Dialer:   dialer,
 				})
 			})
 		}
