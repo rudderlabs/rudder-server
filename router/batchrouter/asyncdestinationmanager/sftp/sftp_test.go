@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	stdjson "encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,6 +21,7 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 var destinations = []backendconfig.DestinationT{
@@ -728,5 +730,49 @@ func TestSFTP(t *testing.T) {
 			received := generateErrorOutput(errMsg, importingJobIds, destinationID)
 			require.Equal(t, expected, received)
 		})
+	})
+}
+
+func TestNewManagerBlocksPrivateIPs(t *testing.T) {
+	// A loopback listener that closes every connection: reachable unless private IPs are blocked.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+
+	destination := &backendconfig.DestinationT{
+		DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "SFTP"},
+		Config: map[string]any{
+			"host":       host,
+			"port":       port,
+			"authMethod": "passwordAuth",
+			"username":   "username",
+			"password":   "password",
+			"fileFormat": "csv",
+			"filePath":   "/tmp/{destinationID}_{jobRunID}/file.csv",
+		},
+	}
+
+	t.Run("blocked", func(t *testing.T) {
+		t.Setenv("RSERVER_ROUTER_SFTP_BLOCK_PRIVATE_IPS", "true")
+		_, err := NewManager(logger.NOP, stats.NOP, destination)
+		require.ErrorIs(t, err, privateip.ErrDenied)
+	})
+
+	t.Run("not blocked", func(t *testing.T) {
+		// the connection reaches the listener, which closes it before the SSH handshake
+		_, err := NewManager(logger.NOP, stats.NOP, destination)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, privateip.ErrDenied)
 	})
 }

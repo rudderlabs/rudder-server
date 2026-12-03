@@ -9,6 +9,7 @@ import (
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/tidwall/gjson"
 
+	kitconfig "github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/sftp"
@@ -18,6 +19,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/jobsdb"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 func (*defaultManager) Transform(job *jobsdb.JobT) (string, error) {
@@ -118,6 +120,12 @@ func newInternalManager(logger logger.Logger, statsFactory stats.Stats, destinat
 	if err != nil {
 		return nil, fmt.Errorf("creating SSH config: %w", err)
 	}
+
+	dialer, err := privateip.NewClientDialer(kitconfig.Default, destination.DestinationDefinition.Name)
+	if err != nil {
+		return nil, fmt.Errorf("creating dialer: %w", err)
+	}
+	sshConfig.Dialer = dialer
 
 	fileManager, err := sftp.NewFileManager(sshConfig, sftp.WithRetryOnIdleConnection())
 	if err != nil {
