@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.94.2](https://github.com/rudderlabs/rudder-server/compare/v1.94.1...v1.94.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **warehouse:** reject unsupported destination types in validations ([#7668](https://github.com/rudderlabs/rudder-server/issues/7668)) ([7c93bba](https://github.com/rudderlabs/rudder-server/commit/7c93bba34ced49774ac2e8801e734799d12e49cd))
+* **warehouse:** use query parameters for load files metadata ([#7669](https://github.com/rudderlabs/rudder-server/issues/7669)) ([f236974](https://github.com/rudderlabs/rudder-server/commit/f2369746146e101196b0a163568cfa0afca34977))
+
 ## [1.94.1](https://github.com/rudderlabs/rudder-server/compare/v1.94.0...v1.94.1) (2026-12-02)
 
 
