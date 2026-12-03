@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.94.3](https://github.com/rudderlabs/rudder-server/compare/v1.94.2...v1.94.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* kafka destinations open ssh tunnels without an opt-in ([#7678](https://github.com/rudderlabs/rudder-server/issues/7678)) ([9bbdfad](https://github.com/rudderlabs/rudder-server/commit/9bbdfad995780f3ea78721fbf7905da11c86523c))
+
 ## [1.94.2](https://github.com/rudderlabs/rudder-server/compare/v1.94.1...v1.94.2) (2026-12-03)
 
 
