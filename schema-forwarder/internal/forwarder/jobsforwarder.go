@@ -89,27 +89,24 @@ func (jf *JobsForwarder) Start() error {
 }
 
 // compressionTypes are the accepted values of SchemaForwarder.compressionType.
+// Only snappy is offered: the key based batch builder creates a new compression provider for every key on every flush,
+// and snappy is the only codec that does not allocate large encoder state for it (lz4 ~0.5 MB, zlib ~1 MB, zstd MBs).
 var compressionTypes = map[string]pulsarType.CompressionType{
 	"none":   pulsarType.NoCompression,
-	"lz4":    pulsarType.LZ4,
-	"zlib":   pulsarType.ZLib,
-	"zstd":   pulsarType.ZSTD,
 	"snappy": pulsarType.SNAPPY,
 }
 
-// compressionType returns the producer compression from SchemaForwarder.compressionType.
-// The default is none, so compression is enabled per deployment. Prefer snappy: the key based batch builder
-// creates a new compression provider for every key on every flush, and snappy is the only codec that does not
-// allocate large encoder state for it (zstd allocates MBs).
+// compressionType returns the producer compression from SchemaForwarder.compressionType (default none).
 // An unknown value falls back to no compression, so that a config typo does not stop the server.
 func (jf *JobsForwarder) compressionType() pulsarType.CompressionType {
-	name := jf.conf.GetStringVar("none", "SchemaForwarder.compressionType")
-	ct, ok := compressionTypes[strings.ToLower(name)]
+	name := strings.ToLower(jf.conf.GetStringVar("none", "SchemaForwarder.compressionType"))
+	ct, ok := compressionTypes[name]
 	if !ok {
 		jf.log.Errorn("unknown schema forwarder compression type, using none",
 			logger.NewStringField("compressionType", name))
-		return pulsarType.NoCompression
+		name, ct = "none", pulsarType.NoCompression
 	}
+	jf.log.Infon("schema forwarder compression", logger.NewStringField("compressionType", name))
 	return ct
 }
 

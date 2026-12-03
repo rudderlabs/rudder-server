@@ -528,10 +528,9 @@ func TestJobsForwarderCompressionType(t *testing.T) {
 	for value, expected := range map[string]pulsarType.CompressionType{
 		"":        pulsarType.NoCompression, // default
 		"none":    pulsarType.NoCompression,
-		"lz4":     pulsarType.LZ4,
-		"zlib":    pulsarType.ZLib,
-		"ZSTD":    pulsarType.ZSTD,
 		"snappy":  pulsarType.SNAPPY,
+		"SNAPPY":  pulsarType.SNAPPY,
+		"zstd":    pulsarType.NoCompression, // not offered, see compressionTypes
 		"unknown": pulsarType.NoCompression,
 	} {
 		t.Run(value, func(t *testing.T) {
