@@ -1765,8 +1765,8 @@ github.com/rudderlabs/pq v1.12.3-rudder.2 h1:fWB4zCkuRCHMrm/J5nZEV/lf6SxfiL280MP
 github.com/rudderlabs/pq v1.12.3-rudder.2/go.mod h1:/p+8NSbOcwzAEI7wiMXFlgydTwcgTr3OSKMsD2BitpA=
 github.com/rudderlabs/rudder-cp-sdk v1.6.0 h1:1z0D/cBMcTR0aeTHuEZMliaOpoMJUFqcOLdnw9ByYD8=
 github.com/rudderlabs/rudder-cp-sdk v1.6.0/go.mod h1:/allwbNcfTyoVVYCenVTyDt1cgz5D3fXZlW1LIv9aYg=
-github.com/rudderlabs/rudder-go-kit v0.86.3-0.20261203113700-07f23624455f h1:UY96VUmhG3/CQts9W5vYeY18fcBsgPdQAjWRVcH4l/Y=
-github.com/rudderlabs/rudder-go-kit v0.86.3-0.20261203113700-07f23624455f/go.mod h1:IAGQ/Q9eEHhMQ0c93x+zhHwqIE2lglvjN3ffrIOz8ks=
+github.com/rudderlabs/rudder-go-kit v0.87.0 h1:PVH/nRjJihxUBYbB6WG4o9WqcvYZ6ms9L79X8ZaqwOY=
+github.com/rudderlabs/rudder-go-kit v0.87.0/go.mod h1:IAGQ/Q9eEHhMQ0c93x+zhHwqIE2lglvjN3ffrIOz8ks=
 github.com/rudderlabs/rudder-observability-kit v0.0.8 h1:K/4sSuvLHy6P2hSvDpLx6zPl1RvngvmVdpI1KEfbUj8=
 github.com/rudderlabs/rudder-observability-kit v0.0.8/go.mod h1:kACGy+jiPLV/DUz9YukipOW3ysvxklb41shPB54fxg0=
 github.com/rudderlabs/rudder-schemas v0.12.1 h1:oVzy6hRQ0MiNVxYZC2rF9QjB2oU1KVT3ZdpqNgwDNQ8=
