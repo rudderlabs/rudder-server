@@ -361,7 +361,7 @@ func (rt *Handle) setupReloadableVars() {
 	rt.reloadableConfig.maxDSQuerySize = config.GetReloadableIntVar(10, 1, getRouterConfigKeys("maxDSQuery", rt.destType)...)
 	rt.reloadableConfig.transformerProxy = config.GetReloadableBoolVar(false, getRouterConfigKeys("transformerProxy", rt.destType)...)
 	rt.reloadableConfig.disableEventDeliveryUploadMasking = config.GetReloadableBoolVar(false, getRouterConfigKeys("disableEventDeliveryUploadMasking", rt.destType)...)
-	rt.reloadableConfig.enableReportingSampleEventMasking = config.GetReloadableBoolVar(false, getRouterConfigKeys("enableReportingSampleEventMasking", rt.destType)...)
+	rt.reloadableConfig.enableReportingSampleEventMasking = config.GetReloadableBoolVar(true, getRouterConfigKeys("enableReportingSampleEventMasking", rt.destType)...)
 	rt.reloadableConfig.skipRtAbortAlertForTransformation = config.GetReloadableBoolVar(false, getRouterConfigKeys("skipRtAbortAlertForTf", rt.destType)...)
 	rt.reloadableConfig.skipRtAbortAlertForDelivery = config.GetReloadableBoolVar(false, getRouterConfigKeys("skipRtAbortAlertForDelivery", rt.destType)...)
 	rt.reloadableConfig.jobQueryBatchSize = config.GetReloadableIntVar(10000, 1, getRouterConfigKeys("jobQueryBatchSize", rt.destType)...)
@@ -377,9 +377,9 @@ func (rt *Handle) setupReloadableVars() {
 	rt.reloadableConfig.failingJobsPenaltySleep = config.GetReloadableDurationVar(2000, time.Millisecond, getRouterConfigKeys("failingJobsPenaltySleep", rt.destType)...)
 	rt.reloadableConfig.failingJobsPenaltyThreshold = config.GetReloadableFloat64Var(0.6, getRouterConfigKeys("failingJobsPenaltyThreshold", rt.destType)...)
 	rt.reloadableConfig.oauthV2ExpirationTimeDiff = config.GetReloadableDurationVar(5, time.Minute, getRouterConfigKeys("oauth.expirationTimeDiff", rt.destType)...)
-	rt.reloadableConfig.enableDynamicBufferSizeCalculator = config.GetReloadableBoolVar(true, getHierarchicalRouterConfigKeys(rt.destType, "enableDynamicBufferSizeCalculator", "enableExperimentalBufferSizeCalculator")...)
-	rt.reloadableConfig.dynamicBufferSizeScalingFactor = config.GetReloadableFloat64Var(2.0, getHierarchicalRouterConfigKeys(rt.destType, "dynamicBufferSizeScalingFactor", "experimentalBufferSizeScalingFactor")...)
-	rt.reloadableConfig.dynamicBufferSizeMinimum = config.GetReloadableIntVar(500, 1, getHierarchicalRouterConfigKeys(rt.destType, "dynamicBufferSizeMinimum", "experimentalBufferSizeMinimum")...)
+	rt.reloadableConfig.dynamicBufferSizeScalingFactor = config.GetReloadableFloat64Var(2.0, getRouterConfigKeys("dynamicBufferSizeScalingFactor", rt.destType)...)
+	rt.reloadableConfig.dynamicBufferSizeMinimum = config.GetReloadableIntVar(500, 1, getRouterConfigKeys("dynamicBufferSizeMinimum", rt.destType)...)
+	rt.reloadableConfig.dynamicBufferSizeLowThroughput = config.GetReloadableIntVar(5, 1, getRouterConfigKeys("dynamicBufferSizeLowThroughput", rt.destType)...)
 	rt.diagnosisTickerTime = config.GetDurationVar(60, time.Second, "Diagnostics.routerTimePeriod", "Diagnostics.routerTimePeriodInS")
 	rt.netClientTimeout = config.GetDurationVar(10, time.Second,
 		"Router."+rt.destType+".httpTimeout",

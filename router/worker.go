@@ -19,6 +19,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/bytesize"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/rudder-go-kit/stats/metric"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
@@ -44,7 +45,8 @@ type worker struct {
 	rt     *Handle // handle to router
 	logger logger.Logger
 
-	workLoopThroughput stats.Histogram // stat to record throughput of the worker's processing loop
+	workLoopThroughput stats.Histogram            // stat to record throughput of the worker's processing loop
+	maxJobsPerCall     metric.SimpleMovingAverage // average of the most jobs a transformer call carried per batch in the work loop
 
 	ctx          context.Context    // context for the worker
 	cancelFunc   context.CancelFunc // cancel function for the worker context
@@ -229,6 +231,7 @@ func (w *worker) workLoop() {
 		process:                  w.process,
 		acceptWorkerJob:          w.acceptWorkerJob,
 		throughputStat:           w.workLoopThroughput,
+		maxJobsPerCall:           w.maxJobsPerCall,
 	}
 	wl.runLoop() // start the worker loop
 }
