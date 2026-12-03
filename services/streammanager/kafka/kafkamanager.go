@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -274,6 +275,9 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Produ
 
 	var sshConfig *client.SSHConfig
 	if destConfig.UseSSH {
+		if !config.GetBoolVar(false, "Router.KAFKA.allowSSH") {
+			return nil, errors.New("[Kafka] SSH tunnel is disabled")
+		}
 		privateKey, err := getSSHPrivateKey(context.Background(), destination.ID)
 		if err != nil {
 			return nil, fmt.Errorf("[Kafka] invalid SSH private key: %w", err)

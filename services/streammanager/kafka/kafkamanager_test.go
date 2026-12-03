@@ -153,6 +153,15 @@ func TestNewProducer(t *testing.T) {
 				"invalid configuration: ssh user cannot be empty",
 			))
 		})
+		t.Run("ssh disabled", buildTest(
+			withRequired(map[string]any{
+				"useSSH":  true,
+				"sshHost": "random-host",
+				"sshPort": "1234",
+				"sshUser": "johnDoe",
+			}),
+			"SSH tunnel is disabled",
+		))
 	})
 
 	t.Run("ok", func(t *testing.T) {
@@ -244,6 +253,7 @@ func TestNewProducer(t *testing.T) {
 		}))
 		defer t.Cleanup(srv.Close)
 
+		t.Setenv("RSERVER_ROUTER_KAFKA_ALLOW_SSH", "true")
 		t.Setenv("WORKSPACE_TOKEN", "someWorkspaceToken")
 		t.Setenv("CONFIG_BACKEND_URL", srv.URL)
 		t.Setenv("CP_INTERNAL_API_USERNAME", "johnDoe")
