@@ -69,7 +69,7 @@ With RudderStack, you can build customer data pipelines that connect your whole 
 
 - **Developer-focused**: RudderStack is built API-first. It integrates seamlessly with the tools that the developers already use and love.
 
-- **High Availability**: RudderStack Cloud delivers 99.95% uptime. We have built a sophisticated error handling and retry system that ensures that your data will be delivered even in the event of network partitions or destinations downtime.
+- **High Availability**: RudderStack comes with at least 99.99% uptime. We have built a sophisticated error handling and retry system that ensures that your data will be delivered even in the event of network partitions or destinations downtime.
 
 - **Privacy and Security**: You can collect and store your customer data without sending everything to a third-party vendor. With RudderStack, you get fine-grained control over what data to forward to which analytical tool.
 
