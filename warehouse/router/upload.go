@@ -27,6 +27,7 @@ import (
 	"github.com/rudderlabs/rudder-server/rruntime"
 	"github.com/rudderlabs/rudder-server/services/alerta"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
 	"github.com/rudderlabs/rudder-server/warehouse/encoding"
@@ -498,6 +499,9 @@ func (job *UploadJob) cleanupObjectStorageFiles() error {
 	log := job.logger.Withn(logger.NewStringField("storageProvider", storageProvider))
 	log.Infon("Starting object storage cleanup")
 
+	if err := testconfig.CheckDestinationStorage(job.conf, job.statsFactory, &destination, storageProvider, job.upload.UseRudderStorage); err != nil {
+		return fmt.Errorf("creating file manager: %w", err)
+	}
 	fm, err := job.fileManagerFactory(&filemanager.Settings{
 		Provider: storageProvider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{

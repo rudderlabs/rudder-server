@@ -36,6 +36,7 @@ import (
 	proto "github.com/rudderlabs/rudder-server/proto/warehouse"
 	"github.com/rudderlabs/rudder-server/utils/filemanagerutil"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types/deployment"
 	"github.com/rudderlabs/rudder-server/warehouse/bcm"
@@ -733,6 +734,11 @@ func (g *GRPC) ValidateObjectStorageDestination(ctx context.Context, request *pr
 		err = fmt.Errorf("type: %v not supported", request.Type)
 	}
 	if err != nil {
+		return &proto.ValidateObjectStorageResponse{},
+			status.Errorf(codes.Code(code.Code_INVALID_ARGUMENT), "invalid argument err: \n%s", err.Error())
+	}
+
+	if err := testconfig.CheckObjectStorage(g.conf, stats.Default, testconfig.Dest{Type: request.Type}, request.Type, validateRequest.Config); err != nil {
 		return &proto.ValidateObjectStorageResponse{},
 			status.Errorf(codes.Code(code.Code_INVALID_ARGUMENT), "invalid argument err: \n%s", err.Error())
 	}

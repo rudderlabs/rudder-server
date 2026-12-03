@@ -17,11 +17,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/filemanager"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/regulation-worker/internal/delete/batch"
 	"github.com/rudderlabs/rudder-server/regulation-worker/internal/model"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 var (
@@ -125,6 +127,44 @@ func TestBatchDelete(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestBatchDeleteTestConfigMode(t *testing.T) {
+	newDest := func(destType string) *backendconfig.DestinationT {
+		return &backendconfig.DestinationT{
+			ID: "1234",
+			Config: map[string]any{
+				"bucketName": "regulation-test-data",
+				"endPoint":   "http://localhost:9000",
+			},
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: destType},
+		}
+	}
+	job := model.Job{ID: 1, WorkspaceID: "1001", DestinationID: "1234", Status: model.JobStatus{Status: model.JobStatusPending}}
+
+	var factoryCalls int
+	bm := batch.BatchManager{FMFactory: func(settings *filemanager.Settings) (filemanager.FileManager, error) {
+		factoryCalls++
+		return mockFileManagerFactory(settings)
+	}}
+
+	t.Run("aborted for an S3 endpoint when blocked", func(t *testing.T) {
+		config.Default.Set("Router.S3.testConfigMode", "block")
+		t.Cleanup(func() { config.Default.Set("Router.S3.testConfigMode", "off") })
+
+		status := bm.Delete(context.Background(), job, newDest("S3"))
+		require.Equal(t, model.JobStatusAborted, status.Status)
+		require.ErrorIs(t, status.Error, testconfig.ErrBlocked)
+		require.Zero(t, factoryCalls)
+	})
+
+	t.Run("MINIO endpoint is accepted when blocked", func(t *testing.T) {
+		config.Default.Set("Router.MINIO.testConfigMode", "block")
+		t.Cleanup(func() { config.Default.Set("Router.MINIO.testConfigMode", "off") })
+
+		_ = bm.Delete(context.Background(), job, newDest("MINIO"))
+		require.Equal(t, 1, factoryCalls)
+	})
 }
 
 // readGzippedFile returns the decompressed contents of a gzipped file. The golden files are

@@ -20,11 +20,13 @@ import (
 
 	kitconfig "github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
 	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 type Config struct {
@@ -61,12 +63,23 @@ type GoogleSheetsProducer struct {
 
 // NewProducer creates a producer based on destination config
 func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*GoogleSheetsProducer, error) {
+	return newProducer(kitconfig.Default, stats.Default, destination, o)
+}
+
+func newProducer(conf *kitconfig.Config, stat stats.Stats, destination *backendconfig.DestinationT, o common.Opts) (*GoogleSheetsProducer, error) {
+	if err := testconfig.CheckField(conf, stat, testconfig.Dest{
+		Type:        destination.DestinationDefinition.Name,
+		WorkspaceID: destination.WorkspaceID,
+		ID:          destination.ID,
+	}, destination.Config, testconfig.TestConfigField); err != nil {
+		return nil, fmt.Errorf("[GoogleSheets] invalid destination config :: %w", err)
+	}
 	var config Config
 	if err := mapstructure.Decode(destination.Config, &config); err != nil {
 		return nil, fmt.Errorf("[GoogleSheets] error  :: error in GoogleSheets while parsing destination config:: %w", err)
 	}
 
-	transport, err := privateip.NewTransport(kitconfig.Default, destination.DestinationDefinition.Name)
+	transport, err := privateip.NewTransport(conf, destination.DestinationDefinition.Name)
 	if err != nil {
 		return nil, fmt.Errorf("[GoogleSheets] error :: creating transport :: %w", err)
 	}

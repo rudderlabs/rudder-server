@@ -38,6 +38,7 @@ import (
 	"github.com/rudderlabs/rudder-server/services/transientsource"
 	"github.com/rudderlabs/rudder-server/utils/crash"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
 	"github.com/rudderlabs/rudder-server/warehouse/client"
@@ -359,6 +360,14 @@ func (brt *Handle) crashRecover() {
 			}
 			if len(object.Config) == 0 {
 				// Backward compatibility. If old entries dont have config, just delete journal entry
+				brt.jobsDB.JournalDeleteEntry(entry.OpID)
+				continue
+			}
+			if err := testconfig.CheckObjectStorage(brt.conf, stats.Default, testconfig.Dest{
+				Type: brt.destType,
+				ID:   object.DestinationID,
+			}, object.Provider, object.Config); err != nil {
+				// The journaled config is refused; the entry cannot be recovered.
 				brt.jobsDB.JournalDeleteEntry(entry.OpID)
 				continue
 			}
