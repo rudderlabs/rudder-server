@@ -41,6 +41,7 @@ import (
 	"github.com/rudderlabs/rudder-server/services/rsources"
 	"github.com/rudderlabs/rudder-server/services/transientsource"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
@@ -394,6 +395,13 @@ func (brt *Handle) upload(provider string, batchJobs *BatchedJobs, isWarehouse b
 			LocalFilePaths: []string{gzipFilePath},
 		}
 	}
+	dialer, err := privateip.NewFileManagerDialer(brt.conf, provider)
+	if err != nil {
+		return UploadResult{
+			Error:          err,
+			LocalFilePaths: []string{gzipFilePath},
+		}
+	}
 	uploader, err := brt.fileManagerFactory(&filemanager.Settings{
 		Provider: provider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
@@ -402,7 +410,8 @@ func (brt *Handle) upload(provider string, batchJobs *BatchedJobs, isWarehouse b
 			UseRudderStorage: useRudderStorage,
 			WorkspaceID:      batchJobs.Connection.Destination.WorkspaceID,
 		}),
-		Conf: brt.conf,
+		Conf:   brt.conf,
+		Dialer: dialer,
 	})
 	if err != nil {
 		return UploadResult{

@@ -31,6 +31,7 @@ import (
 	"github.com/rudderlabs/rudder-server/regulation-worker/internal/delete/batch/filehandler"
 	"github.com/rudderlabs/rudder-server/regulation-worker/internal/model"
 	"github.com/rudderlabs/rudder-server/utils/backoffvoid"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
@@ -347,7 +348,14 @@ func (bm *BatchManager) Delete(
 	}, destName, destConfig); err != nil {
 		return model.JobStatus{Status: model.JobStatusAborted, Error: err}
 	}
-	fm, err := bm.FMFactory(&filemanager.Settings{Provider: destName, Config: destConfig, Conf: config.Default})
+	dialer, err := privateip.NewFileManagerDialer(config.Default, destName)
+	if err != nil {
+		pkgLogger.Errorn("creating dialer for destination",
+			logger.NewStringField("destinationName", destName),
+			obskit.Error(err))
+		return model.JobStatus{Status: model.JobStatusAborted, Error: err}
+	}
+	fm, err := bm.FMFactory(&filemanager.Settings{Provider: destName, Config: destConfig, Conf: config.Default, Dialer: dialer})
 	if err != nil {
 		pkgLogger.Errorn("fetching file manager for destination",
 			logger.NewStringField("destinationName", destName),

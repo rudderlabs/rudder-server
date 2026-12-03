@@ -13,6 +13,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/logger"
 
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/types"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/logfield"
@@ -50,7 +51,11 @@ func (m *MaxCompute) preparedLoadFiles(ctx context.Context, files []warehouseuti
 		Provider: warehouseutils.AlibabaOSS, Config: m.warehouse.Destination.Config,
 		WorkspaceID: m.warehouse.Destination.WorkspaceID,
 	})
-	fm, err := filemanager.New(&filemanager.Settings{Provider: warehouseutils.AlibabaOSS, Config: converted, Conf: m.conf})
+	dialer, err := privateip.NewFileManagerDialer(m.conf, warehouseutils.AlibabaOSS)
+	if err != nil {
+		return nil, errors.New("creating MaxCompute OSS dialer failed")
+	}
+	fm, err := filemanager.New(&filemanager.Settings{Provider: warehouseutils.AlibabaOSS, Config: converted, Conf: m.conf, Dialer: dialer})
 	if err != nil {
 		return nil, errors.New("creating MaxCompute OSS filemanager failed")
 	}
