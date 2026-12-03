@@ -46,7 +46,8 @@ import (
 func createTestWorker(destType string, transformProxy bool, stat stats.Stats) *worker {
 	return &worker{
 		rt: &Handle{
-			destType: destType,
+			destType:  destType,
+			telemetry: &Diagnostic{},
 			// the noop service declares nothing, so Router.<DEST>.transformerProxy decides
 			transformerFeaturesService: transformerFeaturesService.NewNoOpService(),
 			reloadableConfig: &reloadableConfig{
