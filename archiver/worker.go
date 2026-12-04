@@ -110,8 +110,8 @@ start:
 
 	location, err := w.uploadJobs(w.lifecycle.ctx, jobs)
 	if err != nil {
-		log.Errorn("failed to upload jobs", obskit.Error(err))
 		if errors.Is(err, testconfig.ErrBlocked) {
+			log.Warnn("storage config refused, aborting archive jobs", obskit.Error(err))
 			// The workspace's storage configuration is refused, so retrying cannot succeed.
 			if err := w.markStatus(jobs, jobsdb.Aborted.State, errJSON(err)); err != nil {
 				if w.lifecycle.ctx.Err() != nil {
@@ -125,6 +125,7 @@ start:
 			}
 			goto start
 		}
+		log.Errorn("failed to upload jobs", obskit.Error(err))
 		return false
 	}
 	w.lastUploadTime = time.Now()
