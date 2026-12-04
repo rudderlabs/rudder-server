@@ -158,6 +158,16 @@ func TestBatchDeleteTestConfigMode(t *testing.T) {
 		require.Zero(t, factoryCalls)
 	})
 
+	t.Run("S3_DATALAKE uses the S3 keys", func(t *testing.T) {
+		config.Default.Set("FileManager.S3.testConfigMode", "block")
+		t.Cleanup(func() { config.Default.Set("FileManager.S3.testConfigMode", "off") })
+
+		status := bm.Delete(context.Background(), job, newDest("S3_DATALAKE"))
+		require.Equal(t, model.JobStatusAborted, status.Status)
+		require.ErrorIs(t, status.Error, testconfig.ErrBlocked)
+		require.Zero(t, factoryCalls)
+	})
+
 	t.Run("MINIO endpoint is accepted when blocked", func(t *testing.T) {
 		config.Default.Set("FileManager.MINIO.testConfigMode", "block")
 		t.Cleanup(func() { config.Default.Set("FileManager.MINIO.testConfigMode", "off") })
