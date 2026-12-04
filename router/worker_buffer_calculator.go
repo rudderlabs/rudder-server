@@ -33,11 +33,17 @@ func newStandardBufferSizeCalculator(
 //  1. Calculate the average throughput of jobs processed by the work loop per second (workLoopThroughput)
 //  2. Calculate the number of jobs that are queried during pickup divided by the number of workers (jobQueryBatchSize / noOfWorkers)
 //  3. Use the number of jobs to batch in a worker (noOfJobsToBatchInAWorker)
-//  4. Take the maximum of the three metrics above and multiply it by a scaling factor (default: 2.0) to determine the buffer size
+//  4. Take the maximum of the three metrics above and multiply it by a scaling factor (default: 2.0) to determine the buffer size,
+//     which is at least max(1, minBufferSize)
 //
 // Exceptional case:
 //
-//   - If throughput is less than 1 (workLoopThroughput < 1), set the buffer size to 1 so that we are forcing a slow buffer start & introducing backpressure in the buffer in case of slow processing.
+//   - While throughput is less than 1 (workLoopThroughput < 1), at start or at any later point, the buffer size is max(1, lowThroughputBufferSize),
+//     introducing backpressure in the buffer in case of slow processing.
+//     A few slots let batching show: with a single slot and slow pickup every batch can hold a single job, leaving the transformer nothing to merge.
+//     This does not apply while the worker's recent transforms were batched by the transformer (batching returns true):
+//     each batched call costs about the same regardless of how many jobs it carries, so the measured throughput grows with the batch size
+//     and a small buffer would keep batches, and thus the throughput, too small to ever reach 1.
 func newDynamicBufferSizeCalculator(
 	jobQueryBatchSize config.ValueLoader[int], // number of jobs that are queried during pickup
 	noOfWorkers int, // number of workers processing jobs
@@ -45,12 +51,14 @@ func newDynamicBufferSizeCalculator(
 	workLoopThroughput metric.SimpleMovingAverage, // sliding average of work loop throughput
 	scalingFactor config.ValueLoader[float64], // scaling factor to scale up the buffer size
 	minBufferSize config.ValueLoader[int], // minimum buffer size
+	lowThroughputBufferSize config.ValueLoader[int], // buffer size while throughput is less than 1 job per second
+	batching func() bool, // whether the worker's recent transforms were batched by the transformer
 ) bufferSizeCalculator {
 	return func() int {
 		const one = 1
 		m1 := workLoopThroughput.Load() // at least the average throughput of the work loop
-		if m1 < 1 {                     // if there is no throughput yet, the throughput is less than 1 per second, set buffer to minBufferSize
-			return one
+		if m1 < 1 && !batching() {      // no throughput yet or less than 1 job per second: apply backpressure with the low-throughput buffer size
+			return max(one, lowThroughputBufferSize.Load())
 		}
 		m2 := float64(jobQueryBatchSize.Load() / noOfWorkers) // at least the average number of jobs per worker during pickup
 		m3 := float64(noOfJobsToBatchInAWorker.Load())        // at least equal to the number of jobs to batch in a worker
@@ -76,6 +84,8 @@ func newBufferSizeCalculatorSwitcher(
 	scalingFactor config.ValueLoader[float64], // scaling factor to scale up the buffer size
 	noOfJobsPerChannel int, // number of jobs per channel
 	minBufferSize config.ValueLoader[int], // minimum buffer size
+	lowThroughputBufferSize config.ValueLoader[int], // buffer size while throughput is less than 1 job per second
+	batching func() bool, // whether the worker's recent transforms were batched by the transformer
 ) bufferSizeCalculator {
 	new := newDynamicBufferSizeCalculator(
 		jobQueryBatchSize,
@@ -84,6 +94,8 @@ func newBufferSizeCalculatorSwitcher(
 		workLoopThroughput,
 		scalingFactor,
 		minBufferSize,
+		lowThroughputBufferSize,
+		batching,
 	)
 	legacy := newStandardBufferSizeCalculator(
 		noOfJobsToBatchInAWorker,
@@ -95,6 +107,15 @@ func newBufferSizeCalculatorSwitcher(
 			return new()
 		}
 		return legacy()
+	}
+}
+
+// batchingByMaxJobsPerCall reports batching while the moving average of the most jobs a transformer call carried per batch is above 1.
+// Measuring jobs per call, not router jobs per destination job, keeps single-job error or filtered responses from hiding a batched call.
+// Every call carries at least one job, so the average exceeds 1 exactly when a recent batch had a call carrying more than one job.
+func batchingByMaxJobsPerCall(maxJobsPerCall metric.SimpleMovingAverage) func() bool {
+	return func() bool {
+		return maxJobsPerCall.Load() > 1
 	}
 }
 

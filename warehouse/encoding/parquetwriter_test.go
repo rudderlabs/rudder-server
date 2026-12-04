@@ -1,6 +1,7 @@
 package encoding
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -8,16 +9,72 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/xitongsys/parquet-go-source/local"
 	"github.com/xitongsys/parquet-go/reader"
 
+	"github.com/rudderlabs/rudder-go-kit/bytesize"
 	"github.com/rudderlabs/rudder-go-kit/config"
 
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
+
+func TestParquetWriterQueuedBytesCap(t *testing.T) {
+	newWriter := func(t *testing.T, schema model.TableSchema, pageSize int64) *parquetWriter {
+		t.Helper()
+		writer, err := createParquetWriter(t.TempDir()+"/events.parquet", schema, warehouseutils.GCSDatalake, 1, false, pageSize)
+		require.NoError(t, err)
+		pw := writer.(*parquetWriter)
+		t.Cleanup(func() { require.NoError(t, pw.Close()) })
+		return pw
+	}
+
+	defaultWriter := newWriter(t, model.TableSchema{"event": "string"}, defaultParquetPageSize)
+	require.Zero(t, defaultWriter.maxQueuedBytes)
+
+	t.Run("flushes after payload cap", func(t *testing.T) {
+		pw := newWriter(t, model.TableSchema{"event": "string"}, bytesize.MB)
+		require.Equal(t, maxParquetQueuedBytes, pw.maxQueuedBytes)
+		pw.maxQueuedBytes = bytesize.KB
+		row := []any{strings.Repeat("x", 200)}
+		for range 4 {
+			require.NoError(t, pw.WriteRow(row))
+		}
+		require.Len(t, pw.writer.Objs, 4)
+		require.NoError(t, pw.WriteRow(row))
+		require.Empty(t, pw.writer.Objs)
+
+		// The count restarts after a flush, so the next row is queued again.
+		require.NoError(t, pw.WriteRow(row))
+		require.Len(t, pw.writer.Objs, 1)
+	})
+
+	for _, tc := range []struct {
+		name string
+		cell any
+	}{
+		{"empty strings", ""},
+		{"nil cells", nil},
+	} {
+		t.Run(tc.name+" count toward cap", func(t *testing.T) {
+			schema := make(model.TableSchema, 64)
+			row := make([]any, 64)
+			for i := range row {
+				schema[fmt.Sprintf("column_%02d", i)] = "string"
+				row[i] = tc.cell
+			}
+			pw := newWriter(t, schema, bytesize.MB)
+			pw.maxQueuedBytes = bytesize.KB
+			for range 10 {
+				require.NoError(t, pw.WriteRow(row))
+				require.Empty(t, pw.writer.Objs)
+			}
+		})
+	}
+}
 
 func TestParquetWriterLoadFileMemory(t *testing.T) {
 	const pageSizeEnv = "RUDDER_PARQUET_MEMORY_TEST_PAGE_SIZE"
@@ -31,14 +88,14 @@ func TestParquetWriterLoadFileMemory(t *testing.T) {
 		fmt.Printf("%s%d,%d\n", livePrefix, live[0], live[1])
 		return
 	}
-	if os.Getenv("SLOW") != "1" {
-		t.Skip("set SLOW=1 to run the parquet load-file memory test")
-	}
 
 	measure := func(shape string, pageSize int64) [2]uint64 {
 		t.Helper()
 		// Use a fresh process for each page size so prior runs do not change GC pacing.
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestParquetWriterLoadFileMemory$")
+		// t.Context() is only canceled once the test returns, so bound the child explicitly.
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestParquetWriterLoadFileMemory$")
 		cmd.Env = append(os.Environ(), pageSizeEnv+"="+strconv.FormatInt(pageSize, 10), shapeEnv+"="+shape)
 		output, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(output))
@@ -154,7 +211,8 @@ func writeParquetMemoryTestFile(t *testing.T, shape string, pageSize int64) [2]u
 			}
 			runtime.GC()
 			runtime.ReadMemStats(&memory)
-			live[checkpoint] = memory.HeapAlloc - baseline
+			// Live heap can drop below the baseline; clamp instead of wrapping.
+			live[checkpoint] = memory.HeapAlloc - min(memory.HeapAlloc, baseline)
 		}
 	}
 	require.NoError(t, writer.Close())

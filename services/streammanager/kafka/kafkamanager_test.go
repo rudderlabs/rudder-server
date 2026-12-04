@@ -39,6 +39,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 var sinceDuration = time.Second
@@ -1090,4 +1091,70 @@ func (t *testCleanup) Defer(fn func() error) {
 			t.Log(err)
 		}
 	})
+}
+
+func TestProducersBlockPrivateIPs(t *testing.T) {
+	// A listener on a loopback address: reachable unless private IPs are blocked.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+
+	newKafka := func() error {
+		kafkaStats.creationTime = getMockedTimer(t, gomock.NewController(t), false)
+		dest := backendconfig.DestinationT{
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "KAFKA"},
+			Config:                map[string]any{"topic": "some-topic", "hostname": host, "port": port},
+		}
+		_, err := NewProducer(&dest, common.Opts{})
+		return err
+	}
+	newAzureEventHubs := func() error {
+		kafkaStats.creationTimeAzureEventHubs = getMockedTimer(t, gomock.NewController(t), false)
+		dest := backendconfig.DestinationT{
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "AZURE_EVENT_HUB"},
+			Config: map[string]any{
+				"topic":                     "some-topic",
+				"bootstrapServer":           listener.Addr().String(),
+				"eventHubsConnectionString": "Endpoint=sb://some-namespace.servicebus.windows.net/;SharedAccessKeyName=some-key;SharedAccessKey=some-secret",
+			},
+		}
+		_, err := NewProducerForAzureEventHubs(&dest, common.Opts{})
+		return err
+	}
+	newConfluentCloud := func() error {
+		kafkaStats.creationTimeConfluentCloud = getMockedTimer(t, gomock.NewController(t), false)
+		dest := backendconfig.DestinationT{
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "CONFLUENT_CLOUD"},
+			Config: map[string]any{
+				"topic":           "some-topic",
+				"bootstrapServer": listener.Addr().String(),
+				"apiKey":          "some-key",
+				"apiSecret":       "some-secret",
+			},
+		}
+		_, err := NewProducerForConfluentCloud(&dest, common.Opts{})
+		return err
+	}
+
+	for _, tc := range []struct {
+		name   string
+		envKey string
+		create func() error
+	}{
+		{"KAFKA", "RSERVER_ROUTER_KAFKA_BLOCK_PRIVATE_IPS", newKafka},
+		{"AZURE_EVENT_HUB", "RSERVER_ROUTER_AZURE_EVENT_HUB_BLOCK_PRIVATE_IPS", newAzureEventHubs},
+		{"CONFLUENT_CLOUD", "RSERVER_ROUTER_CONFLUENT_CLOUD_BLOCK_PRIVATE_IPS", newConfluentCloud},
+	} {
+		t.Run(tc.name+" blocked", func(t *testing.T) {
+			t.Setenv(tc.envKey, "true")
+			require.ErrorIs(t, tc.create(), privateip.ErrDenied)
+		})
+		t.Run(tc.name+" not blocked", func(t *testing.T) {
+			// the connection reaches the listener, which is not a Kafka broker, so creation may still fail
+			t.Setenv(tc.envKey[:len(tc.envKey)-len("BLOCK_PRIVATE_IPS")]+"DIAL_TIMEOUT", "1")
+			require.NotErrorIs(t, tc.create(), privateip.ErrDenied)
+		})
+	}
 }

@@ -7,6 +7,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	"github.com/rudderlabs/rudder-go-kit/stats/metric"
@@ -39,12 +40,15 @@ func newPartitionWorker(ctx context.Context, rt *Handle, partition string) *part
 	routerDeliveryLatencyStat := stats.Default.NewTaggedStat("router_delivery_latency", stats.TimerType, stats.Tags{"destType": rt.destType})
 	routerProxyStat := stats.Default.NewTaggedStat("router_proxy_latency", stats.TimerType, stats.Tags{"destType": rt.destType})
 
+	enableDynamicBufferSizeCalculator := config.GetReloadableBoolVar(true, getPartitionRouterConfigKeys("enableDynamicBufferSizeCalculator", rt.destType, partition)...)
+
 	bufferCapacityStat := stats.Default.NewTaggedStat("router_worker_buffer_capacity", stats.HistogramType, stats.Tags{"destType": rt.destType, "partition": partition})
 	bufferSizeStat := stats.Default.NewTaggedStat("router_worker_buffer_size", stats.HistogramType, stats.Tags{"destType": rt.destType, "partition": partition})
 
 	for i := range noOfWorkers {
 		ctx, cancelFunc := context.WithCancel(context.Background())
 		workLoopThroughput := metric.NewSimpleMovingAverage(20)
+		maxJobsPerCall := metric.NewSimpleMovingAverage(20)
 		workLoopThroughputStat := stats.Default.NewTaggedStat("router_worker_work_loop_throughput", stats.HistogramType, stats.Tags{"destType": rt.destType, "partition": partition})
 		worker := &worker{
 			logger:     pw.logger.Child("w-" + strconv.Itoa(i)),
@@ -55,7 +59,7 @@ func newPartitionWorker(ctx context.Context, rt *Handle, partition string) *part
 			workerBuffer: newWorkerBuffer(
 				rt.maxNoOfJobsPerChannel,
 				newBufferSizeCalculatorSwitcher(
-					rt.reloadableConfig.enableDynamicBufferSizeCalculator,
+					enableDynamicBufferSizeCalculator,
 					pw.pickupBatchSizeGauge,
 					noOfWorkers,
 					rt.reloadableConfig.noOfJobsToBatchInAWorker,
@@ -63,6 +67,8 @@ func newPartitionWorker(ctx context.Context, rt *Handle, partition string) *part
 					rt.reloadableConfig.dynamicBufferSizeScalingFactor,
 					rt.noOfJobsPerChannel,
 					rt.reloadableConfig.dynamicBufferSizeMinimum,
+					rt.reloadableConfig.dynamicBufferSizeLowThroughput,
+					batchingByMaxJobsPerCall(maxJobsPerCall),
 				),
 				&workerBufferStats{
 					onceEvery:       kitsync.NewOnceEvery(5 * time.Second),
@@ -85,6 +91,7 @@ func newPartitionWorker(ctx context.Context, rt *Handle, partition string) *part
 				workLoopThroughputStat,
 				kitsync.NewOnceEvery(10*time.Second),
 			),
+			maxJobsPerCall: maxJobsPerCall,
 		}
 		pw.workers[i] = worker
 
