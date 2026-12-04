@@ -367,8 +367,9 @@ func (brt *Handle) crashRecover() {
 				Type: brt.destType,
 				ID:   object.DestinationID,
 			}, object.Provider, object.Config); err != nil {
-				// The journaled config is refused; the entry cannot be recovered.
-				brt.jobsDB.JournalDeleteEntry(entry.OpID)
+				// The journaled config is refused, so its files cannot be listed. The entry stays so that
+				// recovery runs normally once the refusal no longer applies; recovery is what keeps events
+				// already uploaded before the crash from being uploaded again.
 				continue
 			}
 			downloader, err := brt.fileManagerFactory(&filemanager.Settings{
