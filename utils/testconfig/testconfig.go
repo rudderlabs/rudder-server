@@ -140,16 +140,16 @@ func CheckDestinationStorage(conf *config.Config, s stats.Stats, dest *backendco
 // report logs and counts a test-only field, and returns ErrBlocked in block mode.
 func report(m mode, s stats.Stats, d Dest, field string) error {
 	blocked := m == modeBlock
-	fields := []logger.Field{
-		obskit.WorkspaceID(d.WorkspaceID),
-		obskit.DestinationType(d.Type),
-		logger.NewStringField("field", field),
-		logger.NewBoolField("blocked", blocked),
-	}
-	if d.ID != "" {
-		fields = append(fields, obskit.DestinationID(d.ID))
-	}
 	if _, seen := logged.LoadOrStore(finding{dest: d, field: field, blocked: blocked}, struct{}{}); !seen {
+		fields := []logger.Field{
+			obskit.WorkspaceID(d.WorkspaceID),
+			obskit.DestinationType(d.Type),
+			logger.NewStringField("field", field),
+			logger.NewBoolField("blocked", blocked),
+		}
+		if d.ID != "" {
+			fields = append(fields, obskit.DestinationID(d.ID))
+		}
 		log.Warnn("Test-only configuration field", fields...)
 	}
 	s.NewTaggedStat(MetricName, stats.CountType, stats.Tags{
