@@ -29,14 +29,19 @@ flag that is off by default.
 The merge tags `vX.Y.Z` and creates the GitHub release. The [builds](https://github.com/rudderlabs/rudder-server/actions/workflows/builds.yml?query=event%3Arelease)
 workflow then publishes the images.
 
-## Critical fixes
+## Urgent fixes
 
-Merge the fix to `master` and release `master`. The release also carries every feature merged since the last
-release, so it is usually a minor version.
+Merge the fix to `master`, then:
 
-## Backports (exception)
+1. If the release PR lists no features, release `master`. It is a patch.
+2. If it lists features, ask their authors whether they are safe to ship with an urgent fix, e.g. because they are
+   behind a config flag that is off by default. If they all agree, release `master`.
+3. Otherwise, release the fix from a release branch (below).
 
-Use a release branch only when the fix must not wait for what is on `master`, or when an older release needs it.
+## Release branches (exception)
+
+Use a release branch only when an urgent fix cannot ship with what is on `master`, or when an older release needs
+it.
 
 1. Create the branch from the release tag, if it does not exist yet:
    `git push origin v1.95.0:refs/heads/release/1.95.x`
