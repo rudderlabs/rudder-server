@@ -171,6 +171,23 @@ func TestCheckField(t *testing.T) {
 		}).LastValue())
 	})
 
+	t.Run("destination type setting overrides the global one", func(t *testing.T) {
+		cfg := map[string]any{"testConfig": map[string]any{"endpoint": "localhost:8085"}}
+
+		offForType := config.New()
+		offForType.Set("Router.testConfigMode", "block")
+		offForType.Set("Router.GOOGLEPUBSUB.testConfigMode", "off")
+		require.NoError(t, testconfig.CheckField(offForType, stats.NOP, dest, cfg, testconfig.TestConfigField))
+		other := testconfig.Dest{Type: "GOOGLESHEETS", WorkspaceID: "ws", ID: "dest"}
+		require.ErrorIs(t, testconfig.CheckField(offForType, stats.NOP, other, cfg, testconfig.TestConfigField), testconfig.ErrBlocked)
+
+		blockForType := config.New()
+		blockForType.Set("Router.testConfigMode", "off")
+		blockForType.Set("Router.GOOGLEPUBSUB.testConfigMode", "block")
+		require.ErrorIs(t, testconfig.CheckField(blockForType, stats.NOP, dest, cfg, testconfig.TestConfigField), testconfig.ErrBlocked)
+		require.NoError(t, testconfig.CheckField(blockForType, stats.NOP, other, cfg, testconfig.TestConfigField))
+	})
+
 	t.Run("absent, empty or without an endpoint is accepted", func(t *testing.T) {
 		require.NoError(t, testconfig.CheckField(conf, stats.NOP, dest, map[string]any{"projectId": "p"}, testconfig.TestConfigField))
 		require.NoError(t, testconfig.CheckField(conf, stats.NOP, dest, map[string]any{"testConfig": map[string]any{}}, testconfig.TestConfigField))
