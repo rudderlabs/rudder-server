@@ -97,10 +97,8 @@ func CheckField(conf *config.Config, s stats.Stats, d Dest, cfg map[string]any, 
 	if m == modeOff {
 		return nil
 	}
-	for k, v := range cfg {
-		if strings.EqualFold(k, key) && isSet(v) {
-			return report(m, s, d, key)
-		}
+	if hasSetKey(cfg, key) {
+		return report(m, s, d, key)
 	}
 	return nil
 }
@@ -116,10 +114,8 @@ func CheckObjectStorage(conf *config.Config, s stats.Stats, d Dest, provider str
 	if _, ok := storageProviders[provider]; !ok {
 		return nil
 	}
-	for k, v := range cfg {
-		if strings.EqualFold(k, storageEndpointKey) && isSet(v) {
-			return report(m, s, d, storageEndpointKey)
-		}
+	if hasSetKey(cfg, storageEndpointKey) {
+		return report(m, s, d, storageEndpointKey)
 	}
 	return nil
 }
@@ -165,6 +161,16 @@ func report(m mode, s stats.Stats, d Dest, field string) error {
 	return fmt.Errorf("%w: %s", ErrBlocked, field)
 }
 
+// hasSetKey reports whether cfg has a key equal to key, ignoring case, whose value is set.
+func hasSetKey(cfg map[string]any, key string) bool {
+	for k, v := range cfg {
+		if strings.EqualFold(k, key) && isSet(v) {
+			return true
+		}
+	}
+	return false
+}
+
 // isSet reports whether a config value would be used by a client: a string that is non-empty after trimming, or
 // a map with such an endpoint. Other types are ignored by the clients.
 func isSet(v any) bool {
@@ -172,11 +178,7 @@ func isSet(v any) bool {
 	case string:
 		return strings.TrimSpace(t) != ""
 	case map[string]any:
-		for k, ev := range t {
-			if strings.EqualFold(k, storageEndpointKey) && isSet(ev) {
-				return true
-			}
-		}
+		return hasSetKey(t, storageEndpointKey)
 	}
 	return false
 }
