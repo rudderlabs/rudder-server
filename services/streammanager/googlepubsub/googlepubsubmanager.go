@@ -109,8 +109,8 @@ func newProducer(conf *config.Config, stat stats.Stats, destination *backendconf
 			option.WithEndpoint(pubsubConfig.TestConfig.Endpoint),
 		)
 		// A custom gRPC dialer bypasses gRPC's proxy support, so it is only installed when blocking is enabled.
-		if privateip.Enabled(config.Default, destination.DestinationDefinition.Name) {
-			dialer, err := privateip.NewDialer(config.Default, destination.DestinationDefinition.Name)
+		if privateip.Enabled(conf, destination.DestinationDefinition.Name) {
+			dialer, err := privateip.NewDialer(conf, destination.DestinationDefinition.Name)
 			if err != nil {
 				return nil, fmt.Errorf("[GooglePubSub] error :: creating dialer :: %w", err)
 			}
@@ -119,7 +119,7 @@ func newProducer(conf *config.Config, stat stats.Stats, destination *backendconf
 			})))
 		}
 	} else if pubsubConfig.AuthMethod == googleutil.AuthMethodWorkloadIdentityFederation {
-		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(config.Default)
+		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(conf)
 		ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
 			ProjectNumber:        pubsubConfig.WorkloadIdentityProjectNumber,
 			PoolID:               pubsubConfig.WorkloadIdentityPoolID,
