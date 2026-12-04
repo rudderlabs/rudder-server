@@ -17,10 +17,14 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/api/sheets/v4"
 
+	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger/mock_logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/rudder-go-kit/stats/memstats"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 const (
@@ -74,6 +78,54 @@ func SetupTestGoogleSheets(pool *dockertest.Pool, cln cleaner) (*TestConfig, err
 		return nil, fmt.Errorf("Could not connect to Google sheets service")
 	}
 	return &config, nil
+}
+
+func TestNewProducerTestConfig(t *testing.T) {
+	destination := backendconfig.DestinationT{
+		ID:          "dest-id",
+		WorkspaceID: "ws-id",
+		DestinationDefinition: backendconfig.DestinationDefinitionT{
+			Name: "GOOGLESHEETS",
+		},
+		Config: map[string]any{
+			"sheetId":    sheetId,
+			"sheetName":  sheetName,
+			"testConfig": map[string]any{"endpoint": "http://localhost:1", "accessToken": "token"},
+		},
+	}
+
+	t.Run("off by default: not counted and accepted", func(t *testing.T) {
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		_, err = newProducer(config.New(), statsStore, &destination, common.Opts{})
+		require.NoError(t, err)
+		require.Empty(t, statsStore.GetAll())
+	})
+
+	t.Run("report: counted and accepted", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Router.GOOGLESHEETS.testConfigMode", "report")
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		_, err = newProducer(conf, statsStore, &destination, common.Opts{})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, statsStore.Get(testconfig.MetricName, stats.Tags{
+			"destType": "GOOGLESHEETS", "workspaceId": "ws-id", "destinationId": "dest-id", "field": "testConfig", "blocked": "false",
+		}).LastValue())
+	})
+
+	t.Run("block: refused and counted", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Router.GOOGLESHEETS.testConfigMode", "block")
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		_, err = newProducer(conf, statsStore, &destination, common.Opts{})
+		require.ErrorIs(t, err, testconfig.ErrBlocked)
+		require.ErrorContains(t, err, "testConfig")
+		require.EqualValues(t, 1, statsStore.Get(testconfig.MetricName, stats.Tags{
+			"destType": "GOOGLESHEETS", "workspaceId": "ws-id", "destinationId": "dest-id", "field": "testConfig", "blocked": "true",
+		}).LastValue())
+	})
 }
 
 // Test suite for Google Sheets integration tests

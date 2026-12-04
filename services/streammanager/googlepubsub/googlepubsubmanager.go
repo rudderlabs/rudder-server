@@ -24,6 +24,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/googleutil"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
@@ -31,6 +32,7 @@ import (
 	"github.com/rudderlabs/rudder-server/utils/backoffvoid"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 type PubSubConfig struct {
@@ -74,6 +76,13 @@ type GooglePubSubProducer struct {
 
 // NewProducer creates a producer based on destination config
 func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*GooglePubSubProducer, error) {
+	return newProducer(config.Default, stats.Default, destination, o)
+}
+
+func newProducer(conf *config.Config, stat stats.Stats, destination *backendconfig.DestinationT, o common.Opts) (*GooglePubSubProducer, error) {
+	if err := testconfig.CheckField(conf, stat, testconfig.DestOf(destination), destination.Config, testconfig.TestConfigField); err != nil {
+		return nil, fmt.Errorf("[GooglePubSub] invalid destination config :: %w", err)
+	}
 	var pubsubConfig PubSubConfig
 	ctx := context.Background()
 	jsonConfig, err := jsonrs.Marshal(destination.Config)
@@ -96,8 +105,8 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Googl
 			option.WithEndpoint(pubsubConfig.TestConfig.Endpoint),
 		)
 		// A custom gRPC dialer bypasses gRPC's proxy support, so it is only installed when blocking is enabled.
-		if privateip.Enabled(config.Default, destination.DestinationDefinition.Name) {
-			dialer, err := privateip.NewDialer(config.Default, destination.DestinationDefinition.Name)
+		if privateip.Enabled(conf, destination.DestinationDefinition.Name) {
+			dialer, err := privateip.NewDialer(conf, destination.DestinationDefinition.Name)
 			if err != nil {
 				return nil, fmt.Errorf("[GooglePubSub] error :: creating dialer :: %w", err)
 			}
@@ -106,7 +115,7 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Googl
 			})))
 		}
 	} else if pubsubConfig.AuthMethod == googleutil.AuthMethodWorkloadIdentityFederation {
-		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(config.Default)
+		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(conf)
 		ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
 			ProjectNumber:        pubsubConfig.WorkloadIdentityProjectNumber,
 			PoolID:               pubsubConfig.WorkloadIdentityPoolID,

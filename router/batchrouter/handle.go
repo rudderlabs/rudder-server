@@ -41,6 +41,7 @@ import (
 	"github.com/rudderlabs/rudder-server/services/rsources"
 	"github.com/rudderlabs/rudder-server/services/transientsource"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
 	"github.com/rudderlabs/rudder-server/utils/workerpool"
@@ -387,6 +388,12 @@ func (brt *Handle) upload(provider string, batchJobs *BatchedJobs, isWarehouse b
 
 	brt.logger.Debugn("BRT: Logged to local file", logger.NewStringField("gzipFilePath", gzipFilePath))
 	useRudderStorage := isWarehouse && misc.IsConfiguredToUseRudderObjectStorage(batchJobs.Connection.Destination.Config)
+	if err := testconfig.CheckDestinationStorage(brt.conf, stats.Default, &batchJobs.Connection.Destination, provider, useRudderStorage); err != nil {
+		return UploadResult{
+			Error:          err,
+			LocalFilePaths: []string{gzipFilePath},
+		}
+	}
 	uploader, err := brt.fileManagerFactory(&filemanager.Settings{
 		Provider: provider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
@@ -615,7 +622,7 @@ func (brt *Handle) updateJobStatus(batchJobs *BatchedJobs, isWarehouse bool, err
 			brt.logger.Debugn("BRT: Outgoing traffic disabled", obskit.SourceID(batchJobs.Connection.Source.ID), logger.NewStringField("date", time.Now().Format("01-02-2006")))
 			batchJobState = jobsdb.Succeeded.State
 			errorResp = fmt.Appendf(nil, `{"success":"%s"}`, errOccurred.Error()) // skipcq: GO-R4002
-		case errors.Is(errOccurred, filemanager.ErrInvalidServiceProvider):
+		case errors.Is(errOccurred, filemanager.ErrInvalidServiceProvider), errors.Is(errOccurred, testconfig.ErrBlocked):
 			brt.logger.Warnn("BRT: Destination error", logger.NewStringField("destinationDisplayName", batchJobs.Connection.Destination.DestinationDefinition.DisplayName), obskit.Error(errOccurred), obskit.DestinationID(batchJobs.Connection.Destination.ID), logger.NewStringField("date", time.Now().Format("01-02-2006")))
 			batchJobState = jobsdb.Aborted.State
 			errorResp = fmt.Appendf(nil, `{"reason":"%s"}`, errOccurred.Error()) // skipcq: GO-R4002

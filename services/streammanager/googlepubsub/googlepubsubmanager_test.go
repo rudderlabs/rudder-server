@@ -22,11 +22,15 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/googleutil"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
+	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/rudder-go-kit/stats/memstats"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 const (
@@ -88,6 +92,58 @@ func TestUnsupportedCredentials(t *testing.T) {
 
 	assert.NotNil(t, err)
 	assert.Contains(t, err.Error(), "client_credentials.json file is not supported")
+}
+
+func TestNewProducer_TestConfig(t *testing.T) {
+	destination := backendconfig.DestinationT{
+		ID:          "dest-id",
+		WorkspaceID: "ws-id",
+		DestinationDefinition: backendconfig.DestinationDefinitionT{
+			Name: "GOOGLEPUBSUB",
+		},
+		Config: map[string]any{
+			"projectId":       projectId,
+			"eventToTopicMap": []map[string]string{{"to": topic}},
+			"testConfig":      map[string]any{"endpoint": "localhost:8085"},
+		},
+	}
+
+	t.Run("off by default: not counted and accepted", func(t *testing.T) {
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		producer, err := newProducer(config.New(), statsStore, &destination, common.Opts{})
+		require.NoError(t, err)
+		if producer != nil {
+			require.NoError(t, producer.Close())
+		}
+		require.Empty(t, statsStore.GetAll())
+	})
+
+	t.Run("report: counted and accepted", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Router.GOOGLEPUBSUB.testConfigMode", "report")
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		producer, err := newProducer(conf, statsStore, &destination, common.Opts{})
+		require.NoError(t, err)
+		require.NoError(t, producer.Close())
+		require.EqualValues(t, 1, statsStore.Get(testconfig.MetricName, stats.Tags{
+			"destType": "GOOGLEPUBSUB", "workspaceId": "ws-id", "destinationId": "dest-id", "field": "testConfig", "blocked": "false",
+		}).LastValue())
+	})
+
+	t.Run("block: refused and counted", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Router.GOOGLEPUBSUB.testConfigMode", "block")
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		_, err = newProducer(conf, statsStore, &destination, common.Opts{})
+		require.ErrorIs(t, err, testconfig.ErrBlocked)
+		require.ErrorContains(t, err, "testConfig")
+		require.EqualValues(t, 1, statsStore.Get(testconfig.MetricName, stats.Tags{
+			"destType": "GOOGLEPUBSUB", "workspaceId": "ws-id", "destinationId": "dest-id", "field": "testConfig", "blocked": "true",
+		}).LastValue())
+	})
 }
 
 // TestNewProducer_ConfigurationValidation tests producer creation with various configuration scenarios

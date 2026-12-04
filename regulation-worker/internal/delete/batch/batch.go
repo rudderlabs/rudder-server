@@ -31,6 +31,7 @@ import (
 	"github.com/rudderlabs/rudder-server/regulation-worker/internal/delete/batch/filehandler"
 	"github.com/rudderlabs/rudder-server/regulation-worker/internal/model"
 	"github.com/rudderlabs/rudder-server/utils/backoffvoid"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 var (
@@ -339,6 +340,13 @@ func (bm *BatchManager) Delete(
 		obskit.DestinationID(job.DestinationID),
 		logger.NewStringField("destinationName", destName))
 
+	if err := testconfig.CheckObjectStorage(config.Default, stats.Default, testconfig.Dest{
+		Type:        destName,
+		WorkspaceID: job.WorkspaceID,
+		ID:          destination.ID,
+	}, destName, destConfig); err != nil {
+		return model.JobStatus{Status: model.JobStatusAborted, Error: err}
+	}
 	fm, err := bm.FMFactory(&filemanager.Settings{Provider: destName, Config: destConfig, Conf: config.Default})
 	if err != nil {
 		pkgLogger.Errorn("fetching file manager for destination",

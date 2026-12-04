@@ -708,3 +708,32 @@ func TestUploadDatePrefixOverridePrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestCrashRecoverRefusedConfig(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	jobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
+
+	payload, err := jsonrs.Marshal(ObjectStorageDefinition{
+		Config:        map[string]any{"bucketName": "b", "endPoint": "http://localhost:9000"},
+		Provider:      "S3",
+		DestinationID: "dest",
+	})
+	require.NoError(t, err)
+	jobsDB.EXPECT().GetJournalEntries(jobsdb.RawDataDestUploadOperation).
+		Return([]jobsdb.JournalEntryT{{OpID: 1, OpPayload: payload}})
+
+	conf := config.New()
+	conf.Set("FileManager.S3.testConfigMode", "block")
+	brt := &Handle{
+		logger:   logger.NewLogger().Child("batchrouter"),
+		destType: "S3",
+		conf:     conf,
+		jobsDB:   jobsDB,
+		fileManagerFactory: func(_ *filemanager.Settings) (filemanager.FileManager, error) {
+			return nil, fmt.Errorf("file manager must not be created for a refused config")
+		},
+	}
+
+	// No JournalDeleteEntry call is expected: the entry is kept for a later recovery.
+	brt.crashRecover()
+}

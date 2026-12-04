@@ -12,6 +12,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	mock_backendconfig "github.com/rudderlabs/rudder-server/mocks/backend-config"
 	"github.com/rudderlabs/rudder-server/utils/pubsub"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 func TestFileUploaderUpdatingWithConfigBackend(t *testing.T) {
@@ -186,6 +187,78 @@ func TestFileUploaderUpdatingWithConfigBackend(t *testing.T) {
 		t.Log("testWorkspaceId-2 uploader not updated yet")
 		_, err := fileUploaderProvider.GetFileManager(ctx, "testWorkspaceId-2")
 		return err == nil
+	}, time.Second, 5*time.Millisecond)
+}
+
+func TestFileUploaderTestConfigMode(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bc := mock_backendconfig.NewMockBackendConfig(ctrl)
+
+	configCh := make(chan pubsub.DataEvent)
+	bc.EXPECT().Subscribe(
+		gomock.Any(),
+		gomock.Eq(backendconfig.TopicBackendConfig),
+	).DoAndReturn(func(ctx context.Context, topic backendconfig.Topic) pubsub.DataChannel {
+		go func() {
+			<-ctx.Done()
+			close(configCh)
+		}()
+		return configCh
+	})
+
+	t.Setenv("RSERVER_FILE_MANAGER_TEST_CONFIG_MODE", "block")
+	t.Setenv("JOBS_BACKUP_STORAGE_PROVIDER", "S3")
+
+	ctx := t.Context()
+	fileUploaderProvider := NewProvider(ctx, bc)
+
+	selfStorage := func(storageConfig map[string]any, updatedAt time.Time) backendconfig.ConfigT {
+		return backendconfig.ConfigT{
+			WorkspaceID: "self-storage",
+			UpdatedAt:   updatedAt,
+			Settings: backendconfig.Settings{
+				DataRetention: backendconfig.DataRetention{
+					UseSelfStorage: true,
+					StorageBucket:  backendconfig.StorageBucket{Type: "S3", Config: storageConfig},
+				},
+			},
+		}
+	}
+
+	configCh <- pubsub.DataEvent{
+		Data: map[string]backendconfig.ConfigT{
+			"self-storage": selfStorage(map[string]any{"bucketName": "b", "endPoint": "http://localhost:9000"}, time.Now()),
+			"rudder-storage": {
+				WorkspaceID: "rudder-storage",
+				Settings: backendconfig.Settings{
+					DataRetention: backendconfig.DataRetention{RetentionPeriod: "full"},
+				},
+			},
+		},
+		Topic: string(backendconfig.TopicBackendConfig),
+	}
+
+	require.Eventually(t, func() bool {
+		_, err := fileUploaderProvider.GetFileManager(ctx, "self-storage")
+		return err != nil
+	}, time.Second, 5*time.Millisecond)
+
+	_, err := fileUploaderProvider.GetFileManager(ctx, "self-storage")
+	require.ErrorIs(t, err, testconfig.ErrBlocked)
+
+	fm, err := fileUploaderProvider.GetFileManager(ctx, "rudder-storage")
+	require.NoError(t, err)
+	require.NotNil(t, fm)
+
+	configCh <- pubsub.DataEvent{
+		Data: map[string]backendconfig.ConfigT{
+			"self-storage": selfStorage(map[string]any{"bucketName": "b"}, time.Now().Add(time.Minute)),
+		},
+		Topic: string(backendconfig.TopicBackendConfig),
+	}
+	require.Eventually(t, func() bool {
+		fm, err := fileUploaderProvider.GetFileManager(ctx, "self-storage")
+		return err == nil && fm != nil
 	}, time.Second, 5*time.Millisecond)
 }
 

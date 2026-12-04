@@ -12,9 +12,11 @@ import (
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/filemanager"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/utils/filemanagerutil"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 type StorageSettings struct {
@@ -167,9 +169,11 @@ func (p *provider) updateLoop(ctx context.Context, backendConfig backendconfig.B
 
 			var bucket backendconfig.StorageBucket
 			var preferences backendconfig.StoragePreferences
+			var customerConfig map[string]any
 
 			if c.Settings.DataRetention.UseSelfStorage {
 				settings := c.Settings.DataRetention.StorageBucket
+				customerConfig = settings.Config
 				defaultBucket := getDefaultBucket(ctx, settings.Type)
 				bucket = overrideWithSettings(defaultBucket.Config, settings, workspaceId)
 				if bucket.Type == "" {
@@ -204,7 +208,14 @@ func (p *provider) updateLoop(ctx context.Context, backendConfig backendconfig.B
 				Preferences: preferences,
 				updatedAt:   time.Now(),
 			}
+			storageErr := testconfig.CheckObjectStorage(config.Default, stats.Default, testconfig.Dest{
+				Type:        bucket.Type,
+				WorkspaceID: workspaceId,
+			}, bucket.Type, customerConfig)
 			filemanagerMap[workspaceId] = sync.OnceValues(func() (filemanager.FileManager, error) {
+				if storageErr != nil {
+					return nil, storageErr
+				}
 				return filemanager.New(&filemanager.Settings{
 					Provider: bucket.Type,
 					Config:   bucket.Config,
