@@ -40,8 +40,9 @@ Merge the fix to `master`, then:
 
 ## Release branches (exception)
 
-A release branch patches a minor that is already released, e.g. `release/1.95.x` for `1.95.0`. Never cut one from
-`master` to prepare a new release: new releases always come from `master`.
+A release branch patches a released minor that is older than the version in the open release PR. With
+`chore: release 1.96.0` open, `release/1.95.x` can patch `1.95`. With `chore: release 1.95.1` open, release `master`
+instead. Never cut a release branch from `master` to prepare a new release: new releases always come from `master`.
 
 1. Create the branch from the release tag, if it does not exist yet:
    `git push origin v1.95.0:refs/heads/release/1.95.x`
