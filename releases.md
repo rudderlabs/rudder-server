@@ -27,14 +27,7 @@ flag that is off by default.
 3. Approve and **squash and merge** it.
 
 The merge tags `vX.Y.Z` and creates the GitHub release. The [builds](https://github.com/rudderlabs/rudder-server/actions/workflows/builds.yml?query=event%3Arelease)
-workflow then publishes the images and opens the deploy pull requests:
-
-| Deployments                        | Deploy PRs in                                                                                                                             |
-|------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------|
-| staging, multitenant, enterprise   | [rudderstack-operator](https://github.com/rudderlabs/rudderstack-operator/pulls?q=is%3Apr+is%3Aopen+label%3Adeploy-rudder-server)        |
-| hosted                             | [rudder-devops](https://github.com/rudderlabs/rudder-devops/pulls?q=is%3Apr+is%3Aopen+%22chore%28release%29%3A+release+server+version%22) |
-
-Merge the staging PR first. Merge the production PRs after the release has been healthy on staging.
+workflow then publishes the images.
 
 ## Critical fixes
 
@@ -68,8 +61,8 @@ Release-As: 1.96.0
 
 ## Images
 
-Each release publishes `rudderlabs/rudder-server` (open source) and `rudderstack/rudder-server-enterprise` with the
-tags `X.Y.Z`, `X.Y`, `X` and `latest`. The open source image also gets `1-alpine`.
+Each release publishes the `rudderlabs/rudder-server` image on Docker Hub with the tags `X.Y.Z`, `X.Y`, `X`,
+`latest` and `1-alpine`.
 
 - To follow every release, use `1-alpine`.
 - To stay on a release, use its version tag, e.g. `1.95.0`.
