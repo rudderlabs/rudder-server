@@ -171,8 +171,10 @@ func TestCheckField(t *testing.T) {
 		}).LastValue())
 	})
 
-	t.Run("absent or empty is accepted", func(t *testing.T) {
+	t.Run("absent, empty or without an endpoint is accepted", func(t *testing.T) {
 		require.NoError(t, testconfig.CheckField(conf, stats.NOP, dest, map[string]any{"projectId": "p"}, testconfig.TestConfigField))
 		require.NoError(t, testconfig.CheckField(conf, stats.NOP, dest, map[string]any{"testConfig": map[string]any{}}, testconfig.TestConfigField))
+		require.NoError(t, testconfig.CheckField(conf, stats.NOP, dest, map[string]any{"testConfig": map[string]any{"endpoint": ""}}, testconfig.TestConfigField))
+		require.NoError(t, testconfig.CheckField(conf, stats.NOP, dest, map[string]any{"testConfig": map[string]any{"accessToken": "x"}}, testconfig.TestConfigField))
 	})
 }

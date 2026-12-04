@@ -34,7 +34,8 @@ var ErrBlocked = errors.New("test-only configuration field is not allowed")
 const MetricName = "test_only_config_found"
 
 const (
-	// TestConfigField is the destination config key holding emulator settings of the Google Pub/Sub and Google Sheets destinations.
+	// TestConfigField is the destination config key holding emulator settings of the Google Pub/Sub and Google Sheets
+	// destinations. Those destinations use the emulator client only when its endpoint is non-empty.
 	TestConfigField = "testConfig"
 )
 
@@ -85,8 +86,10 @@ func modeFor(conf *config.Config, keys ...string) mode {
 	return modeOff
 }
 
-// CheckField reports when cfg sets key (matched case-insensitively) to a non-empty value. It returns
-// ErrBlocked in that case only in block mode for d.Type; in off mode it does nothing.
+// CheckField reports when cfg sets key (matched case-insensitively) to a non-empty value. A map value
+// counts as set only when it has a non-empty endpoint (matched case-insensitively), so TestConfigField
+// is reported only when it redirects the client. It returns ErrBlocked in that case only in block mode
+// for d.Type; in off mode it does nothing.
 func CheckField(conf *config.Config, s stats.Stats, d Dest, cfg map[string]any, key string) error {
 	m := modeFor(conf, "Router."+d.Type+".testConfigMode", "Router.testConfigMode")
 	if m == modeOff {
@@ -160,7 +163,8 @@ func report(m mode, s stats.Stats, d Dest, field string) error {
 	return fmt.Errorf("%w: %s", ErrBlocked, field)
 }
 
-// isSet reports whether a config value is set to something other than empty or false.
+// isSet reports whether a config value is set to something other than empty or false. A map is set when
+// it has a set endpoint.
 func isSet(v any) bool {
 	switch t := v.(type) {
 	case nil:
@@ -171,7 +175,12 @@ func isSet(v any) bool {
 		t = strings.TrimSpace(t)
 		return t != "" && !strings.EqualFold(t, "false")
 	case map[string]any:
-		return len(t) > 0
+		for k, ev := range t {
+			if strings.EqualFold(k, storageEndpointKey) && isSet(ev) {
+				return true
+			}
+		}
+		return false
 	case []any:
 		return len(t) > 0
 	}
