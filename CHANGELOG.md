@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.94.4](https://github.com/rudderlabs/rudder-server/compare/v1.94.3...v1.94.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* **warehouse:** create snowflake iceberg int columns as number(19,0) ([#7688](https://github.com/rudderlabs/rudder-server/issues/7688)) ([81bc932](https://github.com/rudderlabs/rudder-server/commit/81bc932c39a7074973df3eecafeb4702b9b6f1cb))
+
 ## [1.94.3](https://github.com/rudderlabs/rudder-server/compare/v1.94.2...v1.94.3) (2026-12-03)
 
 
