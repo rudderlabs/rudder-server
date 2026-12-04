@@ -461,7 +461,7 @@ func (idr *Identity) uploadFile(ctx context.Context, filePath string, txn *sqlmi
 	defer func() { _ = outputFile.Close() }()
 	storageProvider := warehouseutils.ObjectStorageType(idr.warehouse.Destination.DestinationDefinition.Name, idr.warehouse.Destination.Config, idr.uploader.UseRudderStorage())
 	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, &idr.warehouse.Destination, storageProvider, idr.uploader.UseRudderStorage()); err != nil {
-		return err
+		return fmt.Errorf("creating file manager: %w", err)
 	}
 	uploader, err := filemanager.New(&filemanager.Settings{
 		Provider: storageProvider,

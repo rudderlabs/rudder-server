@@ -111,7 +111,7 @@ func (p *basePayload) fileManager(config any, useRudderStorage bool) (filemanage
 			WorkspaceID: p.WorkspaceID,
 			ID:          p.DestinationID,
 		}, storageProvider, configMap); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("creating file manager: %w", err)
 		}
 	}
 	fileManager, err := filemanager.New(&filemanager.Settings{
