@@ -38,17 +38,12 @@ const (
 	TestConfigField = "testConfig"
 )
 
-// storageFields are the keys of an object storage config that redirect an S3, Azure Blob or GCS client.
-// They are matched case-insensitively and reported under the name given here.
-var storageFields = map[string]string{
-	"endpoint":         "endpoint",
-	"s3forcepathstyle": "s3ForcePathStyle",
-	"forcepathstyle":   "forcePathStyle",
-	"disablessl":       "disableSSL",
-}
+// storageEndpointKey is the key of an object storage config that redirects an S3, Azure Blob or GCS client to
+// another host. It is matched case-insensitively and reported as "endpoint".
+const storageEndpointKey = "endpoint"
 
-// Providers of go-kit's filemanager (S3_DATALAKE is handled as S3) whose endpoint settings are test-only. The endpoint and SSL settings of
-// the other providers (MinIO, DigitalOcean Spaces, Alibaba OSS) are regular product fields.
+// Providers of go-kit's filemanager (S3_DATALAKE is handled as S3) whose endpoint setting is test-only. The endpoint of
+// the other providers (MinIO, DigitalOcean Spaces, Alibaba OSS) is a regular product field.
 var storageProviders = map[string]struct{}{"S3": {}, "S3_DATALAKE": {}, "AZURE_BLOB": {}, "GCS": {}}
 
 var log = logger.NewLogger().Child("testconfig")
@@ -105,9 +100,9 @@ func CheckField(conf *config.Config, s stats.Stats, d Dest, cfg map[string]any, 
 	return nil
 }
 
-// CheckObjectStorage reports an S3, Azure Blob or GCS config that sets an endpoint or a path-style/SSL
-// switch, and returns ErrBlocked for it only in block mode for provider; in off mode it does nothing. Other
-// providers are accepted. cfg must be the configuration supplied by the customer.
+// CheckObjectStorage reports an S3, Azure Blob or GCS config that sets an endpoint, and returns ErrBlocked
+// for it only in block mode for provider; in off mode it does nothing. Other providers are accepted. cfg
+// must be the configuration supplied by the customer.
 func CheckObjectStorage(conf *config.Config, s stats.Stats, d Dest, provider string, cfg map[string]any) error {
 	m := modeFor(conf, "FileManager."+provider+".testConfigMode", "FileManager.testConfigMode")
 	if m == modeOff {
@@ -117,11 +112,9 @@ func CheckObjectStorage(conf *config.Config, s stats.Stats, d Dest, provider str
 		return nil
 	}
 	for k, v := range cfg {
-		field, ok := storageFields[strings.ToLower(k)]
-		if !ok || !isSet(v) {
-			continue
+		if strings.EqualFold(k, storageEndpointKey) && isSet(v) {
+			return report(m, s, d, storageEndpointKey)
 		}
-		return report(m, s, d, field)
 	}
 	return nil
 }

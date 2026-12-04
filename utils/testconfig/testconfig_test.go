@@ -56,9 +56,6 @@ func TestCheckObjectStorage(t *testing.T) {
 		{"endpoint", "endpoint", "http://localhost:9000", "endpoint"},
 		{"endPoint", "endPoint", "http://localhost:9000", "endpoint"},
 		{"mixed case", "EndPoint", "http://localhost:9000", "endpoint"},
-		{"s3ForcePathStyle", "s3ForcePathStyle", true, "s3ForcePathStyle"},
-		{"forcePathStyle", "forcePathStyle", true, "forcePathStyle"},
-		{"disableSSL", "DISABLESSL", true, "disableSSL"},
 	} {
 		for _, provider := range []string{"S3", "S3_DATALAKE", "AZURE_BLOB", "GCS"} {
 			t.Run(tc.name+" "+provider, func(t *testing.T) {
@@ -78,8 +75,20 @@ func TestCheckObjectStorage(t *testing.T) {
 	t.Run("empty and false values are accepted", func(t *testing.T) {
 		statsStore, err := memstats.New()
 		require.NoError(t, err)
-		cfg := map[string]any{"endPoint": "", "s3ForcePathStyle": false, "forcePathStyle": "false", "disableSSL": nil}
+		cfg := map[string]any{"endPoint": ""}
 		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), statsStore, dest, "S3", cfg))
+		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), statsStore, dest, "S3", map[string]any{"endpoint": nil}))
+		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), statsStore, dest, "S3", map[string]any{"endpoint": "false"}))
+		require.Empty(t, statsStore.GetAll())
+	})
+
+	t.Run("path style and disableSSL without an endpoint are accepted", func(t *testing.T) {
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		cfg := map[string]any{"s3ForcePathStyle": true, "forcePathStyle": true, "disableSSL": true}
+		for _, provider := range []string{"S3", "S3_DATALAKE", "AZURE_BLOB", "GCS"} {
+			require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), statsStore, dest, provider, cfg), provider)
+		}
 		require.Empty(t, statsStore.GetAll())
 	})
 
