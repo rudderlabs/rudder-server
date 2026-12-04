@@ -40,8 +40,6 @@ For instance, to create a PR for contributing to a new third-party integration, 
 
 We prefer squash or rebase commits so that all changes from a branch are committed to master as a single commit. All pull requests are squashed when merged, but rebasing prior to merge gives you better control over the commit message.
 
-Anything merged to `master` ships with the next release, so `master` must stay releasable. See [releases.md](releases.md) for how releases work.
-
 ## Installing and setting up RudderStack
 
 To contribute to this project, you may need to install RudderStack on your machine. You can do so by following our [**docs**](https://docs.rudderstack.com/get-started/installing-and-setting-up-rudderstack) and set up RudderStack in no time.
