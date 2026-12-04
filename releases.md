@@ -40,8 +40,8 @@ Merge the fix to `master`, then:
 
 ## Release branches (exception)
 
-Use a release branch only when an urgent fix cannot ship with what is on `master`, or when an older release needs
-it.
+A release branch patches a minor that is already released, e.g. `release/1.95.x` for `1.95.0`. Never cut one from
+`master` to prepare a new release: new releases always come from `master`.
 
 1. Create the branch from the release tag, if it does not exist yet:
    `git push origin v1.95.0:refs/heads/release/1.95.x`
@@ -51,18 +51,10 @@ it.
 
 Nothing is synced back: `master` already has the fix, and its changelog and version are managed on `master`.
 
-After a backport of the latest release, the next `master` release must not reuse the backported version. If
-`master` has only fixes since then, force the version as below.
-
 ## Forcing a version
 
-Merge a commit to the branch with a `Release-As` footer, for example an empty commit:
-
-```
-chore: release 1.96.0
-
-Release-As: 1.96.0
-```
+To release a version other than the one release-please picked, e.g. a new major, merge a commit with a
+`Release-As: 2.0.0` footer.
 
 ## Images
 
