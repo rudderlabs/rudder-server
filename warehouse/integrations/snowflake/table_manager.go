@@ -75,7 +75,7 @@ func newIcebergTableManager(externalVolume string) tableManager {
 	return &icebergTableManager{
 		dataTypesMap: map[string]string{
 			"boolean":  "boolean",
-			"int":      "number(10,0)",
+			"int":      "number(19,0)", // Iceberg long: number(10,0) rejects common values like epoch milliseconds
 			"bigint":   "number(19,0)",
 			"float":    "double precision",
 			"string":   "varchar",
