@@ -1,6 +1,10 @@
 // Package testconfig detects destination and storage settings that exist only to point a client at an emulator.
-// The behaviour is selected per destination type with Router.<destType>.testConfigMode, falling back to
-// Router.testConfigMode:
+// The behaviour is selected by key, falling back to a global one:
+//   - Object storage checks (CheckObjectStorage, CheckDestinationStorage) use FileManager.<PROVIDER>.testConfigMode,
+//     then FileManager.testConfigMode, where PROVIDER is the object storage provider (S3, GCS, AZURE_BLOB, ...).
+//   - Destination field checks (CheckField) use Router.<destType>.testConfigMode, then Router.testConfigMode.
+//
+// The modes are:
 //   - off (default): nothing is checked, logged or counted.
 //   - report: every occurrence is counted and each distinct finding is logged once; the configuration is accepted.
 //   - block: as report, and the configuration is refused with ErrBlocked.
@@ -75,9 +79,9 @@ type Dest struct {
 	ID string
 }
 
-// modeFor reads the mode for destType from Router.<destType>.testConfigMode, then Router.testConfigMode.
-func modeFor(conf *config.Config, destType string) mode {
-	switch conf.GetStringVar("off", "Router."+destType+".testConfigMode", "Router.testConfigMode") {
+// modeFor reads the mode from the given keys in order, defaulting to off.
+func modeFor(conf *config.Config, keys ...string) mode {
+	switch conf.GetStringVar("off", keys...) {
 	case "report":
 		return modeReport
 	case "block":
@@ -89,7 +93,7 @@ func modeFor(conf *config.Config, destType string) mode {
 // CheckField reports when cfg sets key (matched case-insensitively) to a non-empty value. It returns
 // ErrBlocked in that case only in block mode for d.Type; in off mode it does nothing.
 func CheckField(conf *config.Config, s stats.Stats, d Dest, cfg map[string]any, key string) error {
-	m := modeFor(conf, d.Type)
+	m := modeFor(conf, "Router."+d.Type+".testConfigMode", "Router.testConfigMode")
 	if m == modeOff {
 		return nil
 	}
@@ -102,10 +106,10 @@ func CheckField(conf *config.Config, s stats.Stats, d Dest, cfg map[string]any, 
 }
 
 // CheckObjectStorage reports an S3, Azure Blob or GCS config that sets an endpoint or a path-style/SSL
-// switch, and returns ErrBlocked for it only in block mode for d.Type; in off mode it does nothing. Other
+// switch, and returns ErrBlocked for it only in block mode for provider; in off mode it does nothing. Other
 // providers are accepted. cfg must be the configuration supplied by the customer.
 func CheckObjectStorage(conf *config.Config, s stats.Stats, d Dest, provider string, cfg map[string]any) error {
-	m := modeFor(conf, d.Type)
+	m := modeFor(conf, "FileManager."+provider+".testConfigMode", "FileManager.testConfigMode")
 	if m == modeOff {
 		return nil
 	}

@@ -17,7 +17,7 @@ func TestCheckObjectStorage(t *testing.T) {
 
 	newConf := func(mode string) *config.Config {
 		conf := config.New()
-		conf.Set("Router.testConfigMode", mode)
+		conf.Set("FileManager.testConfigMode", mode)
 		return conf
 	}
 
@@ -90,17 +90,37 @@ func TestCheckObjectStorage(t *testing.T) {
 		}
 	})
 
-	t.Run("destination type setting overrides the global one", func(t *testing.T) {
-		conf := newConf("block")
-		conf.Set("Router.S3.testConfigMode", "off")
+	t.Run("provider setting overrides the global one", func(t *testing.T) {
 		cfg := map[string]any{"endpoint": "http://localhost:9000"}
+
+		conf := newConf("block")
+		conf.Set("FileManager.S3.testConfigMode", "off")
 		require.NoError(t, testconfig.CheckObjectStorage(conf, stats.NOP, dest, "S3", cfg))
+		require.ErrorIs(t, testconfig.CheckObjectStorage(conf, stats.NOP, dest, "GCS", cfg), testconfig.ErrBlocked)
 
 		conf = config.New()
-		conf.Set("Router.S3_DATALAKE.testConfigMode", "block")
-		dest := testconfig.Dest{Type: "S3_DATALAKE", WorkspaceID: "ws"}
+		conf.Set("FileManager.S3.testConfigMode", "block")
 		require.ErrorIs(t, testconfig.CheckObjectStorage(conf, stats.NOP, dest, "S3", cfg), testconfig.ErrBlocked)
-		require.NoError(t, testconfig.CheckObjectStorage(conf, stats.NOP, testconfig.Dest{Type: "S3"}, "S3", cfg))
+		require.NoError(t, testconfig.CheckObjectStorage(conf, stats.NOP, dest, "GCS", cfg))
+	})
+
+	t.Run("the mode is keyed by the provider, not the destination type", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("FileManager.S3.testConfigMode", "block")
+		cfg := map[string]any{"endpoint": "http://localhost:9000"}
+		whDest := testconfig.Dest{Type: "REDSHIFT", WorkspaceID: "ws"}
+		require.ErrorIs(t, testconfig.CheckObjectStorage(conf, stats.NOP, whDest, "S3", cfg), testconfig.ErrBlocked)
+	})
+
+	t.Run("Router keys do not enable object storage checks", func(t *testing.T) {
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		conf := config.New()
+		conf.Set("Router.testConfigMode", "block")
+		conf.Set("Router.S3.testConfigMode", "block")
+		cfg := map[string]any{"endpoint": "http://localhost:9000"}
+		require.NoError(t, testconfig.CheckObjectStorage(conf, statsStore, dest, "S3", cfg))
+		require.Empty(t, statsStore.GetAll())
 	})
 }
 

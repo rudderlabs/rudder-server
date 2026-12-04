@@ -149,8 +149,8 @@ func TestBatchDeleteTestConfigMode(t *testing.T) {
 	}}
 
 	t.Run("aborted for an S3 endpoint when blocked", func(t *testing.T) {
-		config.Default.Set("Router.S3.testConfigMode", "block")
-		t.Cleanup(func() { config.Default.Set("Router.S3.testConfigMode", "off") })
+		config.Default.Set("FileManager.S3.testConfigMode", "block")
+		t.Cleanup(func() { config.Default.Set("FileManager.S3.testConfigMode", "off") })
 
 		status := bm.Delete(context.Background(), job, newDest("S3"))
 		require.Equal(t, model.JobStatusAborted, status.Status)
@@ -159,8 +159,8 @@ func TestBatchDeleteTestConfigMode(t *testing.T) {
 	})
 
 	t.Run("MINIO endpoint is accepted when blocked", func(t *testing.T) {
-		config.Default.Set("Router.MINIO.testConfigMode", "block")
-		t.Cleanup(func() { config.Default.Set("Router.MINIO.testConfigMode", "off") })
+		config.Default.Set("FileManager.MINIO.testConfigMode", "block")
+		t.Cleanup(func() { config.Default.Set("FileManager.MINIO.testConfigMode", "off") })
 
 		_ = bm.Delete(context.Background(), job, newDest("MINIO"))
 		require.Equal(t, 1, factoryCalls)
