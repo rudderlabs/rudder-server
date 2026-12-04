@@ -72,13 +72,15 @@ func TestCheckObjectStorage(t *testing.T) {
 		}
 	}
 
-	t.Run("empty and false values are accepted", func(t *testing.T) {
+	t.Run("empty, blank and non-string values are accepted", func(t *testing.T) {
 		statsStore, err := memstats.New()
 		require.NoError(t, err)
 		cfg := map[string]any{"endPoint": ""}
 		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), statsStore, dest, "S3", cfg))
 		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), statsStore, dest, "S3", map[string]any{"endpoint": nil}))
-		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), statsStore, dest, "S3", map[string]any{"endpoint": "false"}))
+		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), statsStore, dest, "S3", map[string]any{"endpoint": true}))
+		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), statsStore, dest, "S3", map[string]any{"endpoint": []any{"x"}}))
+		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), statsStore, dest, "S3", map[string]any{"endpoint": "  "}))
 		require.Empty(t, statsStore.GetAll())
 	})
 

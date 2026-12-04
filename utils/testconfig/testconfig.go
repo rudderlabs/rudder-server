@@ -88,7 +88,7 @@ func modeFor(conf *config.Config, keys ...string) mode {
 	return modeOff
 }
 
-// CheckField reports when cfg sets key (matched case-insensitively) to a non-empty value. A map value
+// CheckField reports when cfg sets key (matched case-insensitively) to a non-blank string. A map value
 // counts as set only when it has a non-empty endpoint (matched case-insensitively), so TestConfigField
 // is reported only when it redirects the client. It returns ErrBlocked in that case only in block mode
 // for d.Type; in off mode it does nothing.
@@ -165,26 +165,18 @@ func report(m mode, s stats.Stats, d Dest, field string) error {
 	return fmt.Errorf("%w: %s", ErrBlocked, field)
 }
 
-// isSet reports whether a config value is set to something other than empty or false. A map is set when
-// it has a set endpoint.
+// isSet reports whether a config value would be used by a client: a string that is non-empty after trimming, or
+// a map with such an endpoint. Other types are ignored by the clients.
 func isSet(v any) bool {
 	switch t := v.(type) {
-	case nil:
-		return false
-	case bool:
-		return t
 	case string:
-		t = strings.TrimSpace(t)
-		return t != "" && !strings.EqualFold(t, "false")
+		return strings.TrimSpace(t) != ""
 	case map[string]any:
 		for k, ev := range t {
 			if strings.EqualFold(k, storageEndpointKey) && isSet(ev) {
 				return true
 			}
 		}
-		return false
-	case []any:
-		return len(t) > 0
 	}
-	return true
+	return false
 }
