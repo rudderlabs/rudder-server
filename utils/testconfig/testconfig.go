@@ -45,9 +45,9 @@ const (
 // another host. It is matched case-insensitively and reported as "endpoint".
 const storageEndpointKey = "endpoint"
 
-// Providers of go-kit's filemanager (S3_DATALAKE is handled as S3) whose endpoint setting is test-only. The endpoint of
-// the other providers (MinIO, DigitalOcean Spaces, Alibaba OSS) is a regular product field.
-var storageProviders = map[string]struct{}{"S3": {}, "S3_DATALAKE": {}, "AZURE_BLOB": {}, "GCS": {}}
+// Providers of go-kit's filemanager whose endpoint setting is test-only. The endpoint of the other providers (MinIO,
+// DigitalOcean Spaces, Alibaba OSS) is a regular product field.
+var storageProviders = map[string]struct{}{"S3": {}, "AZURE_BLOB": {}, "GCS": {}}
 
 var log = logger.NewLogger().Child("testconfig")
 
@@ -107,6 +107,10 @@ func CheckField(conf *config.Config, s stats.Stats, d Dest, cfg map[string]any, 
 // for it only in block mode for provider; in off mode it does nothing. Other providers are accepted. cfg
 // must be the configuration supplied by the customer.
 func CheckObjectStorage(conf *config.Config, s stats.Stats, d Dest, provider string, cfg map[string]any) error {
+	// S3_DATALAKE stores its files in S3, so it shares the S3 mode keys and endpoint rule.
+	if provider == "S3_DATALAKE" {
+		provider = "S3"
+	}
 	m := modeFor(conf, "FileManager."+provider+".testConfigMode", "FileManager.testConfigMode")
 	if m == modeOff {
 		return nil

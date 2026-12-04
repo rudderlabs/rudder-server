@@ -115,6 +115,22 @@ func TestCheckObjectStorage(t *testing.T) {
 		require.NoError(t, testconfig.CheckObjectStorage(conf, stats.NOP, dest, "GCS", cfg))
 	})
 
+	t.Run("S3_DATALAKE uses the S3 mode keys", func(t *testing.T) {
+		cfg := map[string]any{"endpoint": "http://localhost:9000"}
+
+		conf := config.New()
+		conf.Set("FileManager.S3.testConfigMode", "block")
+		require.ErrorIs(t, testconfig.CheckObjectStorage(conf, stats.NOP, dest, "S3_DATALAKE", cfg), testconfig.ErrBlocked)
+
+		conf = config.New()
+		conf.Set("FileManager.S3_DATALAKE.testConfigMode", "block")
+		require.NoError(t, testconfig.CheckObjectStorage(conf, stats.NOP, dest, "S3_DATALAKE", cfg))
+
+		conf = newConf("block")
+		conf.Set("FileManager.S3.testConfigMode", "off")
+		require.NoError(t, testconfig.CheckObjectStorage(conf, stats.NOP, dest, "S3_DATALAKE", cfg))
+	})
+
 	t.Run("the mode is keyed by the provider, not the destination type", func(t *testing.T) {
 		conf := config.New()
 		conf.Set("FileManager.S3.testConfigMode", "block")

@@ -340,16 +340,11 @@ func (bm *BatchManager) Delete(
 		obskit.DestinationID(job.DestinationID),
 		logger.NewStringField("destinationName", destName))
 
-	// S3_DATALAKE stores its files in S3, so it shares the S3 file manager keys.
-	provider := destName
-	if provider == "S3_DATALAKE" {
-		provider = "S3"
-	}
 	if err := testconfig.CheckObjectStorage(config.Default, stats.Default, testconfig.Dest{
 		Type:        destName,
 		WorkspaceID: job.WorkspaceID,
 		ID:          destination.ID,
-	}, provider, destConfig); err != nil {
+	}, destName, destConfig); err != nil {
 		return model.JobStatus{Status: model.JobStatusAborted, Error: err}
 	}
 	fm, err := bm.FMFactory(&filemanager.Settings{Provider: destName, Config: destConfig, Conf: config.Default})
