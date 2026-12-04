@@ -23,6 +23,7 @@ import (
 	"github.com/rudderlabs/rudder-server/services/fileuploader"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/utils/payload"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 type worker struct {
@@ -110,6 +111,20 @@ start:
 	location, err := w.uploadJobs(w.lifecycle.ctx, jobs)
 	if err != nil {
 		log.Errorn("failed to upload jobs", obskit.Error(err))
+		if errors.Is(err, testconfig.ErrBlocked) {
+			// The workspace's storage configuration is refused, so retrying cannot succeed.
+			if err := w.markStatus(jobs, jobsdb.Aborted.State, errJSON(err)); err != nil {
+				if w.lifecycle.ctx.Err() != nil {
+					return false
+				}
+				log.Errorn("failed to mark refused storage config jobs' status", obskit.Error(err))
+				panic(err)
+			}
+			if !limitReached {
+				return true
+			}
+			goto start
+		}
 		return false
 	}
 	w.lastUploadTime = time.Now()
