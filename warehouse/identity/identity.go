@@ -459,8 +459,9 @@ func (idr *Identity) uploadFile(ctx context.Context, filePath string, txn *sqlmi
 		return fmt.Errorf("opening load file %s: %w", filePath, err)
 	}
 	defer func() { _ = outputFile.Close() }()
-	storageProvider := warehouseutils.ObjectStorageType(idr.warehouse.Destination.DestinationDefinition.Name, idr.warehouse.Destination.Config, idr.uploader.UseRudderStorage())
-	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, &idr.warehouse.Destination, storageProvider, idr.uploader.UseRudderStorage()); err != nil {
+	useRudderStorage := idr.uploader.UseRudderStorage()
+	storageProvider := warehouseutils.ObjectStorageType(idr.warehouse.Destination.DestinationDefinition.Name, idr.warehouse.Destination.Config, useRudderStorage)
+	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, &idr.warehouse.Destination, storageProvider, useRudderStorage); err != nil {
 		return fmt.Errorf("creating file manager: %w", err)
 	}
 	uploader, err := filemanager.New(&filemanager.Settings{
@@ -468,7 +469,7 @@ func (idr *Identity) uploadFile(ctx context.Context, filePath string, txn *sqlmi
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
 			Provider:         storageProvider,
 			Config:           idr.warehouse.Destination.Config,
-			UseRudderStorage: idr.uploader.UseRudderStorage(),
+			UseRudderStorage: useRudderStorage,
 			WorkspaceID:      idr.warehouse.WorkspaceID,
 		}),
 		Conf: config.Default,

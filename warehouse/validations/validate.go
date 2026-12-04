@@ -483,12 +483,13 @@ func downloadFile(ctx context.Context, dest *backendconfig.DestinationT, locatio
 
 func createFileManager(dest *backendconfig.DestinationT) (filemanager.FileManager, error) {
 	var (
-		destType = dest.DestinationDefinition.Name
-		conf     = dest.Config
-		provider = warehouseutils.ObjectStorageType(destType, conf, misc.IsConfiguredToUseRudderObjectStorage(conf))
+		destType         = dest.DestinationDefinition.Name
+		conf             = dest.Config
+		useRudderStorage = misc.IsConfiguredToUseRudderObjectStorage(conf)
+		provider         = warehouseutils.ObjectStorageType(destType, conf, useRudderStorage)
 	)
 
-	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, dest, provider, misc.IsConfiguredToUseRudderObjectStorage(conf)); err != nil {
+	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, dest, provider, useRudderStorage); err != nil {
 		return nil, fmt.Errorf("creating file manager: %w", err)
 	}
 	fileManager, err := fileManagerFactory(&filemanager.Settings{
@@ -496,7 +497,7 @@ func createFileManager(dest *backendconfig.DestinationT) (filemanager.FileManage
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
 			Provider:         provider,
 			Config:           conf,
-			UseRudderStorage: misc.IsConfiguredToUseRudderObjectStorage(conf),
+			UseRudderStorage: useRudderStorage,
 			WorkspaceID:      dest.WorkspaceID,
 		}),
 		Conf: config.Default,

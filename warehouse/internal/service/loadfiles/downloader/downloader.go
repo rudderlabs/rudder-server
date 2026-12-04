@@ -49,16 +49,17 @@ func (l *downloaderImpl) Download(ctx context.Context, tableName string) ([]stri
 	if err != nil {
 		return nil, fmt.Errorf("getting load files metadata: %w", err)
 	}
+	useRudderStorage := l.uploader.UseRudderStorage()
 	storageProvider := warehouseutils.ObjectStorageType(
 		l.warehouse.Destination.DestinationDefinition.Name,
 		l.warehouse.Destination.Config,
-		l.uploader.UseRudderStorage(),
+		useRudderStorage,
 	)
 	storageConfig := misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
 		Provider: storageProvider, Config: l.warehouse.Destination.Config,
-		UseRudderStorage: l.uploader.UseRudderStorage(), WorkspaceID: l.warehouse.Destination.WorkspaceID,
+		UseRudderStorage: useRudderStorage, WorkspaceID: l.warehouse.Destination.WorkspaceID,
 	})
-	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, &l.warehouse.Destination, storageProvider, l.uploader.UseRudderStorage()); err != nil {
+	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, &l.warehouse.Destination, storageProvider, useRudderStorage); err != nil {
 		return nil, fmt.Errorf("creating filemanager for destination: %w", err)
 	}
 	fileManager, err := filemanager.New(&filemanager.Settings{
