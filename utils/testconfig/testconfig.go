@@ -6,7 +6,8 @@
 //
 // The modes are:
 //   - off (default): nothing is checked, logged or counted.
-//   - report: every occurrence is counted and each distinct finding is logged once; the configuration is accepted.
+//   - report: each check that finds a test-only field is counted and each distinct finding is logged once; the
+//     configuration is accepted.
 //   - block: as report, and the configuration is refused with ErrBlocked.
 //
 // Any other value behaves like off.
@@ -30,7 +31,8 @@ import (
 // ErrBlocked is returned for a configuration that sets a test-only field in block mode.
 var ErrBlocked = errors.New("test-only configuration field is not allowed")
 
-// MetricName is the counter incremented for every test-only field found in report or block mode, tagged with whether it was blocked.
+// MetricName is the counter incremented each time a check finds a test-only field in report or block mode, tagged with
+// whether it was blocked. Call sites that check once per configuration revision count once per revision.
 const MetricName = "test_only_config_found"
 
 const (
@@ -49,7 +51,7 @@ var storageProviders = map[string]struct{}{"S3": {}, "S3_DATALAKE": {}, "AZURE_B
 
 var log = logger.NewLogger().Child("testconfig")
 
-// logged holds the findings this process has logged, so each is logged once; the counter counts every use.
+// logged holds the findings this process has logged, so each is logged once; the counter counts every check that finds one.
 var logged sync.Map
 
 type mode int
