@@ -67,11 +67,7 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Googl
 }
 
 func newProducer(conf *kitconfig.Config, stat stats.Stats, destination *backendconfig.DestinationT, o common.Opts) (*GoogleSheetsProducer, error) {
-	if err := testconfig.CheckField(conf, stat, testconfig.Dest{
-		Type:        destination.DestinationDefinition.Name,
-		WorkspaceID: destination.WorkspaceID,
-		ID:          destination.ID,
-	}, destination.Config, testconfig.TestConfigField); err != nil {
+	if err := testconfig.CheckField(conf, stat, testconfig.DestOf(destination), destination.Config, testconfig.TestConfigField); err != nil {
 		return nil, fmt.Errorf("[GoogleSheets] invalid destination config :: %w", err)
 	}
 	var config Config

@@ -77,6 +77,15 @@ type Dest struct {
 	ID string
 }
 
+// DestOf identifies a destination.
+func DestOf(dest *backendconfig.DestinationT) Dest {
+	return Dest{
+		Type:        dest.DestinationDefinition.Name,
+		WorkspaceID: dest.WorkspaceID,
+		ID:          dest.ID,
+	}
+}
+
 // modeFor reads the mode from the given keys in order, defaulting to off.
 func modeFor(conf *config.Config, keys ...string) mode {
 	switch conf.GetStringVar("off", keys...) {
@@ -130,11 +139,7 @@ func CheckDestinationStorage(conf *config.Config, s stats.Stats, dest *backendco
 	if useRudderStorage {
 		return nil
 	}
-	return CheckObjectStorage(conf, s, Dest{
-		Type:        dest.DestinationDefinition.Name,
-		WorkspaceID: dest.WorkspaceID,
-		ID:          dest.ID,
-	}, provider, dest.Config)
+	return CheckObjectStorage(conf, s, DestOf(dest), provider, dest.Config)
 }
 
 // report logs and counts a test-only field, and returns ErrBlocked in block mode.
