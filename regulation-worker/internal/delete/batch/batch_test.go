@@ -17,7 +17,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/filemanager"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
@@ -130,50 +129,69 @@ func TestBatchDelete(t *testing.T) {
 }
 
 func TestBatchDeleteTestConfigMode(t *testing.T) {
-	newDest := func(destType string) *backendconfig.DestinationT {
+	newDest := func(destType string, withEndpoint bool) *backendconfig.DestinationT {
+		destConfig := map[string]any{"bucketName": "regulation-test-data"}
+		if withEndpoint {
+			destConfig["endPoint"] = "http://localhost:9000"
+		}
 		return &backendconfig.DestinationT{
-			ID: "1234",
-			Config: map[string]any{
-				"bucketName": "regulation-test-data",
-				"endPoint":   "http://localhost:9000",
-			},
+			ID:                    "1234",
+			Config:                destConfig,
 			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: destType},
 		}
 	}
 	job := model.Job{ID: 1, WorkspaceID: "1001", DestinationID: "1234", Status: model.JobStatus{Status: model.JobStatusPending}}
 
-	var factoryCalls int
-	bm := batch.BatchManager{FMFactory: func(settings *filemanager.Settings) (filemanager.FileManager, error) {
-		factoryCalls++
-		return mockFileManagerFactory(settings)
-	}}
+	newManager := func(t *testing.T) (*batch.BatchManager, *int) {
+		factoryCalls := new(int)
+		return &batch.BatchManager{FMFactory: func(settings *filemanager.Settings) (filemanager.FileManager, error) {
+			*factoryCalls++
+			fm, err := mockFileManagerFactory(settings)
+			if err == nil {
+				t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(mockBucketLocation)) })
+			}
+			return fm, err
+		}}, factoryCalls
+	}
 
 	t.Run("aborted for an S3 endpoint when blocked", func(t *testing.T) {
-		config.Default.Set("FileManager.S3.testConfigMode", "block")
-		t.Cleanup(func() { config.Default.Set("FileManager.S3.testConfigMode", "off") })
+		t.Setenv("RSERVER_FILE_MANAGER_S3_TEST_CONFIG_MODE", "block")
+		bm, factoryCalls := newManager(t)
 
-		status := bm.Delete(context.Background(), job, newDest("S3"))
+		status := bm.Delete(context.Background(), job, newDest("S3", true))
 		require.Equal(t, model.JobStatusAborted, status.Status)
 		require.ErrorIs(t, status.Error, testconfig.ErrBlocked)
-		require.Zero(t, factoryCalls)
+		require.Zero(t, *factoryCalls)
 	})
 
 	t.Run("S3_DATALAKE uses the S3 keys", func(t *testing.T) {
-		config.Default.Set("FileManager.S3.testConfigMode", "block")
-		t.Cleanup(func() { config.Default.Set("FileManager.S3.testConfigMode", "off") })
+		t.Setenv("RSERVER_FILE_MANAGER_S3_TEST_CONFIG_MODE", "block")
+		bm, factoryCalls := newManager(t)
 
-		status := bm.Delete(context.Background(), job, newDest("S3_DATALAKE"))
+		status := bm.Delete(context.Background(), job, newDest("S3_DATALAKE", true))
 		require.Equal(t, model.JobStatusAborted, status.Status)
 		require.ErrorIs(t, status.Error, testconfig.ErrBlocked)
-		require.Zero(t, factoryCalls)
+		require.Zero(t, *factoryCalls)
 	})
 
-	t.Run("MINIO endpoint is accepted when blocked", func(t *testing.T) {
-		config.Default.Set("FileManager.MINIO.testConfigMode", "block")
-		t.Cleanup(func() { config.Default.Set("FileManager.MINIO.testConfigMode", "off") })
+	t.Run("S3 without an endpoint is deleted from when blocked", func(t *testing.T) {
+		t.Setenv("RSERVER_FILE_MANAGER_S3_TEST_CONFIG_MODE", "block")
+		bm, factoryCalls := newManager(t)
 
-		_ = bm.Delete(context.Background(), job, newDest("MINIO"))
-		require.Equal(t, 1, factoryCalls)
+		status := bm.Delete(context.Background(), job, newDest("S3", false))
+		require.Equal(t, model.JobStatusComplete, status.Status)
+		require.NoError(t, status.Error)
+		require.Equal(t, 1, *factoryCalls)
+	})
+
+	t.Run("S3 with an endpoint reaches the file manager when reported", func(t *testing.T) {
+		t.Setenv("RSERVER_FILE_MANAGER_S3_TEST_CONFIG_MODE", "report")
+		bm, factoryCalls := newManager(t)
+
+		status := bm.Delete(context.Background(), job, newDest("S3", true))
+		require.Equal(t, model.JobStatusComplete, status.Status)
+		require.NoError(t, status.Error)
+		require.Equal(t, 1, *factoryCalls)
 	})
 }
 
