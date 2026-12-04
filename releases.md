@@ -1,66 +1,85 @@
 # Releases
 
-`master` is always releasable. A release is the merge of one pull request, and it can happen at any time. We aim
-for a release every two weeks.
+`master` is always releasable. Every release of a new version comes from `master`. We aim for a release every two
+weeks, but a release can happen at any time.
 
-## How it works
+## Terms
 
-[release-please](https://github.com/googleapis/release-please) keeps a pull request titled `chore: release X.Y.Z`
-open against `master` ([open release PRs](https://github.com/rudderlabs/rudder-server/pulls?q=is%3Apr+is%3Aopen+label%3A%22autorelease%3A+pending%22)).
-Every merge to `master` updates it: the version, the `CHANGELOG.md` entry and the release notes.
+| Term            | Meaning                                                                                                   |
+|-----------------|-----------------------------------------------------------------------------------------------------------|
+| release PR      | The open pull request titled `chore: release X.Y.Z` against `master`, with the label `autorelease: pending` ([open release PRs](https://github.com/rudderlabs/rudder-server/pulls?q=is%3Apr+is%3Aopen+label%3A%22autorelease%3A+pending%22)). |
+| release master  | Squash and merge the release PR.                                                                          |
+| release branch  | A branch named `release/X.Y.x` that patches the released minor `X.Y`.                                     |
 
-The version comes from the [conventional commit](https://www.conventionalcommits.org) titles merged since the last
-release:
+## How the version is set
 
-| Merged since the last release | Next version     |
-|-------------------------------|------------------|
-| at least one `feat`           | minor (`1.95.0`) |
-| only `fix`, `chore`, …        | patch (`1.94.5`) |
+[release-please](https://github.com/googleapis/release-please) updates the release PR after every merge to
+`master`. It sets the version, the `CHANGELOG.md` entry and the release notes from the
+[conventional commit](https://www.conventionalcommits.org) titles merged since the last release:
 
-Anything merged to `master` ships with the next release. Work that is not ready for customers stays behind a config
-flag that is off by default.
+| Merged since the last release | Version in the release PR      |
+|-------------------------------|--------------------------------|
+| one or more `feat`            | next minor, e.g. `1.96.0`      |
+| no `feat`                     | next patch, e.g. `1.95.1`      |
 
-## Releasing
+Every change merged to `master` ships with the next release. Keep work that is not ready for customers behind a
+config flag that is off by default.
 
-1. Open the release PR and read its changelog. It lists what will ship.
-2. Check that CI on `master` is green.
-3. Approve and **squash and merge** it.
+## Release master
 
-The merge tags `vX.Y.Z` and creates the GitHub release. The [builds](https://github.com/rudderlabs/rudder-server/actions/workflows/builds.yml?query=event%3Arelease)
-workflow then publishes the images.
+1. Read the changelog in the release PR. It lists every change that will ship.
+2. Make sure that CI on `master` passes.
+3. Get an approval on the release PR.
+4. Squash and merge the release PR.
+
+The merge creates the tag `vX.Y.Z` and the GitHub release. The
+[builds](https://github.com/rudderlabs/rudder-server/actions/workflows/builds.yml?query=event%3Arelease) workflow
+then publishes the images.
 
 ## Urgent fixes
 
-Merge the fix to `master`, then:
+1. Merge the fix to `master`.
+2. Wait for the release-please workflow on `master` to finish. Then read the title of the release PR.
+3. If the version in the title is a patch (`X.Y.Z` with `Z` greater than 0), release master. Stop here.
+4. If the version is a minor (`X.Y.0`), read the "Features" section of the release PR.
+5. In each feature pull request, ask its author: "Can this feature ship now with an urgent fix?"
+6. If every author answers yes, release master. Stop here.
+7. If one or more authors answer no, use a release branch (next section).
 
-1. If the release PR lists no features, release `master`. It is a patch.
-2. If it lists features, ask their authors whether they are safe to ship with an urgent fix, e.g. because they are
-   behind a config flag that is off by default. If they all agree, release `master`.
-3. Otherwise, release the fix from a release branch (below).
+## Release branches
 
-## Release branches (exception)
+Use a release branch only for a released minor that is older than the minor in the release PR. Example: if the
+release PR is `chore: release 1.96.0`, a release branch can patch `1.95`. If the release PR is
+`chore: release 1.95.1`, do not create `release/1.95.x`. Release master instead.
 
-A release branch patches a released minor that is older than the version in the open release PR. With
-`chore: release 1.96.0` open, `release/1.95.x` can patch `1.95`. With `chore: release 1.95.1` open, release `master`
-instead. Never cut a release branch from `master` to prepare a new release: new releases always come from `master`.
-
-1. Create the branch from the release tag, if it does not exist yet:
-   `git push origin v1.95.0:refs/heads/release/1.95.x`
+1. Compare the minor to patch with the minor in the release PR. If the minor to patch is not older, stop and release
+   master.
 2. Merge the fix to `master` first.
-3. Cherry-pick it in a pull request to `release/1.95.x` and squash and merge it.
-4. release-please opens `chore: release 1.95.1` against `release/1.95.x`. Squash and merge it to release.
+3. If `release/X.Y.x` does not exist, create it from the latest tag of that minor. Example:
+   `git push origin v1.95.2:refs/heads/release/1.95.x`.
+4. Open a pull request to `release/X.Y.x` that cherry-picks the fix. Squash and merge it.
+5. release-please opens a pull request titled `chore: release X.Y.Z` against `release/X.Y.x`. Squash and merge it.
 
-Nothing is synced back: `master` already has the fix, and its changelog and version are managed on `master`.
+Do not sync the release branch back to `master`. `master` already has the fix.
+
+## Never do this
+
+- Do not create a release branch to prepare a new minor.
+- Do not create prereleases or `-rc` versions.
+- Do not create tags or GitHub releases by hand.
+- Do not edit `CHANGELOG.md` or `.github/release-please-manifest.json` by hand.
+- Do not merge a release PR with a merge commit or a rebase. Use squash and merge.
+- Do not push directly to `master` or to a release branch. Use a pull request.
 
 ## Forcing a version
 
-To release a version other than the one release-please picked, e.g. a new major, merge a commit with a
-`Release-As: 2.0.0` footer.
+Only when a maintainer asks for a specific version (e.g. a new major): merge a commit to `master` with the footer
+`Release-As: 2.0.0`. release-please then uses that version in the release PR.
 
 ## Images
 
 Each release publishes the `rudderlabs/rudder-server` image on Docker Hub with the tags `X.Y.Z`, `X.Y`, `X`,
 `latest` and `1-alpine`.
 
-- To follow every release, use `1-alpine`.
-- To stay on a release, use its version tag, e.g. `1.95.0`.
+- To get every release, use `1-alpine`.
+- To stay on one release, use its version tag, e.g. `1.95.0`.
