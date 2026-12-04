@@ -80,7 +80,6 @@ func SetupTestGoogleSheets(pool *dockertest.Pool, cln cleaner) (*TestConfig, err
 	return &config, nil
 }
 
-// Test suite for Google Sheets integration tests
 func TestNewProducerTestConfig(t *testing.T) {
 	destination := backendconfig.DestinationT{
 		ID:          "dest-id",
@@ -129,6 +128,7 @@ func TestNewProducerTestConfig(t *testing.T) {
 	})
 }
 
+// Test suite for Google Sheets integration tests
 func TestGoogleSheetsIntegration(t *testing.T) {
 	pool, err := dockertest.NewPool("")
 	require.NoError(t, err)
