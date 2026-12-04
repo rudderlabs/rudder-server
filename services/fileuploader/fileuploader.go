@@ -169,9 +169,11 @@ func (p *provider) updateLoop(ctx context.Context, backendConfig backendconfig.B
 
 			var bucket backendconfig.StorageBucket
 			var preferences backendconfig.StoragePreferences
+			var customerConfig map[string]any
 
 			if c.Settings.DataRetention.UseSelfStorage {
 				settings := c.Settings.DataRetention.StorageBucket
+				customerConfig = settings.Config
 				defaultBucket := getDefaultBucket(ctx, settings.Type)
 				bucket = overrideWithSettings(defaultBucket.Config, settings, workspaceId)
 				if bucket.Type == "" {
@@ -205,10 +207,6 @@ func (p *provider) updateLoop(ctx context.Context, backendConfig backendconfig.B
 				Bucket:      bucket,
 				Preferences: preferences,
 				updatedAt:   time.Now(),
-			}
-			var customerConfig map[string]any
-			if c.Settings.DataRetention.UseSelfStorage {
-				customerConfig = c.Settings.DataRetention.StorageBucket.Config
 			}
 			storageErr := testconfig.CheckObjectStorage(config.Default, stats.Default, testconfig.Dest{
 				Type:        bucket.Type,
