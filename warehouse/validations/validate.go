@@ -19,6 +19,7 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/warehouse/encoding"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/manager"
@@ -492,6 +493,7 @@ func createFileManager(dest *backendconfig.DestinationT) (filemanager.FileManage
 	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, dest, provider, useRudderStorage); err != nil {
 		return nil, fmt.Errorf("creating file manager: %w", err)
 	}
+	dialer := privateip.NewFileManagerDialer(config.Default, provider)
 	fileManager, err := fileManagerFactory(&filemanager.Settings{
 		Provider: provider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
@@ -500,7 +502,8 @@ func createFileManager(dest *backendconfig.DestinationT) (filemanager.FileManage
 			UseRudderStorage: useRudderStorage,
 			WorkspaceID:      dest.WorkspaceID,
 		}),
-		Conf: config.Default,
+		Conf:   config.Default,
+		Dialer: dialer,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating file manager: %w", err)

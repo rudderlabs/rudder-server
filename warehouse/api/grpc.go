@@ -36,6 +36,7 @@ import (
 	proto "github.com/rudderlabs/rudder-server/proto/warehouse"
 	"github.com/rudderlabs/rudder-server/utils/filemanagerutil"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types/deployment"
@@ -772,10 +773,12 @@ func checkMapForValidKey(configMap map[string]any, key string) bool {
 }
 
 func (g *GRPC) validateObjectStorage(ctx context.Context, request validateObjectStorageRequest) error {
+	dialer := privateip.NewFileManagerDialer(g.conf, request.Type)
 	settings := &filemanager.Settings{
 		Provider: request.Type,
 		Config:   request.Config,
 		Conf:     g.conf,
+		Dialer:   dialer,
 	}
 
 	overrideWithEnv(ctx, settings)

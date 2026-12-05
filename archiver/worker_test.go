@@ -17,6 +17,7 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/jobsdb"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
@@ -95,6 +96,15 @@ func TestWorkerUploadFailure(t *testing.T) {
 		for _, status := range jd.statuses {
 			require.Equal(t, jobsdb.Aborted.State, status.JobState)
 			require.Contains(t, string(status.ErrorResponse), testconfig.ErrBlocked.Error())
+		}
+	})
+
+	t.Run("denied private endpoint aborts the jobs", func(t *testing.T) {
+		jd := run(t, fmt.Errorf("creating file manager: %w", fmt.Errorf("%w: endpoint", privateip.ErrDenied)))
+		require.Len(t, jd.statuses, 2)
+		for _, status := range jd.statuses {
+			require.Equal(t, jobsdb.Aborted.State, status.JobState)
+			require.Contains(t, string(status.ErrorResponse), privateip.ErrDenied.Error())
 		}
 	})
 

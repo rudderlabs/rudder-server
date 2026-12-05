@@ -38,6 +38,7 @@ import (
 	"github.com/rudderlabs/rudder-server/services/transientsource"
 	"github.com/rudderlabs/rudder-server/utils/crash"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
@@ -372,10 +373,12 @@ func (brt *Handle) crashRecover() {
 				// already uploaded before the crash from being uploaded again.
 				continue
 			}
+			dialer := privateip.NewFileManagerDialer(brt.conf, object.Provider)
 			downloader, err := brt.fileManagerFactory(&filemanager.Settings{
 				Provider: object.Provider,
 				Config:   object.Config,
 				Conf:     brt.conf,
+				Dialer:   dialer,
 			})
 			if err != nil {
 				panic(err)
