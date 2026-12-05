@@ -225,7 +225,8 @@ func TestBatchDeleteBlockPrivateIPs(t *testing.T) {
 		t.Setenv("RSERVER_FILE_MANAGER_MINIO_BLOCK_PRIVATE_IPS", "true")
 
 		status := bm.Delete(context.Background(), job, dest)
-		require.Contains(t, status.Error.Error(), privateip.ErrDenied.Error())
+		require.Equal(t, model.JobStatusAborted, status.Status)
+		require.ErrorIs(t, status.Error, privateip.ErrDenied)
 		require.Zero(t, requests.Load())
 	})
 

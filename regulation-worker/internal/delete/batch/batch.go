@@ -6,6 +6,7 @@ package batch
 // returns final status,error ({successful, failure}, err)
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -59,7 +60,7 @@ func (b *Batch) listFiles(ctx context.Context, prefix string, limit int) (fileOb
 	}
 
 	if fileObjects, err = b.session.Next(); err != nil {
-		return []*filemanager.FileInfo{}, fmt.Errorf("list files under prefix: %s and limit: %d from filemanager: %v", prefix, limit, err)
+		return []*filemanager.FileInfo{}, fmt.Errorf("list files under prefix: %s and limit: %d from filemanager: %w", prefix, limit, err)
 	}
 
 	return fileObjects, err
@@ -387,7 +388,7 @@ func (bm *BatchManager) Delete(
 		files, err := batch.listFiles(ctx, prefix, bm.FilesLimit)
 		if err != nil {
 			pkgLogger.Errorn("error while getting files list", obskit.Error(err))
-			return model.JobStatus{Status: model.JobStatusFailed, Error: err}
+			return fileManagerErrorStatus(err)
 		}
 
 		if len(files) == 0 {
@@ -397,13 +398,13 @@ func (bm *BatchManager) Delete(
 
 		fName, err := batch.download(ctx, filepath.Join(prefix, StatusTrackerFileName))
 		if err != nil {
-			return model.JobStatus{Status: model.JobStatusFailed, Error: err}
+			return fileManagerErrorStatus(err)
 		}
 
 		cleanedFiles, err := batch.cleanedFiles(ctx, fName, &job)
 		if err != nil {
 			pkgLogger.Errorn("error while getting status tracker file", obskit.Error(err))
-			return model.JobStatus{Status: model.JobStatusFailed, Error: err}
+			return fileManagerErrorStatus(err)
 		}
 
 		if len(cleanedFiles) != 0 {
@@ -468,13 +469,22 @@ func (bm *BatchManager) Delete(
 		err = g.Wait()
 		if err != nil {
 			pkgLogger.Errorn("user identity deletion job failed with error", obskit.Error(err))
-			return model.JobStatus{Status: model.JobStatusFailed, Error: err}
+			return fileManagerErrorStatus(err)
 		}
 
 		pkgLogger.Infon("successfully completed loop of ")
 	}
 
 	return model.JobStatus{Status: model.JobStatusComplete}
+}
+
+// fileManagerErrorStatus maps a failed file-manager operation to a job status. A refused private
+// address is permanent for the destination's config, so the job is aborted; other errors are retried.
+func fileManagerErrorStatus(err error) model.JobStatus {
+	if errors.Is(err, privateip.ErrDenied) {
+		return model.JobStatus{Status: model.JobStatusAborted, Error: err}
+	}
+	return model.JobStatus{Status: model.JobStatusFailed, Error: err}
 }
 
 func LocalFileHandlerFactory(dest, upstreamFilePath string) filehandler.LocalFileHandler {
