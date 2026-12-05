@@ -115,10 +115,7 @@ func (p *basePayload) fileManager(config any, useRudderStorage bool) (filemanage
 			return nil, fmt.Errorf("creating file manager: %w", err)
 		}
 	}
-	dialer, err := privateip.NewFileManagerDialer(appConfig.Default, storageProvider)
-	if err != nil {
-		return nil, err
-	}
+	dialer := privateip.NewFileManagerDialer(appConfig.Default, storageProvider)
 	fileManager, err := filemanager.New(&filemanager.Settings{
 		Provider: storageProvider,
 		Config:   storageConfig,

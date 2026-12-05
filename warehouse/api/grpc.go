@@ -773,10 +773,7 @@ func checkMapForValidKey(configMap map[string]any, key string) bool {
 }
 
 func (g *GRPC) validateObjectStorage(ctx context.Context, request validateObjectStorageRequest) error {
-	dialer, err := privateip.NewFileManagerDialer(g.conf, request.Type)
-	if err != nil {
-		return fmt.Errorf("unable to create dialer: \n%s", err.Error())
-	}
+	dialer := privateip.NewFileManagerDialer(g.conf, request.Type)
 	settings := &filemanager.Settings{
 		Provider: request.Type,
 		Config:   request.Config,

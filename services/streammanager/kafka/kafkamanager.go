@@ -290,10 +290,7 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Produ
 		}
 	}
 	dialTimeout := config.GetDurationVar(10, time.Second, "Router.KAFKA.dialTimeout", "Router.kafkaDialTimeout", "Router.kafkaDialTimeoutInSec")
-	dialer, err := privateip.NewClientDialer(config.Default, destination.DestinationDefinition.Name)
-	if err != nil {
-		return nil, fmt.Errorf("[Kafka] creating dialer: %w", err)
-	}
+	dialer := privateip.NewClientDialer(config.Default, destination.DestinationDefinition.Name)
 	clientConf := client.Config{
 		DialTimeout: dialTimeout,
 		SSHConfig:   sshConfig,
@@ -385,10 +382,7 @@ func NewProducerForAzureEventHubs(destination *backendconfig.DestinationT, o com
 	}
 
 	dialTimeout := config.GetDurationVar(10, time.Second, "Router.AZURE_EVENT_HUB.dialTimeout", "Router.kafkaDialTimeout", "Router.kafkaDialTimeoutInSec")
-	dialer, err := privateip.NewClientDialer(config.Default, destination.DestinationDefinition.Name)
-	if err != nil {
-		return nil, fmt.Errorf("[Azure Event Hubs] creating dialer: %w", err)
-	}
+	dialer := privateip.NewClientDialer(config.Default, destination.DestinationDefinition.Name)
 	addresses := strings.Split(destConfig.BootstrapServer, ",")
 	c, err := client.NewAzureEventHubs(
 		addresses, destConfig.EventHubsConnectionString, client.Config{
@@ -443,10 +437,7 @@ func NewProducerForConfluentCloud(destination *backendconfig.DestinationT, o com
 	}
 
 	dialTimeout := config.GetDurationVar(10, time.Second, "Router.CONFLUENT_CLOUD.dialTimeout", "Router.kafkaDialTimeout", "Router.kafkaDialTimeoutInSec")
-	dialer, err := privateip.NewClientDialer(config.Default, destination.DestinationDefinition.Name)
-	if err != nil {
-		return nil, fmt.Errorf("[Confluent Cloud] creating dialer: %w", err)
-	}
+	dialer := privateip.NewClientDialer(config.Default, destination.DestinationDefinition.Name)
 	addresses := strings.Split(destConfig.BootstrapServer, ",")
 	c, err := client.NewConfluentCloud(
 		addresses, destConfig.APIKey, destConfig.APISecret, client.Config{

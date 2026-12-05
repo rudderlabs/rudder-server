@@ -51,10 +51,7 @@ func (m *MaxCompute) preparedLoadFiles(ctx context.Context, files []warehouseuti
 		Provider: warehouseutils.AlibabaOSS, Config: m.warehouse.Destination.Config,
 		WorkspaceID: m.warehouse.Destination.WorkspaceID,
 	})
-	dialer, err := privateip.NewFileManagerDialer(m.conf, warehouseutils.AlibabaOSS)
-	if err != nil {
-		return nil, errors.New("creating MaxCompute OSS dialer failed")
-	}
+	dialer := privateip.NewFileManagerDialer(m.conf, warehouseutils.AlibabaOSS)
 	fm, err := filemanager.New(&filemanager.Settings{Provider: warehouseutils.AlibabaOSS, Config: converted, Conf: m.conf, Dialer: dialer})
 	if err != nil {
 		return nil, errors.New("creating MaxCompute OSS filemanager failed")

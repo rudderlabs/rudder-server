@@ -503,10 +503,7 @@ func (job *UploadJob) cleanupObjectStorageFiles() error {
 	if err := testconfig.CheckDestinationStorage(job.conf, job.statsFactory, &destination, storageProvider, job.upload.UseRudderStorage); err != nil {
 		return fmt.Errorf("creating file manager: %w", err)
 	}
-	dialer, err := privateip.NewFileManagerDialer(job.conf, storageProvider)
-	if err != nil {
-		return fmt.Errorf("creating file manager: %w", err)
-	}
+	dialer := privateip.NewFileManagerDialer(job.conf, storageProvider)
 	fm, err := job.fileManagerFactory(&filemanager.Settings{
 		Provider: storageProvider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{

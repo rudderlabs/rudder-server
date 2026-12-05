@@ -465,10 +465,7 @@ func (idr *Identity) uploadFile(ctx context.Context, filePath string, txn *sqlmi
 	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, &idr.warehouse.Destination, storageProvider, useRudderStorage); err != nil {
 		return fmt.Errorf("creating file manager: %w", err)
 	}
-	dialer, err := privateip.NewFileManagerDialer(config.Default, storageProvider)
-	if err != nil {
-		return err
-	}
+	dialer := privateip.NewFileManagerDialer(config.Default, storageProvider)
 	uploader, err := filemanager.New(&filemanager.Settings{
 		Provider: storageProvider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
