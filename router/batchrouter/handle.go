@@ -631,10 +631,12 @@ func (brt *Handle) updateJobStatus(batchJobs *BatchedJobs, isWarehouse bool, err
 			brt.logger.Debugn("BRT: Outgoing traffic disabled", obskit.SourceID(batchJobs.Connection.Source.ID), logger.NewStringField("date", time.Now().Format("01-02-2006")))
 			batchJobState = jobsdb.Succeeded.State
 			errorResp = fmt.Appendf(nil, `{"success":"%s"}`, errOccurred.Error()) // skipcq: GO-R4002
-		case errors.Is(errOccurred, filemanager.ErrInvalidServiceProvider), errors.Is(errOccurred, testconfig.ErrBlocked):
+		case errors.Is(errOccurred, filemanager.ErrInvalidServiceProvider), errors.Is(errOccurred, testconfig.ErrBlocked), errors.Is(errOccurred, privateip.ErrDenied):
 			brt.logger.Warnn("BRT: Destination error", logger.NewStringField("destinationDisplayName", batchJobs.Connection.Destination.DestinationDefinition.DisplayName), obskit.Error(errOccurred), obskit.DestinationID(batchJobs.Connection.Destination.ID), logger.NewStringField("date", time.Now().Format("01-02-2006")))
 			batchJobState = jobsdb.Aborted.State
-			errorResp = fmt.Appendf(nil, `{"reason":"%s"}`, errOccurred.Error()) // skipcq: GO-R4002
+			errorResp, _ = jsonrs.Marshal(struct {
+				Reason string `json:"reason"`
+			}{Reason: errOccurred.Error()})
 		default:
 			brt.logger.Errorn("BRT: Error uploading to object storage", obskit.Error(errOccurred), obskit.SourceID(batchJobs.Connection.Source.ID))
 			if batchJobs.JobState != "" {

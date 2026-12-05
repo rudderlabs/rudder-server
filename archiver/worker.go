@@ -23,6 +23,7 @@ import (
 	"github.com/rudderlabs/rudder-server/services/fileuploader"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/utils/payload"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
@@ -110,9 +111,9 @@ start:
 
 	location, err := w.uploadJobs(w.lifecycle.ctx, jobs)
 	if err != nil {
-		if errors.Is(err, testconfig.ErrBlocked) {
-			log.Warnn("storage config refused, aborting archive jobs", obskit.Error(err))
-			// The workspace's storage configuration is refused, so retrying cannot succeed.
+		if errors.Is(err, testconfig.ErrBlocked) || errors.Is(err, privateip.ErrDenied) {
+			log.Warnn("storage config or endpoint refused, aborting archive jobs", obskit.Error(err))
+			// The workspace's storage configuration or endpoint is refused, so retrying cannot succeed.
 			if err := w.markStatus(jobs, jobsdb.Aborted.State, errJSON(err)); err != nil {
 				if w.lifecycle.ctx.Err() != nil {
 					return false
