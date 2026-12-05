@@ -2,6 +2,7 @@ package cpservice
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -89,6 +90,66 @@ func TestConnectorRun(t *testing.T) {
 		require.Eventually(t, func() bool {
 			calls := rec.snapshot()
 			return len(calls) == 1 && calls[0].url == "cp-router:1234"
+		}, time.Second, 10*time.Millisecond)
+
+		cancel()
+		require.NoError(t, <-done)
+	})
+
+	t.Run("stays active when any workspace enables the service, whatever the map order", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+		c, rec, ch := newRunConnector()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- c.Run(ctx) }()
+
+		mixed := map[string]backendconfig.ConfigT{}
+		for i := range 8 {
+			mixed[fmt.Sprintf("ws-off-%d", i)] = backendconfig.ConfigT{ConnectionFlags: backendconfig.ConnectionFlags{
+				URL:      "cp-router:off",
+				Services: map[string]bool{ServiceName: false},
+			}}
+		}
+		mixed["ws-on"] = backendconfig.ConfigT{ConnectionFlags: backendconfig.ConnectionFlags{
+			URL:      "cp-router:on",
+			Services: map[string]bool{ServiceName: true},
+		}}
+		// Map iteration order is random; repeat so a first-workspace-wins pick would show up.
+		const events = 50
+		go func() {
+			for range events {
+				ch <- configEvent(mixed)
+			}
+		}()
+
+		require.Eventually(t, func() bool { return len(rec.snapshot()) == events }, 5*time.Second, 10*time.Millisecond)
+		for _, call := range rec.snapshot() {
+			require.Equal(t, applyCall{url: "cp-router:on", active: true}, call)
+		}
+
+		cancel()
+		require.NoError(t, <-done)
+	})
+
+	t.Run("turns the connection off when every workspace disables the service", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+		c, rec, ch := newRunConnector()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- c.Run(ctx) }()
+
+		off := backendconfig.ConfigT{ConnectionFlags: backendconfig.ConnectionFlags{
+			URL:      "cp-router:1234",
+			Services: map[string]bool{ServiceName: false},
+		}}
+		ch <- configEvent(map[string]backendconfig.ConfigT{"ws-1": off, "ws-2": off})
+
+		require.Eventually(t, func() bool {
+			calls := rec.snapshot()
+			return len(calls) == 1 && calls[0] == applyCall{url: "cp-router:1234", active: false}
 		}, time.Second, 10*time.Millisecond)
 
 		cancel()
