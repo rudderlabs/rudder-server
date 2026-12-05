@@ -493,10 +493,7 @@ func createFileManager(dest *backendconfig.DestinationT) (filemanager.FileManage
 	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, dest, provider, useRudderStorage); err != nil {
 		return nil, fmt.Errorf("creating file manager: %w", err)
 	}
-	dialer, err := privateip.NewFileManagerDialer(config.Default, provider)
-	if err != nil {
-		return nil, fmt.Errorf("creating file manager: %w", err)
-	}
+	dialer := privateip.NewFileManagerDialer(config.Default, provider)
 	fileManager, err := fileManagerFactory(&filemanager.Settings{
 		Provider: provider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{

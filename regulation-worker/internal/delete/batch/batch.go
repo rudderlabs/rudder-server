@@ -349,13 +349,7 @@ func (bm *BatchManager) Delete(
 	}, destName, destConfig); err != nil {
 		return model.JobStatus{Status: model.JobStatusAborted, Error: err}
 	}
-	dialer, err := privateip.NewFileManagerDialer(config.Default, destName)
-	if err != nil {
-		pkgLogger.Errorn("creating dialer for destination",
-			logger.NewStringField("destinationName", destName),
-			obskit.Error(err))
-		return model.JobStatus{Status: model.JobStatusAborted, Error: err}
-	}
+	dialer := privateip.NewFileManagerDialer(config.Default, destName)
 	fm, err := bm.FMFactory(&filemanager.Settings{Provider: destName, Config: destConfig, Conf: config.Default, Dialer: dialer})
 	if err != nil {
 		pkgLogger.Errorn("fetching file manager for destination",

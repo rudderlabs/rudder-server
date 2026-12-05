@@ -13,8 +13,12 @@ import (
 	"time"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
+	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/netutil"
+	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 )
+
+var log = logger.NewLogger().Child("privateip")
 
 // ErrDenied is returned by dials to an IP in the blocked ranges.
 var ErrDenied = errors.New("access to private IPs is blocked")
@@ -26,31 +30,36 @@ func Enabled(conf *config.Config, destType string) bool {
 }
 
 // NewDialer returns a dialer with the settings of http.DefaultTransport's dialer. When private IPs are blocked
-// for destType, it refuses connections to the ranges from loadRanges.
-func NewDialer(conf *config.Config, destType string) (*net.Dialer, error) {
+// for destType, it refuses connections to the ranges from loadRanges, unless they are invalid, which is
+// logged as an error and leaves the dialer without blocking.
+func NewDialer(conf *config.Config, destType string) *net.Dialer {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	if !Enabled(conf, destType) {
+		return dialer
+	}
 	ranges, err := loadRanges(conf, destType)
 	if err != nil {
-		return nil, err
+		logInvalidRanges(logger.NewStringField("destType", destType), err)
+		return dialer
 	}
-	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	if Enabled(conf, destType) {
-		dialer.Control = Control(ranges)
-	}
-	return dialer, nil
+	dialer.Control = Control(ranges)
+	return dialer
 }
 
 // NewClientDialer is for clients with dial settings of their own (timeouts, keep-alive): the dialer it
-// returns only refuses connections to the ranges from loadRanges. It returns nil when private IPs aren't
-// blocked for destType, so the client keeps its default dialer.
-func NewClientDialer(conf *config.Config, destType string) (*net.Dialer, error) {
+// returns only refuses connections to the ranges from loadRanges. It returns nil, so the client keeps its
+// default dialer, when private IPs aren't blocked for destType or when the configured ranges are invalid;
+// the latter is logged as an error.
+func NewClientDialer(conf *config.Config, destType string) *net.Dialer {
 	if !Enabled(conf, destType) {
-		return nil, nil // nolint:nilnil // nil keeps the client's default dialer
+		return nil
 	}
 	ranges, err := loadRanges(conf, destType)
 	if err != nil {
-		return nil, err
+		logInvalidRanges(logger.NewStringField("destType", destType), err)
+		return nil
 	}
-	return &net.Dialer{Control: Control(ranges)}, nil
+	return &net.Dialer{Control: Control(ranges)}
 }
 
 // loadRanges returns the IP ranges blocked for destType, read from Router.<destType>.privateIPRanges, then
@@ -67,19 +76,26 @@ func parseRanges(value string) (netutil.CIDRs, error) {
 	return ranges, nil
 }
 
+// logInvalidRanges reports invalid blocked ranges; the message is stable so that it can be alerted on.
+func logInvalidRanges(field logger.Field, err error) {
+	log.Errorn("Invalid privateIPRanges, private IPs are not blocked", field, obskit.Error(err))
+}
+
 // NewFileManagerDialer is NewClientDialer for object storage file managers. Private IPs are blocked for
 // provider (an object storage provider such as S3 or MINIO) when FileManager.<provider>.blockPrivateIPs, then
 // FileManager.blockPrivateIPs, is set; the Router settings don't apply. It returns nil when they aren't
-// blocked. The blocked ranges are read from privateIPRanges.
-func NewFileManagerDialer(conf *config.Config, provider string) (*net.Dialer, error) {
+// blocked or when the ranges are invalid, which is logged as an error. The blocked ranges are read from
+// privateIPRanges.
+func NewFileManagerDialer(conf *config.Config, provider string) *net.Dialer {
 	if !conf.GetBoolVar(false, "FileManager."+provider+".blockPrivateIPs", "FileManager.blockPrivateIPs") {
-		return nil, nil // nolint:nilnil // nil keeps the file manager's default dialer
+		return nil
 	}
 	ranges, err := parseRanges(conf.GetStringVar(netutil.DefaultPrivateIPRanges, "privateIPRanges"))
 	if err != nil {
-		return nil, err
+		logInvalidRanges(logger.NewStringField("provider", provider), err)
+		return nil
 	}
-	return &net.Dialer{Control: Control(ranges)}, nil
+	return &net.Dialer{Control: Control(ranges)}
 }
 
 // NewTransport returns a clone of http.DefaultTransport that dials with NewDialer.
@@ -88,12 +104,8 @@ func NewTransport(conf *config.Config, destType string) (*http.Transport, error)
 	if !ok {
 		return nil, errors.New("typecast of http.DefaultTransport to *http.Transport failed")
 	}
-	dialer, err := NewDialer(conf, destType)
-	if err != nil {
-		return nil, err
-	}
 	transport := defaultTransport.Clone()
-	transport.DialContext = dialer.DialContext
+	transport.DialContext = NewDialer(conf, destType).DialContext
 	return transport, nil
 }
 

@@ -373,10 +373,7 @@ func (brt *Handle) crashRecover() {
 				// already uploaded before the crash from being uploaded again.
 				continue
 			}
-			dialer, err := privateip.NewFileManagerDialer(brt.conf, object.Provider)
-			if err != nil {
-				panic(err)
-			}
+			dialer := privateip.NewFileManagerDialer(brt.conf, object.Provider)
 			downloader, err := brt.fileManagerFactory(&filemanager.Settings{
 				Provider: object.Provider,
 				Config:   object.Config,

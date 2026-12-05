@@ -121,11 +121,7 @@ func newInternalManager(logger logger.Logger, statsFactory stats.Stats, destinat
 		return nil, fmt.Errorf("creating SSH config: %w", err)
 	}
 
-	dialer, err := privateip.NewClientDialer(kitconfig.Default, destination.DestinationDefinition.Name)
-	if err != nil {
-		return nil, fmt.Errorf("creating dialer: %w", err)
-	}
-	sshConfig.Dialer = dialer
+	sshConfig.Dialer = privateip.NewClientDialer(kitconfig.Default, destination.DestinationDefinition.Name)
 
 	fileManager, err := sftp.NewFileManager(sshConfig, sftp.WithRetryOnIdleConnection())
 	if err != nil {

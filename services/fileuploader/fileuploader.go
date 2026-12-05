@@ -216,7 +216,7 @@ func (p *provider) updateLoop(ctx context.Context, backendConfig backendconfig.B
 			}, bucket.Type, customerConfig)
 			var dialer *net.Dialer
 			if storageErr == nil && c.Settings.DataRetention.UseSelfStorage {
-				dialer, storageErr = privateip.NewFileManagerDialer(config.Default, bucket.Type)
+				dialer = privateip.NewFileManagerDialer(config.Default, bucket.Type)
 			}
 			filemanagerMap[workspaceId] = sync.OnceValues(func() (filemanager.FileManager, error) {
 				if storageErr != nil {

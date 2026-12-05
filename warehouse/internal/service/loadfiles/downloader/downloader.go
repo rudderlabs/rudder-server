@@ -63,10 +63,7 @@ func (l *downloaderImpl) Download(ctx context.Context, tableName string) ([]stri
 	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, &l.warehouse.Destination, storageProvider, useRudderStorage); err != nil {
 		return nil, fmt.Errorf("creating filemanager for destination: %w", err)
 	}
-	dialer, err := privateip.NewFileManagerDialer(config.Default, storageProvider)
-	if err != nil {
-		return nil, fmt.Errorf("creating filemanager for destination: %w", err)
-	}
+	dialer := privateip.NewFileManagerDialer(config.Default, storageProvider)
 	fileManager, err := filemanager.New(&filemanager.Settings{
 		Provider: storageProvider,
 		Config:   storageConfig,

@@ -395,13 +395,7 @@ func (brt *Handle) upload(provider string, batchJobs *BatchedJobs, isWarehouse b
 			LocalFilePaths: []string{gzipFilePath},
 		}
 	}
-	dialer, err := privateip.NewFileManagerDialer(brt.conf, provider)
-	if err != nil {
-		return UploadResult{
-			Error:          err,
-			LocalFilePaths: []string{gzipFilePath},
-		}
-	}
+	dialer := privateip.NewFileManagerDialer(brt.conf, provider)
 	uploader, err := brt.fileManagerFactory(&filemanager.Settings{
 		Provider: provider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
