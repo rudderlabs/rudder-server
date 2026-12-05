@@ -648,7 +648,7 @@ func (gw *Handle) StartWebHandler(ctx context.Context) error {
 	srvMux.Get("/version", withContentType("application/json; charset=utf-8", gw.versionHandler))
 	srvMux.Get("/robots.txt", gw.robotsHandler)
 
-	c := cors.New(cors.Options{
+	c := cors.New(cors.Options{AllowOriginFunc: func(origin string) bool { return origin == "https://trusted-origin.com" }, AllowCredentials: true, AllowedHeaders: []string{"*"}, MaxAge: 900,}
 		AllowOriginFunc:  func(_ string) bool { return true },
 		AllowCredentials: true,
 		AllowedHeaders:   []string{"*"},
