@@ -112,10 +112,7 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*BQStr
 	// insertAll endpoint accepts gzipped bodies via Content-Encoding: gzip
 	// (see https://github.com/googleapis/google-cloud-go/issues/1919).
 	compress := config.GetBoolVar(false, "Router.BQSTREAM.enableCompression")
-	dialer, err := privateip.NewDialer(config.Default, destType)
-	if err != nil {
-		return nil, createErr(err, "error while creating dialer")
-	}
+	dialer := privateip.NewDialer(config.Default, destType)
 	httpClient, err := newHTTPClient(ctx, dialer, compress, opts...)
 	if err != nil {
 		return nil, createErr(err, "error while creating http client")

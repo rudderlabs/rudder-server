@@ -27,6 +27,7 @@ import (
 	"github.com/rudderlabs/rudder-server/rruntime"
 	"github.com/rudderlabs/rudder-server/services/alerta"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
@@ -502,6 +503,7 @@ func (job *UploadJob) cleanupObjectStorageFiles() error {
 	if err := testconfig.CheckDestinationStorage(job.conf, job.statsFactory, &destination, storageProvider, job.upload.UseRudderStorage); err != nil {
 		return fmt.Errorf("creating file manager: %w", err)
 	}
+	dialer := privateip.NewFileManagerDialer(job.conf, storageProvider)
 	fm, err := job.fileManagerFactory(&filemanager.Settings{
 		Provider: storageProvider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
@@ -510,7 +512,8 @@ func (job *UploadJob) cleanupObjectStorageFiles() error {
 			UseRudderStorage: job.upload.UseRudderStorage,
 			WorkspaceID:      job.upload.WorkspaceID,
 		}),
-		Conf: job.conf,
+		Conf:   job.conf,
+		Dialer: dialer,
 	})
 	if err != nil {
 		return fmt.Errorf("creating file manager: %w", err)

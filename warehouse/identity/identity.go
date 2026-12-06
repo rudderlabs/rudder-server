@@ -21,6 +21,7 @@ import (
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/warehouse/encoding"
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
@@ -464,6 +465,7 @@ func (idr *Identity) uploadFile(ctx context.Context, filePath string, txn *sqlmi
 	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, &idr.warehouse.Destination, storageProvider, useRudderStorage); err != nil {
 		return fmt.Errorf("creating file manager: %w", err)
 	}
+	dialer := privateip.NewFileManagerDialer(config.Default, storageProvider)
 	uploader, err := filemanager.New(&filemanager.Settings{
 		Provider: storageProvider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
@@ -472,7 +474,8 @@ func (idr *Identity) uploadFile(ctx context.Context, filePath string, txn *sqlmi
 			UseRudderStorage: useRudderStorage,
 			WorkspaceID:      idr.warehouse.WorkspaceID,
 		}),
-		Conf: config.Default,
+		Conf:   config.Default,
+		Dialer: dialer,
 	})
 	if err != nil {
 		pkgLogger.Errorn("IDR: Error in creating a file manager",

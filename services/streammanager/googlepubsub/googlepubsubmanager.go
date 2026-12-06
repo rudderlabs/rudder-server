@@ -106,10 +106,7 @@ func newProducer(conf *config.Config, stat stats.Stats, destination *backendconf
 		)
 		// A custom gRPC dialer bypasses gRPC's proxy support, so it is only installed when blocking is enabled.
 		if privateip.Enabled(conf, destination.DestinationDefinition.Name) {
-			dialer, err := privateip.NewDialer(conf, destination.DestinationDefinition.Name)
-			if err != nil {
-				return nil, fmt.Errorf("[GooglePubSub] error :: creating dialer :: %w", err)
-			}
+			dialer := privateip.NewDialer(conf, destination.DestinationDefinition.Name)
 			options = append(options, option.WithGRPCDialOption(grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 				return dialer.DialContext(ctx, "tcp", addr)
 			})))

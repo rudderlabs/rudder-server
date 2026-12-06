@@ -79,9 +79,9 @@ func TestNewTransport(t *testing.T) {
 
 	t.Run("invalid ranges", func(t *testing.T) {
 		conf := config.New()
+		conf.Set("Router.blockPrivateIPs", true)
 		conf.Set("privateIPRanges", "not-a-cidr")
-		_, err := privateip.NewTransport(conf, "DEST")
-		require.Error(t, err)
+		require.NoError(t, get(t, conf))
 	})
 }
 
@@ -90,8 +90,7 @@ func TestNewDialer(t *testing.T) {
 		conf := config.New()
 		conf.Set("Router.blockPrivateIPs", true)
 		conf.Set("privateIPRanges", "10.0.0.0/8")
-		dialer, err := privateip.NewDialer(conf, "DEST")
-		require.NoError(t, err)
+		dialer := privateip.NewDialer(conf, "DEST")
 		require.ErrorIs(t, dialer.Control("tcp", "10.0.0.1:80", nil), privateip.ErrDenied)
 		require.NoError(t, dialer.Control("tcp", "192.168.1.1:80", nil))
 	})
@@ -101,28 +100,24 @@ func TestNewDialer(t *testing.T) {
 		conf.Set("Router.blockPrivateIPs", true)
 		conf.Set("privateIPRanges", "10.0.0.0/8")
 		conf.Set("Router.DEST.privateIPRanges", "169.254.0.0/16")
-		dialer, err := privateip.NewDialer(conf, "DEST")
-		require.NoError(t, err)
+		dialer := privateip.NewDialer(conf, "DEST")
 		require.ErrorIs(t, dialer.Control("tcp", "169.254.169.254:80", nil), privateip.ErrDenied)
 		require.NoError(t, dialer.Control("tcp", "10.0.0.1:80", nil))
 
-		other, err := privateip.NewDialer(conf, "OTHER")
-		require.NoError(t, err)
+		other := privateip.NewDialer(conf, "OTHER")
 		require.ErrorIs(t, other.Control("tcp", "10.0.0.1:80", nil), privateip.ErrDenied)
 		require.NoError(t, other.Control("tcp", "169.254.169.254:80", nil))
 	})
 
 	t.Run("disabled", func(t *testing.T) {
-		dialer, err := privateip.NewDialer(config.New(), "DEST")
-		require.NoError(t, err)
+		dialer := privateip.NewDialer(config.New(), "DEST")
 		require.Nil(t, dialer.Control)
 	})
 
 	t.Run("enabled", func(t *testing.T) {
 		conf := config.New()
 		conf.Set("Router.blockPrivateIPs", true)
-		dialer, err := privateip.NewDialer(conf, "DEST")
-		require.NoError(t, err)
+		dialer := privateip.NewDialer(conf, "DEST")
 
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
@@ -131,13 +126,20 @@ func TestNewDialer(t *testing.T) {
 		_, err = dialer.Dial("tcp", l.Addr().String())
 		require.ErrorIs(t, err, privateip.ErrDenied)
 	})
+
+	t.Run("invalid ranges", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Router.blockPrivateIPs", true)
+		conf.Set("privateIPRanges", "not-a-cidr")
+		dialer := privateip.NewDialer(conf, "DEST")
+		require.Nil(t, dialer.Control)
+		require.NotZero(t, dialer.Timeout)
+	})
 }
 
 func TestNewClientDialer(t *testing.T) {
 	t.Run("disabled", func(t *testing.T) {
-		dialer, err := privateip.NewClientDialer(config.New(), "DEST")
-		require.NoError(t, err)
-		require.Nil(t, dialer)
+		require.Nil(t, privateip.NewClientDialer(config.New(), "DEST"))
 	})
 
 	t.Run("blocked", func(t *testing.T) {
@@ -147,8 +149,7 @@ func TestNewClientDialer(t *testing.T) {
 
 		conf := config.New()
 		conf.Set("Router.DEST.blockPrivateIPs", true)
-		dialer, err := privateip.NewClientDialer(conf, "DEST")
-		require.NoError(t, err)
+		dialer := privateip.NewClientDialer(conf, "DEST")
 		require.Zero(t, dialer.Timeout)
 		require.Zero(t, dialer.KeepAlive)
 		_, err = dialer.Dial("tcp", ln.Addr().String())
@@ -159,7 +160,68 @@ func TestNewClientDialer(t *testing.T) {
 		conf := config.New()
 		conf.Set("Router.DEST.blockPrivateIPs", true)
 		conf.Set("privateIPRanges", "not-a-cidr")
-		_, err := privateip.NewClientDialer(conf, "DEST")
-		require.Error(t, err)
+		require.Nil(t, privateip.NewClientDialer(conf, "DEST"))
+	})
+}
+
+func TestNewFileManagerDialer(t *testing.T) {
+	enabled := func(conf *config.Config, provider string) bool {
+		dialer := privateip.NewFileManagerDialer(conf, provider)
+		return dialer != nil
+	}
+
+	t.Run("disabled by default", func(t *testing.T) {
+		require.False(t, enabled(config.New(), "MINIO"))
+	})
+
+	t.Run("router settings have no effect", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Router.blockPrivateIPs", true)
+		conf.Set("Router.MINIO.blockPrivateIPs", true)
+		require.False(t, enabled(conf, "MINIO"))
+	})
+
+	t.Run("global setting is read for every provider", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("FileManager.blockPrivateIPs", true)
+		for _, provider := range []string{"MINIO", "S3", "GCS", "AZURE_BLOB"} {
+			require.True(t, enabled(conf, provider), provider)
+		}
+	})
+
+	t.Run("provider setting enables one provider", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("FileManager.MINIO.blockPrivateIPs", true)
+		require.True(t, enabled(conf, "MINIO"))
+		require.False(t, enabled(conf, "S3"))
+	})
+
+	t.Run("provider setting overrides the global setting", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("FileManager.blockPrivateIPs", true)
+		conf.Set("FileManager.MINIO.blockPrivateIPs", false)
+		require.False(t, enabled(conf, "MINIO"))
+		require.True(t, enabled(conf, "S3"))
+	})
+
+	t.Run("blocked ranges come from privateIPRanges", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("FileManager.blockPrivateIPs", true)
+		conf.Set("privateIPRanges", "203.0.113.0/24")
+		conf.Set("Router.MINIO.privateIPRanges", "198.51.100.0/24")
+		dialer := privateip.NewFileManagerDialer(conf, "MINIO")
+		require.Zero(t, dialer.Timeout)
+		require.Zero(t, dialer.KeepAlive)
+		require.ErrorIs(t, dialer.Control("tcp", "203.0.113.5:80", nil), privateip.ErrDenied)
+		require.ErrorIs(t, dialer.Control("tcp", "127.0.0.1:80", nil), privateip.ErrDenied)
+		require.NoError(t, dialer.Control("tcp", "198.51.100.5:80", nil))
+		require.NoError(t, dialer.Control("tcp", "10.0.0.1:80", nil))
+	})
+
+	t.Run("invalid ranges", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("FileManager.blockPrivateIPs", true)
+		conf.Set("privateIPRanges", "not-a-cidr")
+		require.Nil(t, privateip.NewFileManagerDialer(conf, "MINIO"))
 	})
 }

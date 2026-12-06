@@ -92,6 +92,29 @@ func TestValidator(t *testing.T) {
 			}
 		})
 
+		t.Run("Blocks private IPs", func(t *testing.T) {
+			t.Setenv("RSERVER_FILE_MANAGER_MINIO_BLOCK_PRIVATE_IPS", "true")
+			v, err := validations.NewValidator(ctx, model.VerifyingObjectStorage, &backendconfig.DestinationT{
+				DestinationDefinition: backendconfig.DestinationDefinitionT{
+					Name: warehouseutils.POSTGRES,
+				},
+				Config: map[string]any{
+					"host":            pgResource.Host,
+					"port":            pgResource.Port,
+					"database":        pgResource.Database,
+					"user":            pgResource.User,
+					"password":        pgResource.Password,
+					"bucketProvider":  provider,
+					"bucketName":      minioResource.BucketName,
+					"accessKeyID":     minioResource.AccessKeyID,
+					"secretAccessKey": minioResource.AccessKeySecret,
+					"endPoint":        minioResource.Endpoint,
+				},
+			})
+			require.NoError(t, err)
+			require.ErrorContains(t, v.Validate(ctx), "access to private IPs is blocked")
+		})
+
 		t.Run("Datalakes", func(t *testing.T) {
 			v, err := validations.NewValidator(ctx, model.VerifyingObjectStorage, &backendconfig.DestinationT{
 				DestinationDefinition: backendconfig.DestinationDefinitionT{

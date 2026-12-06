@@ -14,6 +14,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/stats"
 
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
@@ -62,10 +63,12 @@ func (l *downloaderImpl) Download(ctx context.Context, tableName string) ([]stri
 	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, &l.warehouse.Destination, storageProvider, useRudderStorage); err != nil {
 		return nil, fmt.Errorf("creating filemanager for destination: %w", err)
 	}
+	dialer := privateip.NewFileManagerDialer(config.Default, storageProvider)
 	fileManager, err := filemanager.New(&filemanager.Settings{
 		Provider: storageProvider,
 		Config:   storageConfig,
 		Conf:     config.Default,
+		Dialer:   dialer,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating filemanager for destination: %w", err)
