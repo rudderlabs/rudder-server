@@ -2,7 +2,12 @@ package fileuploader
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +16,7 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	mock_backendconfig "github.com/rudderlabs/rudder-server/mocks/backend-config"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/pubsub"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
@@ -260,6 +266,83 @@ func TestFileUploaderTestConfigMode(t *testing.T) {
 		fm, err := fileUploaderProvider.GetFileManager(ctx, "self-storage")
 		return err == nil && fm != nil
 	}, time.Second, 5*time.Millisecond)
+}
+
+func TestFileUploaderBlockPrivateIPs(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+
+	// upload sends a file through the file manager of a self-storage workspace whose MINIO bucket is the loopback server.
+	upload := func(t *testing.T) error {
+		t.Helper()
+		requests.Store(0)
+
+		ctrl := gomock.NewController(t)
+		bc := mock_backendconfig.NewMockBackendConfig(ctrl)
+		configCh := make(chan pubsub.DataEvent)
+		bc.EXPECT().Subscribe(
+			gomock.Any(),
+			gomock.Eq(backendconfig.TopicBackendConfig),
+		).DoAndReturn(func(ctx context.Context, topic backendconfig.Topic) pubsub.DataChannel {
+			go func() {
+				<-ctx.Done()
+				close(configCh)
+			}()
+			return configCh
+		})
+
+		ctx := t.Context()
+		provider := NewProvider(ctx, bc)
+		configCh <- pubsub.DataEvent{
+			Data: map[string]backendconfig.ConfigT{
+				"self-storage": {
+					WorkspaceID: "self-storage",
+					Settings: backendconfig.Settings{
+						DataRetention: backendconfig.DataRetention{
+							UseSelfStorage: true,
+							StorageBucket: backendconfig.StorageBucket{
+								Type: "MINIO",
+								Config: map[string]any{
+									"bucketName":      "bucket",
+									"endPoint":        strings.TrimPrefix(srv.URL, "http://"),
+									"accessKeyID":     "key",
+									"secretAccessKey": "secret",
+									"useSSL":          false,
+								},
+							},
+						},
+					},
+				},
+			},
+			Topic: string(backendconfig.TopicBackendConfig),
+		}
+
+		fm, err := provider.GetFileManager(ctx, "self-storage")
+		require.NoError(t, err)
+
+		f, err := os.CreateTemp(t.TempDir(), "upload")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = f.Close() })
+		_, err = fm.Upload(ctx, f)
+		return err
+	}
+
+	t.Run("blocked", func(t *testing.T) {
+		t.Setenv("RSERVER_FILE_MANAGER_MINIO_BLOCK_PRIVATE_IPS", "true")
+		err := upload(t)
+		require.ErrorIs(t, err, privateip.ErrDenied)
+		require.Zero(t, requests.Load(), "no request should reach the private address")
+	})
+
+	t.Run("not blocked", func(t *testing.T) {
+		err := upload(t)
+		require.NotErrorIs(t, err, privateip.ErrDenied)
+		require.Positive(t, requests.Load(), "the request should reach the server when blocking is off")
+	})
 }
 
 func TestFileUploaderWithoutConfigUpdates(t *testing.T) {
