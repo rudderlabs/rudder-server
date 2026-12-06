@@ -181,7 +181,7 @@ func TestNewFileManagerDialer(t *testing.T) {
 		require.False(t, enabled(conf, "MINIO"))
 	})
 
-	t.Run("global setting applies to every provider", func(t *testing.T) {
+	t.Run("global setting is read for every provider", func(t *testing.T) {
 		conf := config.New()
 		conf.Set("FileManager.blockPrivateIPs", true)
 		for _, provider := range []string{"MINIO", "S3", "GCS", "AZURE_BLOB"} {

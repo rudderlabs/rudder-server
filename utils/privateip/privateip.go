@@ -82,10 +82,12 @@ func logInvalidRanges(field logger.Field, err error) {
 }
 
 // NewFileManagerDialer is NewClientDialer for object storage file managers. Private IPs are blocked for
-// provider (an object storage provider such as S3 or MINIO) when FileManager.<provider>.blockPrivateIPs, then
-// FileManager.blockPrivateIPs, is set; the Router settings don't apply. It returns nil when they aren't
-// blocked or when the ranges are invalid, which is logged as an error. The blocked ranges are read from
-// privateIPRanges.
+// provider when FileManager.<provider>.blockPrivateIPs, then FileManager.blockPrivateIPs, is set; the Router
+// settings don't apply. It returns nil when they aren't blocked or when the ranges are invalid, which is
+// logged as an error. The blocked ranges are read from privateIPRanges.
+//
+// The dialer only takes effect for MINIO, DIGITAL_OCEAN_SPACES and ALIBABA_OSS: go-kit's filemanager ignores
+// it for other providers, whose customer endpoints are covered by testconfig's testConfigMode.
 func NewFileManagerDialer(conf *config.Config, provider string) *net.Dialer {
 	if !conf.GetBoolVar(false, "FileManager."+provider+".blockPrivateIPs", "FileManager.blockPrivateIPs") {
 		return nil
