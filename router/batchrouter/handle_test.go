@@ -786,6 +786,7 @@ func TestUploadBlockPrivateIPs(t *testing.T) {
 			jobdDBMaxRetries:     conf.GetReloadableIntVar(2, 1, "JobsDB.BatchRouter.MaxRetries"),
 			maxFailedCountForJob: conf.GetReloadableIntVar(128, 1, "BatchRouter.maxFailedCountForJob"),
 			retryTimeWindow:      conf.GetReloadableDurationVar(180, time.Minute, "BatchRouter.retryTimeWindow"),
+			Diagnostics:          noopDiagnostics{},
 		}
 
 		batchJobs := &BatchedJobs{
@@ -837,3 +838,11 @@ func TestUploadBlockPrivateIPs(t *testing.T) {
 		require.Positive(t, requests.Load())
 	})
 }
+
+// noopDiagnostics stands in for diagnostics.Diagnostics, which updateJobStatus uses for failed jobs once any
+// test in the package has enabled diagnostics.
+type noopDiagnostics struct{}
+
+func (noopDiagnostics) Track(string, map[string]any) {}
+func (noopDiagnostics) DisableMetrics(bool)          {}
+func (noopDiagnostics) Identify(map[string]any)      {}
