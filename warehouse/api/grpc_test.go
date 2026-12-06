@@ -1269,6 +1269,25 @@ func TestGRPC(t *testing.T) {
 					require.Empty(t, res.GetError())
 					require.True(t, res.GetIsValid())
 				})
+				t.Run("private IPs blocked", func(t *testing.T) {
+					c.Set("FileManager.MINIO.blockPrivateIPs", true)
+					t.Cleanup(func() { c.Set("FileManager.MINIO.blockPrivateIPs", false) })
+
+					res, err := grpcClient.ValidateObjectStorageDestination(ctx, &proto.ValidateObjectStorageRequest{
+						Type: whutils.MINIO,
+						Config: &structpb.Struct{
+							Fields: map[string]*structpb.Value{
+								"bucketName":      structpb.NewStringValue(minioResource.BucketName),
+								"secretAccessKey": structpb.NewStringValue(minioResource.AccessKeySecret),
+								"accessKeyID":     structpb.NewStringValue(minioResource.AccessKeyID),
+								"endPoint":        structpb.NewStringValue(minioResource.Endpoint),
+							},
+						},
+					})
+					require.NoError(t, err)
+					require.False(t, res.GetIsValid())
+					require.Contains(t, res.GetError(), "access to private IPs is blocked")
+				})
 				t.Run("invalid config", func(t *testing.T) {
 					res, err := grpcClient.ValidateObjectStorageDestination(ctx, &proto.ValidateObjectStorageRequest{
 						Type: whutils.MINIO,
