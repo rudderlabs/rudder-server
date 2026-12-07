@@ -53,7 +53,6 @@ type integrationCredentials struct {
 }
 
 func TestIntegration(t *testing.T) {
-	t.Skip("MaxCompute integration tests are re-enabled in a follow-up PR")
 	if os.Getenv("SLOW") != "1" {
 		t.Skip("set SLOW=1 to run MaxCompute integration tests")
 	}
@@ -180,7 +179,8 @@ func testIntegrationValidation(t *testing.T, c integrationCredentials, role bool
 	// Exercise creation, then wait for catalog visibility before the six steps.
 	require.NoError(t, m.CreateSchema(context.Background()), "SQL purpose: create validation schema")
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.NoError(c, m.TestFetchSchema(context.Background()), "SQL purpose: list validation schema")
+		// FetchSchema treats a missing schema as empty, so poll the catalog entry itself.
+		assert.NoError(c, m.service.Schema(namespace).Load(), "SQL purpose: wait for validation schema visibility")
 	}, 90*time.Second, 3*time.Second)
 	var response *validations.DestinationValidationResponse
 	for range 3 {
