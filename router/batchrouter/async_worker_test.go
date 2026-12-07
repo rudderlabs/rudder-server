@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -34,6 +36,8 @@ import (
 	"github.com/rudderlabs/rudder-server/services/transientsource"
 	"github.com/rudderlabs/rudder-server/testhelper/backendconfigtest"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/tx"
+	utilTypes "github.com/rudderlabs/rudder-server/utils/types"
 	"github.com/rudderlabs/rudder-server/utils/workerpool"
 )
 
@@ -91,6 +95,17 @@ func (m *fakeAsyncManager) GetUploadStats(input asynccommon.GetUploadStatsInput)
 	return asynccommon.GetUploadStatsResponse{StatusCode: http.StatusOK}
 }
 
+// fakeReporting records the reported metrics
+type fakeReporting struct {
+	utilTypes.Reporting
+	env *asyncWorkerTestEnv
+}
+
+func (r *fakeReporting) Report(_ context.Context, metrics []*utilTypes.PUReportedMetric, _ *tx.Tx) error {
+	r.env.set(func() { r.env.reports = append(r.env.reports, metrics...) })
+	return nil
+}
+
 type asyncWorkerTestEnv struct {
 	t       *testing.T
 	pg      *postgres.Resource
@@ -108,6 +123,7 @@ type asyncWorkerTestEnv struct {
 	upload      func(ctx context.Context, destinationID string, jobIDs []int64) asynccommon.AsyncUploadOutput
 	poll        func(ctx context.Context, destinationID string, input asynccommon.AsyncPoll) asynccommon.PollStatusResponse
 	uploadStats func(destinationID string, input asynccommon.GetUploadStatsInput) asynccommon.GetUploadStatsResponse
+	reports     []*utilTypes.PUReportedMetric
 }
 
 func newAsyncWorkerTestEnv(t *testing.T, pg *postgres.Resource, destinations int) *asyncWorkerTestEnv {
@@ -157,7 +173,7 @@ func (env *asyncWorkerTestEnv) setup() (brt *Handle, stop func()) {
 			return &fakeAsyncManager{destinationID: destination.ID, env: env}, env.managerErr
 		},
 	}
-	brt.Setup(asyncWorkerTestDestType, backendconfigtest.NewStaticLibrary(env.configs), env.db, nil,
+	brt.Setup(asyncWorkerTestDestType, backendconfigtest.NewStaticLibrary(env.configs), env.db, &fakeReporting{env: env},
 		transientsource.NewEmptyService(), rsources.NewNoOpService(), rsources.NewStaticSyncSettingDelegate("", nil),
 		destinationdebugger.NewNoOpService(), config.Default)
 	<-brt.backendConfigInitialized
@@ -212,7 +228,7 @@ func (env *asyncWorkerTestEnv) storeSourceJobs(sourceID, destinationID string, n
 			UUID:         uuid.New(),
 			UserID:       "user",
 			WorkspaceId:  "workspace-1",
-			EventPayload: []byte(`{"type":"track","event":"e"}`),
+			EventPayload: fmt.Appendf(nil, `{"type":"track","event":"e%d"}`, i), // unique among the jobs stored together, so that a sample event tells its job
 			Parameters:   fmt.Appendf(nil, `{"source_id":%q,"destination_id":%q,"receivedAt":%q}`, sourceID, destinationID, time.Now().Format(misc.RFC3339Milli)),
 			CustomVal:    asyncWorkerTestDestType,
 			CreatedAt:    time.Now(),
@@ -288,6 +304,48 @@ func (env *asyncWorkerTestEnv) set(f func()) {
 	env.mu.Lock()
 	defer env.mu.Unlock()
 	f()
+}
+
+// requireSamples requires that each reported sample event is the payload of a job that had the reported status, and
+// that the given statuses were reported.
+func (env *asyncWorkerTestEnv) requireSamples(statuses ...string) {
+	env.t.Helper()
+	jobOf := map[string]int64{} // payload -> job ID
+	rows, err := env.pg.DB.Query(fmt.Sprintf(`SELECT job_id, event_payload FROM %q`, env.prefix+"_jobs_1"))
+	require.NoError(env.t, err)
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		var payload string
+		require.NoError(env.t, rows.Scan(&id, &payload))
+		jobOf[payload] = id
+	}
+	require.NoError(env.t, rows.Err())
+	var reported []string
+	env.set(func() {
+		for _, m := range env.reports {
+			jobID, ok := jobOf[string(m.StatusDetail.SampleEvent)]
+			require.True(env.t, ok, "the sample event of a %s report is the payload of a job", m.StatusDetail.Status)
+			var n int
+			require.NoError(env.t, env.pg.DB.QueryRow(fmt.Sprintf(`SELECT count(*) FROM %q WHERE job_id = $1 AND job_state = $2`, env.prefix+"_job_status_1"),
+				jobID, m.StatusDetail.Status).Scan(&n))
+			require.Positive(env.t, n, "the sample event of a %s report is the payload of a job that had that status", m.StatusDetail.Status)
+			reported = append(reported, m.StatusDetail.Status)
+		}
+	})
+	require.Subset(env.t, reported, statuses)
+}
+
+// asyncFiles returns the local files of async destinations
+func asyncFiles(t *testing.T) []string {
+	tmpDir, err := misc.GetTmpDir()
+	require.NoError(t, err)
+	entries, err := os.ReadDir(filepath.Join(tmpDir, misc.RudderAsyncDestinationLogs))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	require.NoError(t, err)
+	return lo.Map(entries, func(e os.DirEntry, _ int) string { return e.Name() })
 }
 
 func TestAsyncWorker(t *testing.T) {
@@ -610,15 +668,63 @@ func TestAsyncWorker(t *testing.T) {
 		}
 	})
 
+	for _, onDisk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("an import with a partial outcome reports a sample event of each status, and leaves no files (payloads on disk: %t)", onDisk), func(t *testing.T) {
+			env := newAsyncWorkerTestEnv(t, pg, 1)
+			config.Set("RUDDER_TMPDIR", t.TempDir())
+			config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.payloadsOnDisk", onDisk)
+			dest := env.dests[0]
+			env.importAll()
+			env.pollWith(asynccommon.PollStatusResponse{StatusCode: http.StatusOK, Complete: true, HasFailed: true})
+			env.set(func() {
+				var outcomes int
+				env.uploadStats = func(_ string, input asynccommon.GetUploadStatsInput) asynccommon.GetUploadStatsResponse {
+					ids := jobIDs(input.ImportingList)
+					meta := asynccommon.EventStatMeta{SucceededKeys: ids}
+					env.set(func() {
+						if outcomes++; outcomes == 1 { // the first import fails one job and aborts another
+							meta = asynccommon.EventStatMeta{
+								SucceededKeys: ids[2:],
+								FailedKeys:    ids[:1], FailedReasons: map[int64]string{ids[0]: "rejected"},
+								AbortedKeys: ids[1:2], AbortedReasons: map[int64]string{ids[1]: "invalid"},
+							}
+						}
+					})
+					return asynccommon.GetUploadStatsResponse{StatusCode: http.StatusOK, Metadata: meta}
+				}
+			})
+			env.storeJobs(dest, 5)
+			env.start()
+
+			env.requireJobsInState(dest, jobsdb.Succeeded.State, 4)
+			require.Len(t, env.jobsInState(dest, jobsdb.Aborted.State), 1)
+			env.requireSamples(jobsdb.Succeeded.State, jobsdb.Failed.State, jobsdb.Aborted.State)
+			require.Eventually(t, func() bool { return len(asyncFiles(t)) == 0 }, 10*time.Second, 10*time.Millisecond)
+		})
+	}
+
+	t.Run("with payloads on disk, an upload that leaves nothing importing leaves no files", func(t *testing.T) {
+		env := newAsyncWorkerTestEnv(t, pg, 1)
+		config.Set("RUDDER_TMPDIR", t.TempDir())
+		config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.payloadsOnDisk", true)
+		dest := env.dests[0]
+		env.storeJobs(dest, 3)
+		env.start()
+
+		env.requireJobsInState(dest, jobsdb.Succeeded.State, 3)
+		require.Eventually(t, func() bool { return len(asyncFiles(t)) == 0 }, 10*time.Second, 10*time.Millisecond)
+	})
+
 	for _, refs := range []bool{false, true} {
 		for _, startedBefore := range []bool{false, true} {
 			t.Run(fmt.Sprintf("the outcome of an import is read with the per-job importing parameters of its upload (statuses written before start: %t, import ID references: %t)", startedBefore, refs), func(t *testing.T) {
 				env := newAsyncWorkerTestEnv(t, pg, 1)
 				config.Set("BatchRouter.writeImportIdRefs", refs)
+				config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.payloadsOnDisk", true)
 				dest := env.dests[0]
 				tables := map[int64]string{}      // job ID -> table returned by the upload
 				statsTables := map[int64]string{} // job ID -> table in the importing status that GetUploadStats receives
-				var statsWithRef []bool
+				var statsWithRef, statsWithPayload []bool
 				env.set(func() {
 					env.upload = func(_ context.Context, destinationID string, jobIDs []int64) asynccommon.AsyncUploadOutput {
 						jobParameters := map[int64]stdjson.RawMessage{}
@@ -643,6 +749,7 @@ func TestAsyncWorker(t *testing.T) {
 							for _, job := range input.ImportingList {
 								statsTables[job.JobID] = gjson.GetBytes(job.LastJobStatus.Parameters, "metadata.table").String()
 								statsWithRef = append(statsWithRef, gjson.GetBytes(job.LastJobStatus.Parameters, importIDRefKey).Exists())
+								statsWithPayload = append(statsWithPayload, job.EventPayload != nil)
 							}
 						})
 						return asynccommon.GetUploadStatsResponse{StatusCode: http.StatusOK, Metadata: asynccommon.EventStatMeta{
@@ -670,6 +777,7 @@ func TestAsyncWorker(t *testing.T) {
 					require.Len(t, tables, 10)
 					require.Equal(t, tables, statsTables)
 					require.Equal(t, slices.Repeat([]bool{refs}, 10), statsWithRef)
+					require.Equal(t, slices.Repeat([]bool{startedBefore}, 10), statsWithPayload, "only the jobs of an import found at start hold their payloads")
 				})
 			})
 		}
@@ -679,6 +787,7 @@ func TestAsyncWorker(t *testing.T) {
 		t.Run(fmt.Sprintf("an import in progress is finished after a restart, without uploading its jobs again (import ID references: %t)", refs), func(t *testing.T) {
 			env := newAsyncWorkerTestEnv(t, pg, 1)
 			config.Set("BatchRouter.writeImportIdRefs", refs)
+			config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.payloadsOnDisk", true)
 			dest := env.dests[0]
 			env.importAll()
 			var importIDs []string
@@ -705,6 +814,7 @@ func TestAsyncWorker(t *testing.T) {
 			env.requireJobsInState(dest, jobsdb.Succeeded.State, 10)
 			require.Len(t, env.uploadsOf(dest), 1)
 			env.set(func() { require.Equal(t, []string{"import-1"}, lo.Uniq(importIDs)) })
+			env.requireSamples(jobsdb.Succeeded.State) // the jobs of an import found at start hold their payloads
 		})
 	}
 
@@ -1185,7 +1295,7 @@ func TestAsyncWorkerBatchLimits(t *testing.T) {
 		"ELOQUA": {jobs: 10, bytes: 100},
 		"SFTP":   {bytes: 100},
 	} {
-		w := &asyncWorker{brt: &Handle{destType: destType, maxEventsInABatch: 10, maxPayloadSizeInBytes: 100}}
+		w := &asyncWorker{brt: &Handle{destType: destType, maxEventsInABatch: 10, maxPayloadSizeInBytes: 100, asyncPayloadsOnDisk: config.SingleValueLoader(false)}}
 		require.Equal(t, limits, w.newBatch().limits, destType)
 	}
 }

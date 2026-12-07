@@ -82,4 +82,24 @@ func TestAsyncBatch(t *testing.T) {
 		require.True(t, add(t, b, 2, "b\n"))
 		require.True(t, b.ready(time.Hour))
 	})
+	t.Run("with payloads on disk, its jobs keep their payloads in a file", func(t *testing.T) {
+		b := newBatch(t, asyncBatchLimits{jobs: 10, bytes: 100})
+		b.payloads = newAsyncPayloads()
+		jobs := []*jobsdb.JobT{{JobID: 1, EventPayload: []byte(`{"a":1}`)}, {JobID: 2, EventPayload: []byte(`{"b":2}`)}}
+		for _, j := range jobs {
+			ok, err := b.add(j, "line\n")
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Nil(t, j.EventPayload)
+			b.closeFile() // the next job is appended
+		}
+		for i, want := range []string{`{"a":1}`, `{"b":2}`} {
+			payload, err := b.payloads.payload(jobs[i])
+			require.NoError(t, err)
+			require.Equal(t, want, string(payload))
+		}
+		b.removeFile()
+		_, err := b.payloads.payload(jobs[0])
+		require.Error(t, err, "a removed file can't be read")
+	})
 }

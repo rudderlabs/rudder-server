@@ -167,7 +167,7 @@ func (w *asyncWorker) nextDue() time.Time {
 }
 
 // Stop is a no-op: a worker that the pool stops while idle keeps its state. At shutdown, the jobs of its batch stay
-// executing, and the next start resets them and removes the upload files.
+// executing, and the next start resets them and removes the local files of its batch and imports.
 func (w *asyncWorker) Stop() {}
 
 // loadImports loads all importing jobs of the destination and groups them by import, oldest import first. It returns
@@ -234,6 +234,7 @@ func (w *asyncWorker) pollImport(imp *asyncImport) asyncStep {
 		sourceID:         sourceID,
 		importParameters: imp.parameters,
 		importingList:    imp.jobs,
+		payloads:         imp.payloads,
 		pollResp:         pollResp,
 	})
 	if err != nil {
@@ -245,6 +246,7 @@ func (w *asyncWorker) pollImport(imp *asyncImport) asyncStep {
 	brt.asyncDestinationTimer("async_import_duration", w.destinationID).Since(imp.startedAt)
 	w.stats.pollsPerImport.Observe(float64(imp.polls))
 	imp.tracked()
+	imp.payloads.remove()
 	w.imports = slices.Delete(w.imports, 0, 1)
 	return w.recordOutcome(statusList)
 }
@@ -298,16 +300,19 @@ func (w *asyncWorker) uploadBatch() asyncStep {
 	statusList = append(statusList, w.failLeftOut(batch.jobs, statusList, true)...)
 	brt.asyncDestinationTimer("async_upload_status_update_time", w.destinationID).Since(statusUpdateStart)
 
+	jobs := importingJobs(batch.jobs, statusList)
+	if len(jobs) > 0 {
+		// the manager's own parameters: the statuses may only hold a reference to the import ID
+		imp := newAsyncImport(out.ImportingParameters, jobs)
+		imp.payloads, batch.payloads = batch.payloads, nil // kept until the import finishes
+		imp.nextPoll = time.Now().Add(brt.pollStatusLoopSleep.Load())
+		w.addImport(imp)
+	}
 	batch.removeFile()
 	w.batch = w.newBatch()
-	jobs := importingJobs(batch.jobs, statusList)
 	if len(jobs) == 0 {
 		return w.recordOutcome(statusList)
 	}
-	// the manager's own parameters: the statuses may only hold a reference to the import ID
-	imp := newAsyncImport(out.ImportingParameters, jobs)
-	imp.nextPoll = time.Now().Add(brt.pollStatusLoopSleep.Load())
-	w.addImport(imp)
 	return stepDone
 }
 
@@ -491,7 +496,11 @@ func (w *asyncWorker) newBatch() *asyncBatch {
 	if asynccommon.IsSFTPDestination(w.brt.destType) {
 		limits.jobs = 0
 	}
-	return &asyncBatch{destinationID: w.destinationID, limits: limits}
+	batch := &asyncBatch{destinationID: w.destinationID, limits: limits}
+	if w.brt.asyncPayloadsOnDisk.Load() {
+		batch.payloads = newAsyncPayloads()
+	}
+	return batch
 }
 
 // abortJobs aborts jobs that the worker must not deliver

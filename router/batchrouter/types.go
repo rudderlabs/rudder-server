@@ -67,6 +67,7 @@ type getReportMetricsParams struct {
 	StatusList    []*jobsdb.JobStatusT
 	ParametersMap map[int64]stdjson.RawMessage
 	JobsList      []*jobsdb.JobT
+	Payloads      *asyncPayloads // the payloads of the jobs, unless the jobs hold them
 }
 
 type setMultipleJobStatusParams struct {
