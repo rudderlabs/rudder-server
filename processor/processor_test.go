@@ -9817,3 +9817,61 @@ func TestTrackedUsersExcludeDroppedJobs(t *testing.T) {
 		require.Equal(t, []int64{1, 3}, reportedJobIDs(t, processor, c, jobs))
 	})
 }
+
+func TestEventPickupLag(t *testing.T) {
+	const replaySourceID = "replay-source"
+	job := func(jobID int64, sourceID string) *jobsdb.JobT {
+		return &jobsdb.JobT{
+			UUID:      uuid.New(),
+			JobID:     jobID,
+			CreatedAt: time.Date(2020, 0o4, 28, 23, 26, 0o0, 0o0, time.UTC),
+			ExpireAt:  time.Date(2020, 0o4, 28, 23, 26, 0o0, 0o0, time.UTC),
+			CustomVal: gatewayCustomVal[0],
+			EventPayload: createBatchPayload(
+				WriteKeyEnabled,
+				"2001-01-02T02:23:45.000Z",
+				[]mockEventData{{id: fmt.Sprint(jobID), originalTimestamp: "2000-01-02T01:23:45", sentAt: "2000-01-02 01:23"}},
+				createMessagePayloadWithoutSources,
+			),
+			EventCount:  1,
+			Parameters:  createBatchParameters(sourceID),
+			WorkspaceId: sampleWorkspaceID,
+		}
+	}
+
+	c := &testContext{}
+	c.Setup(t)
+	defer c.Finish()
+	c.mockGatewayJobsDB.EXPECT().DeleteExecuting().Times(1) // crash recovery check
+
+	isolationStrategy, err := isolation.GetStrategy(isolation.ModeNone)
+	require.NoError(t, err)
+	statsStore, err := memstats.New()
+	require.NoError(t, err)
+
+	processor := NewHandle(config.New(), transformer.NewSimpleClients())
+	processor.statsFactory = statsStore
+	processor.isolationStrategy = isolationStrategy
+	processor.config.archivalEnabled = config.SingleValueLoader(false)
+	processor.config.enableConcurrentStore = config.SingleValueLoader(false)
+	Setup(processor, c, false, false, t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, processor.config.asyncInit.WaitContext(ctx))
+
+	processor.config.configSubscriberLock.Lock()
+	replaySource := processor.config.sourceIdSourceMap[SourceIDEnabled]
+	replaySource.ID = replaySourceID
+	replaySource.OriginalID = SourceIDEnabled
+	processor.config.sourceIdSourceMap[replaySourceID] = replaySource
+	processor.config.configSubscriberLock.Unlock()
+
+	_, err = processor.preprocessStage("", subJob{ctx: ctx, subJobs: []*jobsdb.JobT{job(1, SourceIDEnabled), job(2, replaySourceID)}}, 0)
+	require.NoError(t, err)
+
+	lags := statsStore.GetByName("processor.event_pickup_lag_seconds")
+	require.Len(t, lags, 1, "pickup lag is recorded for the normal source only")
+	require.Equal(t, stats.Tags{"sourceId": SourceIDEnabled, "workspaceId": sampleWorkspaceID}, lags[0].Tags)
+	require.Len(t, lags[0].Durations, 1)
+}

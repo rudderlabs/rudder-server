@@ -1916,12 +1916,14 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 		requestIP := gatewayBatchEvent.RequestIP
 		receivedAt := gatewayBatchEvent.ReceivedAt
 
-		proc.statsFactory.NewSampledTaggedStat("processor.event_pickup_lag_seconds", stats.TimerType, stats.Tags{
-			"sourceId":    eventParams.SourceId,
-			"workspaceId": job.WorkspaceId,
-		}).Since(receivedAt)
-
 		source, err := proc.getSourceBySourceID(eventParams.SourceId)
+		// Replayed events keep their original receivedAt, so their lag says nothing about the pipeline.
+		if !source.IsReplaySource() {
+			proc.statsFactory.NewSampledTaggedStat("processor.event_pickup_lag_seconds", stats.TimerType, stats.Tags{
+				"sourceId":    eventParams.SourceId,
+				"workspaceId": job.WorkspaceId,
+			}).Since(receivedAt)
+		}
 		if err != nil {
 			if span != nil {
 				span.SetStatus(stats.SpanStatusError, "source not found for sourceId")
