@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.96.0](https://github.com/rudderlabs/rudder-server/compare/v1.95.0...v1.96.0) (2026-12-09)
+
+
+### Features
+
+* **processor:** send tracking plan validation to its own transformer url ([#7698](https://github.com/rudderlabs/rudder-server/issues/7698)) ([b94bd91](https://github.com/rudderlabs/rudder-server/commit/b94bd91bf26a3286dcf2fe75e935f5d7d0be62fa))
+
+
+### Bug Fixes
+
+* pickup lag counts replayed events ([#7703](https://github.com/rudderlabs/rudder-server/issues/7703)) ([82c1971](https://github.com/rudderlabs/rudder-server/commit/82c197125b985a0e5c6cd74df81b73de99aa2175))
+* **router:** concurrent map access in custom destination manager ([#7699](https://github.com/rudderlabs/rudder-server/issues/7699)) ([887a188](https://github.com/rudderlabs/rudder-server/commit/887a188b4c9500947fefa114d8faca6deab71c80))
+
+
+### Miscellaneous
+
+* move to Go 1.27.5 for the December Go security release ([#7708](https://github.com/rudderlabs/rudder-server/issues/7708)) ([f924c68](https://github.com/rudderlabs/rudder-server/commit/f924c6859291a2d5edf8b1e707bc7f7548bbd292))
+* **processor:** drop the tracking plan validation startup log ([#7710](https://github.com/rudderlabs/rudder-server/issues/7710)) ([c9abbb4](https://github.com/rudderlabs/rudder-server/commit/c9abbb46eb389001aa618d39f15d0839b1ab6c98))
+* **warehouse:** bump sqlconnect-go to v1.38.2 ([#7645](https://github.com/rudderlabs/rudder-server/issues/7645)) ([03d1714](https://github.com/rudderlabs/rudder-server/commit/03d1714391f548f1a3c51f2e10bcd6a2e9bb54fd))
+
 ## [1.95.0](https://github.com/rudderlabs/rudder-server/compare/v1.94.4...v1.95.0) (2026-12-07)
 
 
