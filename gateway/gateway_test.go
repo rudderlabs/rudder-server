@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"reflect"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -464,12 +466,14 @@ func TestGateway(t *testing.T) {
 			*gatewayFixture
 			gateway   *Handle
 			serverURL string
+			whHits    atomic.Int64 // the requests the warehouse stub received
 		}
 		newAllEndpointsFixture := func(t *testing.T) *allEndpointsFixture {
 			t.Helper()
 			f := &allEndpointsFixture{gatewayFixture: newGatewayFixture(t)}
 			f.initializeAppFeatures()
 			whServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				f.whHits.Add(1)
 				w.WriteHeader(http.StatusOK)
 				_, _ = io.WriteString(w, "ok")
 			}))
@@ -563,9 +567,15 @@ func TestGateway(t *testing.T) {
 			require.NoError(t, <-wait)
 		})
 
-		t.Run("should add no CORS headers to the internal routes", func(t *testing.T) {
+		t.Run("should reject Origin requests to internal routes and keep CORS on the others", func(t *testing.T) {
 			f := newAllEndpointsFixture(t)
 			f.mockBackendConfig.EXPECT().WaitForConfig(gomock.Any()).AnyTimes()
+			var stored atomic.Int64
+			f.mockJobsDB.EXPECT().WithStoreSafeTx(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(context.Context, func(jobsdb.StoreSafeTx) error) error {
+					stored.Add(1)
+					return nil
+				}).AnyTimes()
 			wait := make(chan error, 1)
 			ctx, cancel := context.WithCancel(t.Context())
 			go func() {
@@ -585,66 +595,260 @@ func TestGateway(t *testing.T) {
 			}, time.Second*10, 100*time.Millisecond)
 
 			const origin = "http://evil.test"
+			internalBatchBody := fmt.Sprintf(`[{
+				"properties": {
+					"requestType": "dummyRequestType",
+					"routingKey": "anonymousId_header<<>>anonymousId_1<<>>identified_user_id",
+					"workspaceID": %[1]q,
+					"userID": %[2]q,
+					"sourceID": %[3]q,
+					"sourceJobRunID": "sourceJobRunID",
+					"sourceTaskRunID": "sourceTaskRunID",
+					"receivedAt": "2024-01-01T01:01:01.000000001Z",
+					"requestIP": "1.1.1.1",
+					"traceID": "traceID"
+				},
+				"payload": {
+					"type": "track", "userId": %[2]q, "messageId": "msgid", "request_ip": "1.1.1.1", "rudderId": "rid",
+					"receivedAt": "2024-01-01T01:01:01.000000001Z", "data": {"string": "injected"}, %[4]s
+				}
+			}]`, WorkspaceID, NormalUserID, SourceIDEnabled, sdkContext)
+
 			testCases := []struct {
-				name           string
-				method         string
-				path           string
-				preflight      bool // sent as a CORS preflight request, i.e. with the Access-Control-Request-* headers
+				name        string
+				method      string
+				path        string
+				contentType string
+				body        string
+				preflight   bool     // sent as a CORS preflight request, i.e. with the Access-Control-Request-* headers
+				origins     []string // the Origin headers to send instead of origin
+				noOrigin    bool     // sends no Origin header, like a server-to-server caller does
+				sourceID    bool     // sends the X-Rudder-Source-Id header, which the retl route requires
+
 				expectedStatus int
 				expectCORS     bool
+				expectStored   bool // the request ends up in the jobsdb
+				expectProxied  bool // the request reaches the warehouse
 			}{
-				// The internal routes get no CORS headers, and the CORS handler does not answer their preflights.
+				// A request with an Origin header to the internal routes is refused, whatever its method, path or
+				// content type: no CORS headers, and it reaches neither the jobsdb nor the warehouse.
 				{
 					name:           "preflight on an internal route",
 					method:         http.MethodOptions,
 					path:           "/internal/v1/retl",
 					preflight:      true,
-					expectedStatus: http.StatusMethodNotAllowed,
+					expectedStatus: http.StatusForbidden,
 				},
 				{
 					name:           "preflight on a proxied internal route",
 					method:         http.MethodOptions,
 					path:           "/internal/v1/warehouse/fetch-tables",
 					preflight:      true,
-					expectedStatus: http.StatusMethodNotAllowed,
+					expectedStatus: http.StatusForbidden,
 				},
 				{
 					name:           "preflight on /internal",
 					method:         http.MethodOptions,
 					path:           "/internal",
 					preflight:      true,
-					expectedStatus: http.StatusNotFound,
+					expectedStatus: http.StatusForbidden,
 				},
 				{
 					name:           "preflight on //internal",
 					method:         http.MethodOptions,
 					path:           "//internal/v1/retl",
 					preflight:      true,
-					expectedStatus: http.StatusNotFound,
+					expectedStatus: http.StatusForbidden,
 				},
 				{
 					name:           "preflight on ///internal",
 					method:         http.MethodOptions,
 					path:           "///internal/v2/job-status/123",
 					preflight:      true,
-					expectedStatus: http.StatusNotFound,
+					expectedStatus: http.StatusForbidden,
 				},
 				{
 					name:           "GET on an internal route",
 					method:         http.MethodGet,
 					path:           "/internal/v2/job-status/123",
-					expectedStatus: http.StatusOK,
+					expectedStatus: http.StatusForbidden,
 				},
 				{
 					name:           "GET on a proxied internal route",
 					method:         http.MethodGet,
 					path:           "/internal/v1/warehouse/fetch-tables",
-					expectedStatus: http.StatusOK,
+					expectedStatus: http.StatusForbidden,
 				},
 				{
 					name:           "POST on an internal route",
 					method:         http.MethodPost,
 					path:           "/internal/v1/retl",
+					sourceID:       true,
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					name:           "simple text/plain POST on /internal/v1/batch",
+					method:         http.MethodPost,
+					path:           "/internal/v1/batch",
+					contentType:    "text/plain",
+					body:           internalBatchBody,
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					name:           "simple form POST on /internal/v1/batch",
+					method:         http.MethodPost,
+					path:           "/internal/v1/batch",
+					contentType:    "application/x-www-form-urlencoded",
+					body:           internalBatchBody,
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					name:           "simple multipart POST on /internal/v1/batch",
+					method:         http.MethodPost,
+					path:           "/internal/v1/batch",
+					contentType:    "multipart/form-data; boundary=x",
+					body:           internalBatchBody,
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					name:           "simple POST on /internal/v1/batch with a null Origin",
+					method:         http.MethodPost,
+					path:           "/internal/v1/batch",
+					contentType:    "text/plain",
+					body:           internalBatchBody,
+					origins:        []string{"null"},
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					// The header is decided on by presence, not by value.
+					name:           "simple POST on /internal/v1/batch with an empty Origin",
+					method:         http.MethodPost,
+					path:           "/internal/v1/batch",
+					contentType:    "text/plain",
+					body:           internalBatchBody,
+					origins:        []string{""},
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					name:           "simple POST on /internal/v1/warehouse/trigger-upload",
+					method:         http.MethodPost,
+					path:           "/internal/v1/warehouse/trigger-upload",
+					contentType:    "text/plain",
+					body:           `{"source_id":"s","destination_id":"d"}`,
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					name:           "simple POST on /internal/v1/warehouse/pending-events",
+					method:         http.MethodPost,
+					path:           "/internal/v1/warehouse/pending-events",
+					contentType:    "text/plain",
+					body:           `{"source_id":"s","task_run_id":"t"}`,
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					name:           "simple POST on /internal/v1/warehouse/jobs",
+					method:         http.MethodPost,
+					path:           "/internal/v1/warehouse/jobs",
+					contentType:    "text/plain",
+					body:           `{"source_id":"s","destination_id":"d"}`,
+					expectedStatus: http.StatusForbidden,
+				},
+				// Every spelling of an internal path is refused before the router sees it. The router matches the raw
+				// path when it differs from the decoded one and, without an Origin header, serves none of these
+				// spellings, so the refusal is a second line of defence for them.
+				{
+					name:           "simple POST on //internal/v1/batch",
+					method:         http.MethodPost,
+					path:           "//internal/v1/batch",
+					contentType:    "text/plain",
+					body:           internalBatchBody,
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					name:           "simple POST on /%2Finternal/v1/batch",
+					method:         http.MethodPost,
+					path:           "/%2Finternal/v1/batch",
+					contentType:    "text/plain",
+					body:           internalBatchBody,
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					name:           "simple POST on /%69nternal/v1/batch",
+					method:         http.MethodPost,
+					path:           "/%69nternal/v1/batch",
+					contentType:    "text/plain",
+					body:           internalBatchBody,
+					expectedStatus: http.StatusForbidden,
+				},
+				{
+					name:           "POST on //internal/v1/batch without an Origin",
+					method:         http.MethodPost,
+					path:           "//internal/v1/batch",
+					contentType:    "text/plain",
+					body:           internalBatchBody,
+					noOrigin:       true,
+					expectedStatus: http.StatusNotFound,
+				},
+				{
+					name:           "POST on /%2Finternal/v1/batch without an Origin",
+					method:         http.MethodPost,
+					path:           "/%2Finternal/v1/batch",
+					contentType:    "text/plain",
+					body:           internalBatchBody,
+					noOrigin:       true,
+					expectedStatus: http.StatusNotFound,
+				},
+				{
+					name:           "POST on /%69nternal/v1/batch without an Origin",
+					method:         http.MethodPost,
+					path:           "/%69nternal/v1/batch",
+					contentType:    "text/plain",
+					body:           internalBatchBody,
+					noOrigin:       true,
+					expectedStatus: http.StatusNotFound,
+				},
+				// A request without an Origin header is not affected: servers call the internal routes this way.
+				{
+					name:           "server-to-server POST on /internal/v1/batch",
+					method:         http.MethodPost,
+					path:           "/internal/v1/batch",
+					contentType:    "application/json",
+					body:           internalBatchBody,
+					noOrigin:       true,
+					expectedStatus: http.StatusOK,
+					expectStored:   true,
+				},
+				{
+					name:           "server-to-server POST on /internal/v1/warehouse/trigger-upload",
+					method:         http.MethodPost,
+					path:           "/internal/v1/warehouse/trigger-upload",
+					contentType:    "application/json",
+					body:           `{"source_id":"s","destination_id":"d"}`,
+					noOrigin:       true,
+					expectedStatus: http.StatusOK,
+					expectProxied:  true,
+				},
+				{
+					name:           "server-to-server GET on a proxied internal route",
+					method:         http.MethodGet,
+					path:           "/internal/v1/warehouse/fetch-tables",
+					noOrigin:       true,
+					expectedStatus: http.StatusOK,
+					expectProxied:  true,
+				},
+				{
+					name:           "server-to-server GET on an internal route",
+					method:         http.MethodGet,
+					path:           "/internal/v2/job-status/123",
+					noOrigin:       true,
+					expectedStatus: http.StatusOK,
+				},
+				{
+					name:           "server-to-server POST on an internal route",
+					method:         http.MethodPost,
+					path:           "/internal/v1/retl",
+					sourceID:       true,
+					noOrigin:       true,
 					expectedStatus: http.StatusOK,
 				},
 				// Everything else keeps its CORS headers, including the paths that only look like an internal one.
@@ -681,6 +885,13 @@ func TestGateway(t *testing.T) {
 					expectCORS:     true,
 				},
 				{
+					name:           "GET on /internals",
+					method:         http.MethodGet,
+					path:           "/internals",
+					expectedStatus: http.StatusNotFound,
+					expectCORS:     true,
+				},
+				{
 					name:           "GET on /version",
 					method:         http.MethodGet,
 					path:           "/version",
@@ -688,34 +899,47 @@ func TestGateway(t *testing.T) {
 					expectCORS:     true,
 				},
 			}
+			client := &http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}
 			for _, tc := range testCases {
 				t.Run(tc.name, func(t *testing.T) {
-					req, err := http.NewRequestWithContext(t.Context(), tc.method, f.serverURL+tc.path, nil)
+					req, err := http.NewRequestWithContext(
+						t.Context(), tc.method, f.serverURL+tc.path, bytes.NewBufferString(tc.body),
+					)
 					require.NoError(t, err)
-					req.Header.Set("Origin", origin)
+					switch {
+					case tc.noOrigin:
+					case tc.origins != nil:
+						for _, o := range tc.origins {
+							req.Header.Add("Origin", o)
+						}
+					default:
+						req.Header.Set("Origin", origin)
+					}
+					if tc.contentType != "" {
+						req.Header.Set("Content-Type", tc.contentType)
+					}
 					if tc.preflight {
 						req.Header.Set("Access-Control-Request-Method", http.MethodPost)
 						req.Header.Set("Access-Control-Request-Headers", "x-custom")
-					} else {
+					}
+					if tc.sourceID {
 						req.Header.Set("X-Rudder-Source-Id", ReplaySourceID)
 					}
-					resp, err := (&http.Client{
-						CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-					}).Do(req)
+					storedBefore, proxiedBefore := stored.Load(), f.whHits.Load()
+					resp, err := client.Do(req)
 					require.NoError(t, err)
 					defer func() { _ = resp.Body.Close() }()
 
 					require.Equal(t, tc.expectedStatus, resp.StatusCode)
+					require.Equal(t, tc.expectStored, stored.Load() != storedBefore, "stored in the jobsdb")
+					require.Equal(t, tc.expectProxied, f.whHits.Load() != proxiedBefore, "proxied to the warehouse")
 					if !tc.expectCORS {
-						for _, header := range []string{
-							"Access-Control-Allow-Origin",
-							"Access-Control-Allow-Credentials",
-							"Access-Control-Allow-Methods",
-							"Access-Control-Allow-Headers",
-							"Access-Control-Max-Age",
-							"Access-Control-Expose-Headers",
-						} {
-							require.Empty(t, resp.Header.Values(header), "%s must not be set", header)
+						// Any Access-Control-* header counts, Access-Control-Allow-Private-Network included: it lets a
+						// public page reach a server on a private network or on localhost.
+						for header := range resp.Header {
+							require.False(t, strings.HasPrefix(header, "Access-Control-"), "%s must not be set", header)
 						}
 						return
 					}
