@@ -329,6 +329,13 @@ func (sh *WHSchema) upsertTableWithTx(ctx context.Context, tx *sqlmiddleware.Tx,
 }
 
 // GetForNamespace fetches the schema for a namespace, supporting both legacy and table-level modes.
+//
+// With table-level schemas enabled, the schema is kept twice: in the parent (table_name = ”)
+// rows and in the table-level rows. If the two copies disagree, the read doesn't fail. The copies
+// only drift when a concurrent save loses an update, so whatever either copy has existed in the
+// warehouse: the read returns their merge (see mergeSchemas), rewrites both copies with it, and
+// expires the schema, so the upload refetches it from the warehouse and saves the warehouse's
+// schema over both copies. The drift is logged and counted.
 func (sh *WHSchema) GetForNamespace(ctx context.Context, destID, namespace string) (model.WHSchema, error) {
 	defer sh.TimerStat("get_for_namespace", stats.Tags{"destId": destID})()
 
@@ -337,8 +344,10 @@ func (sh *WHSchema) GetForNamespace(ctx context.Context, destID, namespace strin
 	}
 
 	var (
-		originalSchema    model.WHSchema
-		tableLevelSchemas model.Schema
+		whSchema         model.WHSchema
+		diff             string
+		parentTables     int
+		tableLevelTables int
 	)
 	// Read the parent, backfill and read the table-level rows under the namespace lock, so no
 	// save can commit in between, and no save misses the rows the backfill inserts.
@@ -347,48 +356,159 @@ func (sh *WHSchema) GetForNamespace(ctx context.Context, destID, namespace strin
 			return err
 		}
 		var err error
-		originalSchema, err = getForNamespace(ctx, tx, destID, namespace)
+		whSchema, err = getForNamespace(ctx, tx, destID, namespace)
 		if err != nil {
 			return err
 		}
-		if len(originalSchema.Schema) == 0 {
+		if len(whSchema.Schema) == 0 {
 			return nil
 		}
 
+		// Tables only the parent knows about, e.g. right after the setting is turned on, get
+		// their table-level rows here.
 		err = sh.populateTableLevelSchemasWithTx(ctx, tx, destID, namespace)
 		if err != nil {
 			return fmt.Errorf("populating table-level schemas: %w", err)
 		}
 
-		tableLevelSchemas, err = sh.getTableLevelSchemasForNamespaceWithTx(ctx, tx, destID, namespace)
+		tableLevelSchemas, err := sh.getTableLevelSchemasForNamespaceWithTx(ctx, tx, destID, namespace)
 		if err != nil {
 			return fmt.Errorf("getting table-level schemas: %w", err)
 		}
-		return nil
+
+		diff = cmp.Diff(whSchema.Schema, tableLevelSchemas)
+		if len(diff) == 0 {
+			return nil
+		}
+		parentTables, tableLevelTables = len(whSchema.Schema), len(tableLevelSchemas)
+		whSchema.Schema = mergeSchemas(whSchema.Schema, tableLevelSchemas)
+		whSchema.ExpiresAt = sh.now().UTC()
+		return sh.repairWithTx(ctx, tx, destID, namespace, whSchema.Schema, tableLevelSchemas, whSchema.ExpiresAt)
 	})
 	if err != nil {
 		return model.WHSchema{}, err
 	}
-	if len(originalSchema.Schema) == 0 {
-		return originalSchema, nil
-	}
-	diff := cmp.Diff(originalSchema.Schema, tableLevelSchemas)
 	if len(diff) > 0 {
 		// Never log the schemas themselves: wide warehouses produce multi-MB
 		// lines that log collectors drop. Bound the diff for the same reason.
 		if len(diff) > maxSchemaDiffLogSize {
 			diff = diff[:maxSchemaDiffLogSize] + "...(truncated)"
 		}
-		sh.log.Warnn("Parent schema does not match",
+		sh.log.Warnn("Parent schema does not match table-level schemas, merged them and expired the schema",
 			obskit.Namespace(namespace),
 			obskit.DestinationID(destID),
-			logger.NewIntField("parentTables", int64(len(originalSchema.Schema))),
-			logger.NewIntField("tableLevelTables", int64(len(tableLevelSchemas))),
+			logger.NewIntField("parentTables", int64(parentTables)),
+			logger.NewIntField("tableLevelTables", int64(tableLevelTables)),
 			logger.NewStringField("diff", diff),
 		)
-		return model.WHSchema{}, errors.New("parent schema does not match")
+		sh.statsFactory.NewTaggedStat("warehouse_schema_parent_mismatch_count", stats.CountType, stats.Tags{
+			"destId": destID,
+		}).Increment()
 	}
-	return originalSchema, nil
+	return whSchema, nil
+}
+
+// mergeSchemas returns the union of the parent and the table-level schemas: every table and
+// column either has. When both have a column with different types, "text" wins, since columns
+// are only ever widened to text; otherwise the table-level type wins.
+func mergeSchemas(parent, tableLevel model.Schema) model.Schema {
+	merged := make(model.Schema, max(len(parent), len(tableLevel)))
+	for tableName, parentTable := range parent {
+		merged[tableName] = maps.Clone(parentTable)
+	}
+	for tableName, table := range tableLevel {
+		mergedTable, ok := merged[tableName]
+		if !ok {
+			merged[tableName] = maps.Clone(table)
+			continue
+		}
+		for column, columnType := range table {
+			if mergedTable[column] == model.TextDataType {
+				continue
+			}
+			mergedTable[column] = columnType
+		}
+	}
+	return merged
+}
+
+// repairWithTx rewrites both copies of the destination + namespace schema with merged, for
+// every source, and sets their expiry, so the next upload refetches the schema from the warehouse.
+func (sh *WHSchema) repairWithTx(ctx context.Context, tx *sqlmiddleware.Tx, destID, namespace string, merged, tableLevel model.Schema, expiresAt time.Time) error {
+	now := sh.now().UTC()
+
+	schemaPayload, err := jsonrs.Marshal(merged)
+	if err != nil {
+		return fmt.Errorf("marshaling schema: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE `+whSchemaTableName+`
+		SET
+			schema = $1,
+			updated_at = $2
+		WHERE
+			destination_id = $3 AND
+			namespace = $4 AND
+			table_name = '';
+	`,
+		schemaPayload,
+		now,
+		destID,
+		namespace,
+	)
+	if err != nil {
+		return fmt.Errorf("rewriting parent schemas: %w", err)
+	}
+
+	for tableName, table := range merged {
+		if existing, ok := tableLevel[tableName]; ok && maps.Equal(existing, table) {
+			continue
+		}
+		tablePayload, err := jsonrs.Marshal(table)
+		if err != nil {
+			return fmt.Errorf("marshaling table schema for table %s: %w", tableName, err)
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE `+whSchemaTableName+`
+			SET
+				schema = $1,
+				updated_at = $2
+			WHERE
+				destination_id = $3 AND
+				namespace = $4 AND
+				table_name = $5;
+		`,
+			tablePayload,
+			now,
+			destID,
+			namespace,
+			tableName,
+		)
+		if err != nil {
+			return fmt.Errorf("rewriting table-level schema for table %s: %w", tableName, err)
+		}
+	}
+
+	// Sources still missing a table-level row for a merged table get it from their rewritten parent.
+	if err := sh.populateTableLevelSchemasWithTx(ctx, tx, destID, namespace); err != nil {
+		return fmt.Errorf("populating table-level schemas: %w", err)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE `+whSchemaTableName+`
+		SET expires_at = $1
+		WHERE
+			destination_id = $2 AND
+			namespace = $3;
+	`,
+		expiresAt,
+		destID,
+		namespace,
+	)
+	if err != nil {
+		return fmt.Errorf("expiring schemas: %w", err)
+	}
+	return nil
 }
 
 // querier is implemented by both *sqlmiddleware.DB and *sqlmiddleware.Tx.

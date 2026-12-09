@@ -31,8 +31,8 @@ import (
 //
 // Without a lock, B's DELETE of "orphan" table-level rows only sees rows that existed when
 // it ran, so the T rows D's backfill inserts afterwards survive B's commit. The parents end up
-// without T while table-level rows have it, and every later GetForNamespace fails with
-// "parent schema does not match".
+// without T while table-level rows have it. Before GetForNamespace used the table-level rows,
+// every later read failed with "parent schema does not match".
 func TestWHSchemas_Concurrency(t *testing.T) {
 	const (
 		destID   = "dest"
@@ -125,7 +125,7 @@ func TestWHSchemas_Concurrency(t *testing.T) {
 		require.NoError(t, dErr, "D's read")
 
 		// B's save is a whole-schema save, so it wins, and parents and table-level rows agree.
-		// Without the lock, every read from here on fails with "parent schema does not match".
+		// Without the lock, the parent and table-level rows end up disagreeing here.
 		for i := range 3 {
 			got, err := r.GetForNamespace(ctx, destID, ns)
 			require.NoError(t, err, "attempt %d", i+1)
