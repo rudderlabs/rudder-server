@@ -989,9 +989,12 @@ func (gw *Handle) extractJobsFromInternalBatchPayload(reqType string, body []byt
 			isUserSuppressedEvent = true
 		}
 
-		gw.stats.NewTaggedStat("gateway.event_pickup_lag_seconds", stats.TimerType, stats.Tags{
-			"workspaceId": msg.Properties.WorkspaceID,
-		}).Since(msg.Properties.ReceivedAt)
+		// Replayed events keep their original receivedAt, so their lag says nothing about the pipeline.
+		if !src.IsReplaySource() {
+			gw.stats.NewTaggedStat("gateway.event_pickup_lag_seconds", stats.TimerType, stats.Tags{
+				"workspaceId": msg.Properties.WorkspaceID,
+			}).Since(msg.Properties.ReceivedAt)
+		}
 
 		jobsDBParams := jobParams{
 			MessageID:           messageID,
