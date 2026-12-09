@@ -65,10 +65,8 @@ func (rc *readCursor) UpdateJobStatusInTx(ctx context.Context, tx UpdateSafeTx, 
 // appendStatusKeys appends the key that the job of status has for each of shapes. It fails if status lacks the
 // custom value, workspace or parameters of its job, or the source or destination that a shape filters on.
 //
-// A job has more than one key when the reads of a handle filter it in more than one way. Today that only happens
-// on batch_rt in workspace isolation: the batch router reads by workspace, while pollAsyncStatus reads importing
-// jobs by destination. The status must reach both pipelines: had it reached only the destination one, the
-// workspace pipeline, whose reads include unprocessed, could advance past the job while it is importing.
+// A job has more than one key when the reads of a handle filter it in more than one way. The status must reach every
+// such pipeline: a pipeline that it did not reach could advance past the job while the job is not yet terminal.
 func (rc *readCursor) appendStatusKeys(keys []pipelineKey, shapes []pipelineKeyShape, status *JobStatusT) ([]pipelineKey, error) {
 	if status.CustomVal == "" || status.WorkspaceId == "" || len(status.JobParameters) == 0 {
 		return keys, fmt.Errorf("status lacks the custom value, workspace or parameters of its job: %s", statusAttributes(status))

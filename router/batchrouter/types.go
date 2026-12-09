@@ -100,13 +100,3 @@ func newAsyncJobMetadata(jobList []*jobsdb.JobT) asyncJobMetadata {
 	}
 	return metadata
 }
-
-// newAsyncJobMetadataFromDestinationStruct creates asyncJobMetadata from an AsyncDestinationStruct
-func newAsyncJobMetadataFromDestinationStruct(asyncDestinationStruct *common.AsyncDestinationStruct) asyncJobMetadata {
-	return asyncJobMetadata{
-		AttemptNums:       asyncDestinationStruct.AttemptNums,
-		FirstAttemptedAts: asyncDestinationStruct.FirstAttemptedAts,
-		JobParameters:     asyncDestinationStruct.JobParameters,
-		PartitionIDs:      asyncDestinationStruct.PartitionIDs,
-	}
-}

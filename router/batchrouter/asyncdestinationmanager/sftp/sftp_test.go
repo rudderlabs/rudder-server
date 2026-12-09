@@ -124,7 +124,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        "dir/someWrongFilePath",
 				Destination:     &destinations[0],
-				Manager:         manager,
 			}
 			expected := common.AsyncUploadOutput{
 				DestinationID: "destination_id_1",
@@ -146,7 +145,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataRecord.txt"),
 				Destination:     &destinations[0],
-				Manager:         manager,
 			}
 			expected := common.AsyncUploadOutput{
 				DestinationID: "destination_id_1",
@@ -181,8 +179,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        filePath,
 				Destination:     &destinations[0],
-				Manager:         manager,
-				JobParameters:   payload,
 				CreatedAt:       now,
 				PartFileNumber:  1,
 				SourceJobRunID:  "someJobRunId_1",
@@ -404,7 +400,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015},
 				FileName:        tempFile.Name(),
 				Destination:     &destinations[0],
-				Manager:         manager,
 				CreatedAt:       now,
 				PartFileNumber:  1,
 				SourceJobRunID:  "someJobRunId_1",
@@ -480,7 +475,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015},
 				FileName:        tempFile.Name(),
 				Destination:     &destinations[0],
-				Manager:         manager,
 				CreatedAt:       now,
 				PartFileNumber:  1,
 				SourceJobRunID:  "someJobRunId_1",

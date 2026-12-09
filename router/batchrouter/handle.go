@@ -91,7 +91,6 @@ type Handle struct {
 	maxFailedCountForJob         config.ValueLoader[int]
 	maxFailedCountForSourcesJob  config.ValueLoader[int]
 	asyncUploadTimeout           config.ValueLoader[time.Duration]
-	asyncUploadWorkerTimeout     config.ValueLoader[time.Duration]
 	invalidManagerRetryInterval  config.ValueLoader[time.Duration]
 	retryTimeWindow              config.ValueLoader[time.Duration]
 	sourcesRetryTimeWindow       config.ValueLoader[time.Duration]
@@ -129,8 +128,7 @@ type Handle struct {
 	configSubscriberMu       sync.RWMutex                                   // protects the following fields
 	destinationsMap          map[string]*routerutils.DestinationWithSources // destinationID -> destination
 	connectionWHNamespaceMap map[string]string                              // connectionIdentifier -> warehouseConnectionIdentifier(+namepsace)
-	uploadIntervalMap        map[string]time.Duration
-	asyncDestinations        map[string]*asyncDestination // destinationID -> destination, used by async workers only
+	asyncDestinations        map[string]*asyncDestination                   // destinationID -> destination, used by async workers only
 
 	encounteredMergeRuleMapMu sync.Mutex
 	encounteredMergeRuleMap   map[string]map[string]bool
@@ -153,12 +151,7 @@ type Handle struct {
 	diagnosisTicker          *time.Ticker
 	uploadedRawDataJobsCache map[string]map[string]bool
 
-	asyncDestinationStruct map[string]*asynccommon.AsyncDestinationStruct
-
-	// asyncWorkerEnabled is true when each destination of this async type is served by its own async worker, which
-	// fetches, uploads and polls its own batches. The upload and poll loops don't run then.
-	asyncWorkerEnabled bool
-	asyncCalls         *asyncCallTracker
+	asyncCalls *asyncCallTracker
 
 	asyncGetImportingIterations stats.Measurement
 }
@@ -170,7 +163,7 @@ func (brt *Handle) mainLoop(ctx context.Context) {
 	}
 
 	newWorkerFn := func(partition string) workerpool.Worker { return newWorker(partition, brt.logger, brt) }
-	if brt.asyncWorkerEnabled {
+	if asynccommon.IsAsyncDestination(brt.destType) {
 		newWorkerFn = brt.asyncWorkerSupplier(ctx)
 	}
 	pool := workerpool.New(ctx, newWorkerFn, brt.logger)
@@ -203,10 +196,6 @@ func (brt *Handle) activePartitions(ctx context.Context) []string {
 
 // getWorkerJobs returns the list of jobs for a given partition. Jobs are grouped by destination
 func (brt *Handle) getWorkerJobs(partition string) (workerJobs []*DestinationJobs) {
-	if brt.skipFetchingJobs(partition) {
-		return workerJobs
-	}
-
 	defer brt.limiter.read.Begin("")()
 
 	brt.configSubscriberMu.RLock()
@@ -866,23 +855,6 @@ func (brt *Handle) uploadInterval(destinationConfig map[string]any) time.Duratio
 		return brt.asyncUploadTimeout.Load()
 	}
 	return time.Duration(parsedTime * int64(time.Minute))
-}
-
-// skipFetchingJobs returns true if the destination type is async and the there are still jobs in [importing] state for this destination type
-func (brt *Handle) skipFetchingJobs(partition string) bool {
-	if asynccommon.IsAsyncDestination(brt.destType) {
-		importingList, err := brt.getImportingJobs(
-			context.Background(),
-			func(gqp *jobsdb.GetQueryParams) { brt.isolationStrategy.AugmentQueryParams(partition, gqp) },
-			1,
-		)
-		if err != nil {
-			brt.logger.Errorn("BRT: Failed to get importing jobs", obskit.DestinationType(brt.destType), obskit.Error(err))
-			panic(err)
-		}
-		return len(importingList.Jobs) != 0
-	}
-	return false
 }
 
 // splitBatchJobsOnTimeWindow splits the batchJobs based on a timeWindow if the destination requires so, otherwise a single entry is returned using the zero value as key

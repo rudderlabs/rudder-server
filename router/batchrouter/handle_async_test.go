@@ -5,6 +5,7 @@ import (
 	stdjson "encoding/json"
 	"net/http"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	"github.com/rudderlabs/rudder-go-kit/stats/memstats"
+	kitsync "github.com/rudderlabs/rudder-go-kit/sync"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/jobsdb"
@@ -59,8 +61,6 @@ func defaultHandle(destType string) *Handle {
 	batchRouter.maxPayloadSizeInBytes = 10000
 	batchRouter.maxEventsInABatch = 100
 	batchRouter.destinationsMap = make(map[string]*routerutils.DestinationWithSources)
-	batchRouter.uploadIntervalMap = make(map[string]time.Duration)
-	batchRouter.asyncDestinationStruct = make(map[string]*common.AsyncDestinationStruct)
 	batchRouter.setupReloadableVars()
 	batchRouter.logger = logger.NOP
 	batchRouter.conf = config.Default
@@ -73,6 +73,44 @@ func defaultHandle(destType string) *Handle {
 		return time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	}
 	return batchRouter
+}
+
+// newTestAsyncWorker returns the async worker of a destination in brt's destinations map, with the given manager. The
+// test runs the worker's steps itself.
+func newTestAsyncWorker(t *testing.T, brt *Handle, destinationID string, manager common.AsyncDestinationManager) *asyncWorker {
+	t.Helper()
+	brt.asyncDestinations = map[string]*asyncDestination{destinationID: {
+		DestinationWithSources: *brt.destinationsMap[destinationID],
+		manager:                manager,
+	}}
+	brt.asyncCalls = newAsyncCallTracker(brt.destType, stats.Default)
+	var limiterGroup sync.WaitGroup
+	brt.limiter.read = kitsync.NewLimiter(t.Context(), &limiterGroup, "brt_read", 1, stats.NOP)
+	brt.limiter.asyncUpload = kitsync.NewLimiter(t.Context(), &limiterGroup, "brt_async_upload", 1, stats.NOP)
+	brt.limiter.asyncPoll = kitsync.NewLimiter(t.Context(), &limiterGroup, "brt_async_poll", 1, stats.NOP)
+	return newAsyncWorker(t.Context(), destinationID, brt)
+}
+
+// pollWithAsyncWorker finds the imports in progress of destinationID, as its async worker does at start, and polls the
+// oldest one with the given manager.
+func pollWithAsyncWorker(t *testing.T, brt *Handle, manager common.AsyncDestinationManager) {
+	t.Helper()
+	w := newTestAsyncWorker(t, brt, "destinationID", manager)
+	require.NoError(t, w.loadImports())
+	require.NotEmpty(t, w.imports)
+	w.pollImport(w.imports[0])
+}
+
+// importingOnce returns a GetImporting stub that returns jobs to the first query, and no jobs to the next ones.
+func importingOnce(jobs ...*jobsdb.JobT) func(context.Context, jobsdb.GetQueryParams, any) (*jobsdb.MoreJobsResult, error) {
+	var returned bool
+	return func(context.Context, jobsdb.GetQueryParams, any) (*jobsdb.MoreJobsResult, error) {
+		if returned {
+			return &jobsdb.MoreJobsResult{}, nil
+		}
+		returned = true
+		return &jobsdb.MoreJobsResult{Jobs: jobs}, nil
+	}
 }
 
 // useMemStats replaces stats.Default with an in-memory store until the test ends.
@@ -92,8 +130,6 @@ func TestAsyncDestinationManager(t *testing.T) {
 	config.Reset()
 	defer config.Reset()
 
-	config.Set("BatchRouter.isolationMode", "none")
-	config.Set("BatchRouter.asyncUploadWorkerTimeout", "10ms")
 	config.Set("BatchRouter.pollStatusLoopSleep", "10ms")
 	config.Set("BatchRouter.pingFrequency", "10ms")
 	config.Set("BatchRouter.maxEventsInABatch", 1)
@@ -122,11 +158,31 @@ func TestAsyncDestinationManager(t *testing.T) {
 		},
 	}
 
+	// uploadJobs are the jobs of a batch that an async worker uploads
+	uploadJobs := func(jobIDs ...int64) []*jobsdb.JobT {
+		var jobs []*jobsdb.JobT
+		for _, jobID := range jobIDs {
+			jobs = append(jobs, &jobsdb.JobT{
+				JobID:       jobID,
+				WorkspaceId: "workspaceID",
+				Parameters:  []byte(`{"source_id": "sourceID", "destination_id": "destinationID"}`),
+			})
+		}
+		return jobs
+	}
+	setDestinations := func(batchRouter *Handle) {
+		for _, source := range sources {
+			for _, destination := range source.Destinations {
+				batchRouter.destinationsMap[destination.ID] = &routerutils.DestinationWithSources{
+					Destination: destination,
+					Sources:     []backendconfig.SourceT{source},
+				}
+			}
+		}
+	}
+
 	t.Run("Upload", func(t *testing.T) {
 		t.Run("All Status", func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
 			mockCtrl := gomock.NewController(t)
 			mockBatchRouterJobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
 			mockDestinationDebugger := mockdestinationdebugger.NewMockDestinationDebugger(mockCtrl)
@@ -135,15 +191,6 @@ func TestAsyncDestinationManager(t *testing.T) {
 			batchRouter.jobsDB = mockBatchRouterJobsDB
 			batchRouter.debugger = mockDestinationDebugger
 
-			mockBatchRouterJobsDB.EXPECT().GetImporting(
-				gomock.Any(),
-				gomock.Any(),
-				gomock.Any(),
-			).DoAndReturn(
-				func(ctx context.Context, params jobsdb.GetQueryParams, _ any) (*jobsdb.MoreJobsResult, error) {
-					return &jobsdb.MoreJobsResult{}, nil
-				},
-			).AnyTimes()
 			mockBatchRouterJobsDB.EXPECT().UpdateJobStatusInTx(
 				gomock.Any(), gomock.Any(), gomock.Any(),
 			).Times(1).Do(func(ctx context.Context, _ any, statuses []*jobsdb.JobStatusT) {
@@ -176,8 +223,6 @@ func TestAsyncDestinationManager(t *testing.T) {
 				require.Equal(t, "mocked abort reason", gjson.GetBytes(statuses[3].ErrorResponse, "error").String())
 				require.JSONEq(t, `{}`, string(statuses[3].Parameters))
 				require.NotEmpty(t, gjson.GetBytes(statuses[3].JobParameters, "destination_id").String())
-
-				cancel()
 			}).Return(nil)
 			mockBatchRouterJobsDB.EXPECT().WithUpdateSafeTx(gomock.Any(), gomock.Any()).Times(1).Do(func(ctx context.Context, f func(tx jobsdb.UpdateSafeTx) error) {
 				_ = f(jobsdb.EmptyUpdateSafeTx())
@@ -192,47 +237,27 @@ func TestAsyncDestinationManager(t *testing.T) {
 				require.NotEmpty(t, deliveryStatus.ErrorResponse)
 			}).Return(true)
 
-			for _, source := range sources {
-				for _, destination := range source.Destinations {
-					batchRouter.destinationsMap[destination.ID] = &routerutils.DestinationWithSources{
-						Destination: destination,
-						Sources:     []backendconfig.SourceT{source},
-					}
-
-					batchRouter.asyncDestinationStruct[destination.ID] = &common.AsyncDestinationStruct{}
-					batchRouter.asyncDestinationStruct[destination.ID].Destination = &destination
-					batchRouter.asyncDestinationStruct[destination.ID].Exists = true
-					batchRouter.asyncDestinationStruct[destination.ID].FileName = "testdata/uploadData.txt"
-					batchRouter.asyncDestinationStruct[destination.ID].Manager = &mockAsyncDestinationManager{
-						uploadOutput: common.AsyncUploadOutput{
-							ImportingJobIDs:     []int64{1},
-							ImportingParameters: []byte(`{"importID": "importID"}`),
-							SucceededJobIDs:     []int64{2},
-							SuccessResponse:     "mocked success response",
-							FailedJobIDs:        []int64{3},
-							FailedReason:        "mocked failed reason",
-							AbortJobIDs:         []int64{4},
-							AbortReason:         "mocked abort reason",
-							ImportingCount:      1,
-							FailedCount:         1,
-							AbortCount:          1,
-							DestinationID:       destination.ID,
-						},
-					}
-				}
-			}
-
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				batchRouter.asyncUploadWorker(ctx)
-			}()
-			<-done
+			setDestinations(batchRouter)
+			w := newTestAsyncWorker(t, batchRouter, "destinationID", &mockAsyncDestinationManager{
+				uploadOutput: common.AsyncUploadOutput{
+					ImportingJobIDs:     []int64{1},
+					ImportingParameters: []byte(`{"importID": "importID"}`),
+					SucceededJobIDs:     []int64{2},
+					SuccessResponse:     "mocked success response",
+					FailedJobIDs:        []int64{3},
+					FailedReason:        "mocked failed reason",
+					AbortJobIDs:         []int64{4},
+					AbortReason:         "mocked abort reason",
+					ImportingCount:      1,
+					FailedCount:         1,
+					AbortCount:          1,
+				},
+			})
+			w.batch.jobs = uploadJobs(1, 2, 3, 4)
+			w.uploadBatch()
+			require.Len(t, w.imports, 1)
 		})
 		t.Run("Importing Status", func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
 			mockCtrl := gomock.NewController(t)
 			mockBatchRouterJobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
 			mockDestinationDebugger := mockdestinationdebugger.NewMockDestinationDebugger(mockCtrl)
@@ -241,15 +266,6 @@ func TestAsyncDestinationManager(t *testing.T) {
 			batchRouter.jobsDB = mockBatchRouterJobsDB
 			batchRouter.debugger = mockDestinationDebugger
 
-			mockBatchRouterJobsDB.EXPECT().GetImporting(
-				gomock.Any(),
-				gomock.Any(),
-				gomock.Any(),
-			).DoAndReturn(
-				func(ctx context.Context, params jobsdb.GetQueryParams, _ any) (*jobsdb.MoreJobsResult, error) {
-					return &jobsdb.MoreJobsResult{}, nil
-				},
-			).AnyTimes()
 			mockBatchRouterJobsDB.EXPECT().UpdateJobStatusInTx(
 				gomock.Any(), gomock.Any(), gomock.Any(),
 			).Times(1).Do(func(ctx context.Context, _ any, statuses []*jobsdb.JobStatusT) {
@@ -263,109 +279,27 @@ func TestAsyncDestinationManager(t *testing.T) {
 					require.JSONEq(t, `{"importID": "importID"}`, string(statuses[i].Parameters))
 					require.NotEmpty(t, gjson.GetBytes(statuses[i].JobParameters, "destination_id").String())
 				}
-
-				cancel()
 			}).Return(nil)
 			mockBatchRouterJobsDB.EXPECT().WithUpdateSafeTx(gomock.Any(), gomock.Any()).Times(1).Do(func(ctx context.Context, f func(tx jobsdb.UpdateSafeTx) error) {
 				_ = f(jobsdb.EmptyUpdateSafeTx())
 			}).Return(nil)
 			mockDestinationDebugger.EXPECT().RecordEventDeliveryStatus(gomock.Any(), gomock.Any()).Times(0)
 
-			for _, source := range sources {
-				for _, destination := range source.Destinations {
-					batchRouter.destinationsMap[destination.ID] = &routerutils.DestinationWithSources{
-						Destination: destination,
-						Sources:     []backendconfig.SourceT{source},
-					}
-
-					batchRouter.asyncDestinationStruct[destination.ID] = &common.AsyncDestinationStruct{}
-					batchRouter.asyncDestinationStruct[destination.ID].Destination = &destination
-					batchRouter.asyncDestinationStruct[destination.ID].Exists = true
-					batchRouter.asyncDestinationStruct[destination.ID].FileName = "testdata/uploadData.txt"
-					batchRouter.asyncDestinationStruct[destination.ID].Manager = &mockAsyncDestinationManager{
-						uploadOutput: common.AsyncUploadOutput{
-							ImportingJobIDs:     []int64{1, 2, 3, 4},
-							ImportingParameters: []byte(`{"importID": "importID"}`),
-							ImportingCount:      4,
-							DestinationID:       destination.ID,
-						},
-					}
-				}
-			}
-
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				batchRouter.asyncUploadWorker(ctx)
-			}()
-			<-done
-		})
-		t.Run("UploadInProgress skips upload", func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
-
-			batchRouter := defaultHandle(destType)
-			destinationID := "destinationID"
-			batchRouter.destinationsMap[destinationID] = &routerutils.DestinationWithSources{
-				Destination: backendconfig.DestinationT{ID: destinationID},
-				Sources:     []backendconfig.SourceT{{ID: "sourceID"}},
-			}
-			batchRouter.asyncDestinationStruct[destinationID] = &common.AsyncDestinationStruct{
-				UploadInProgress: true,
-				Manager: mockAsyncDestinationManager{
-					uploadOutput: common.AsyncUploadOutput{ImportingJobIDs: []int64{1}},
+			setDestinations(batchRouter)
+			w := newTestAsyncWorker(t, batchRouter, "destinationID", &mockAsyncDestinationManager{
+				uploadOutput: common.AsyncUploadOutput{
+					ImportingJobIDs:     []int64{1, 2, 3, 4},
+					ImportingParameters: []byte(`{"importID": "importID"}`),
+					ImportingCount:      4,
 				},
-			}
-
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				batchRouter.asyncUploadWorker(ctx)
-			}()
-			<-done
-			// If no panic, the continue was hit and test passes
-		})
-
-		// Test for line 374: else branch (asyncStructCleanUp)
-		t.Run("asyncStructCleanUp is called when no ImportingParameters or ImportingJobIDs", func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
-
-			batchRouter := defaultHandle(destType)
-			destinationID := "destinationID"
-			batchRouter.destinationsMap[destinationID] = &routerutils.DestinationWithSources{
-				Destination: backendconfig.DestinationT{ID: destinationID},
-				Sources:     []backendconfig.SourceT{{ID: "sourceID", WorkspaceID: "workspaceID"}},
-			}
-			batchRouter.asyncDestinationStruct[destinationID] = &common.AsyncDestinationStruct{
-				Exists: true,
-				Manager: mockAsyncDestinationManager{
-					uploadOutput: common.AsyncUploadOutput{
-						DestinationID:       destinationID,
-						ImportingParameters: nil,
-						ImportingJobIDs:     []int64{},
-					},
-				},
-			}
-			batchRouter.uploadIntervalMap[destinationID] = 0
-			batchRouter.asyncDestinationStruct[destinationID].CanUpload = true
-
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				// Expected to clean up the asyncDestinationStruct
-				batchRouter.asyncUploadWorker(ctx)
-				cancel()
-			}()
-			<-done
-
-			require.False(t, batchRouter.asyncDestinationStruct[destinationID].Exists)
+			})
+			w.batch.jobs = uploadJobs(1, 2, 3, 4)
+			w.uploadBatch()
+			require.Len(t, w.imports, 1)
+			require.Len(t, w.imports[0].jobs, 4)
 		})
 	})
 	t.Run("Poll (StatusCode=StatusBadRequest)", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 1000*time.Second)
-		defer cancel()
-
 		mockCtrl := gomock.NewController(t)
 		mockBatchRouterJobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
 		mockDestinationDebugger := mockdestinationdebugger.NewMockDestinationDebugger(mockCtrl)
@@ -383,28 +317,21 @@ func TestAsyncDestinationManager(t *testing.T) {
 			gomock.Any(),
 			gomock.Any(),
 		).DoAndReturn(
-			func(ctx context.Context, params jobsdb.GetQueryParams, _ any) (*jobsdb.MoreJobsResult, error) {
-				jr := &jobsdb.MoreJobsResult{}
-				if params.JobsLimit != 1 {
-					return jr, nil
-				}
-				jr.Jobs = append(jr.Jobs, &jobsdb.JobT{
-					UUID:         uuid.New(),
-					UserID:       "u1",
-					JobID:        1,
-					CreatedAt:    time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
-					ExpireAt:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
-					CustomVal:    destType,
-					EventPayload: []byte(`{"key": "value"}`),
-					LastJobStatus: jobsdb.JobStatusT{
-						AttemptNum:    1,
-						ErrorResponse: []byte(`{"firstAttemptedAt": "2024-01-01T00:00:00.000Z"}`),
-						Parameters:    []byte(`{"importId": "importID", "importCount": 1}`),
-					},
-					Parameters: []byte(`{"source_id": "sourceID", "destination_id": "destinationID"}`),
-				})
-				return jr, nil
-			},
+			importingOnce(&jobsdb.JobT{
+				UUID:         uuid.New(),
+				UserID:       "u1",
+				JobID:        1,
+				CreatedAt:    time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+				ExpireAt:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+				CustomVal:    destType,
+				EventPayload: []byte(`{"key": "value"}`),
+				LastJobStatus: jobsdb.JobStatusT{
+					AttemptNum:    1,
+					ErrorResponse: []byte(`{"firstAttemptedAt": "2024-01-01T00:00:00.000Z"}`),
+					Parameters:    []byte(`{"importId": "importID", "importCount": 1}`),
+				},
+				Parameters: []byte(`{"source_id": "sourceID", "destination_id": "destinationID"}`),
+			}),
 		).AnyTimes()
 		mockBatchRouterJobsDB.EXPECT().UpdateJobStatusInTx(
 			gomock.Any(), gomock.Any(), gomock.Any(),
@@ -416,7 +343,6 @@ func TestAsyncDestinationManager(t *testing.T) {
 			require.Equal(t, "", gjson.GetBytes(statuses[0].ErrorResponse, "error").String())
 			require.JSONEq(t, `{}`, string(statuses[0].Parameters))
 			require.JSONEq(t, `{"source_id": "sourceID", "destination_id": "destinationID"}`, string(statuses[0].JobParameters))
-			cancel()
 		}).Return(nil)
 		mockBatchRouterJobsDB.EXPECT().WithUpdateSafeTx(gomock.Any(), gomock.Any()).Times(1).Do(func(ctx context.Context, f func(tx jobsdb.UpdateSafeTx) error) {
 			_ = f(jobsdb.EmptyUpdateSafeTx())
@@ -431,45 +357,21 @@ func TestAsyncDestinationManager(t *testing.T) {
 			require.NotEmpty(t, deliveryStatus.ErrorResponse)
 		}).Return(true)
 
-		for _, source := range sources {
-			for _, destination := range source.Destinations {
-				batchRouter.destinationsMap[destination.ID] = &routerutils.DestinationWithSources{
-					Destination: destination,
-					Sources:     []backendconfig.SourceT{source},
-				}
-				batchRouter.asyncDestinationStruct[destination.ID] = &common.AsyncDestinationStruct{
-					ImportingJobIDs: []int64{1},
-					Destination:     &destination,
-					Exists:          true,
-					FileName:        "testdata/uploadData.txt",
-					Manager: &mockAsyncDestinationManager{
-						pollOutput: common.PollStatusResponse{
-							InProgress: false,
-							StatusCode: http.StatusBadRequest,
-						},
-					},
-				}
-			}
-		}
-
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			batchRouter.pollAsyncStatus(ctx)
-		}()
-		<-done
+		setDestinations(batchRouter)
+		pollWithAsyncWorker(t, batchRouter, &mockAsyncDestinationManager{
+			pollOutput: common.PollStatusResponse{
+				InProgress: false,
+				StatusCode: http.StatusBadRequest,
+			},
+		})
 		require.EqualValues(t, 1, statsStore.Get("async_aborted_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
-		require.EqualValues(t, 1, statsStore.Get("async_get_importing_iterations", stats.Tags{}).LastValue())
+		require.EqualValues(t, 2, statsStore.Get("async_get_importing_iterations", stats.Tags{}).LastValue(), "a query that finds the import, and one that finds no more jobs")
 		require.Len(t, statsStore.Get("async_find_import_time", batchRouter.asyncDestinationTags("destinationID")).Durations(), 1)
-		require.Len(t, statsStore.Get("async_get_importing_time", batchRouter.asyncDestinationTags("destinationID")).Durations(), 1)
 		require.Len(t, statsStore.Get("async_poll_status_update_time", batchRouter.asyncDestinationTags("destinationID")).Durations(), 1)
 		require.Len(t, statsStore.Get("async_import_duration", batchRouter.asyncDestinationTags("destinationID")).Durations(), 1)
 	})
 	t.Run("Poll (StatusCode=StatusOK)", func(t *testing.T) {
 		t.Run("not HasFailed and HasWarning", func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 1000*time.Second)
-			defer cancel()
-
 			mockCtrl := gomock.NewController(t)
 			mockBatchRouterJobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
 			mockDestinationDebugger := mockdestinationdebugger.NewMockDestinationDebugger(mockCtrl)
@@ -487,28 +389,21 @@ func TestAsyncDestinationManager(t *testing.T) {
 				gomock.Any(),
 				gomock.Any(),
 			).DoAndReturn(
-				func(ctx context.Context, params jobsdb.GetQueryParams, _ any) (*jobsdb.MoreJobsResult, error) {
-					jr := &jobsdb.MoreJobsResult{}
-					if params.JobsLimit != 1 {
-						return jr, nil
-					}
-					jr.Jobs = append(jr.Jobs, &jobsdb.JobT{
-						UUID:         uuid.New(),
-						UserID:       "u1",
-						JobID:        1,
-						CreatedAt:    time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
-						ExpireAt:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
-						CustomVal:    destType,
-						EventPayload: []byte(`{"key": "value"}`),
-						LastJobStatus: jobsdb.JobStatusT{
-							AttemptNum:    1,
-							ErrorResponse: []byte(`{"firstAttemptedAt": "2024-01-01T00:00:00.000Z"}`),
-							Parameters:    []byte(`{"importId": "importID", "importCount": 1}`),
-						},
-						Parameters: []byte(`{"source_id": "sourceID", "destination_id": "destinationID"}`),
-					})
-					return jr, nil
-				},
+				importingOnce(&jobsdb.JobT{
+					UUID:         uuid.New(),
+					UserID:       "u1",
+					JobID:        1,
+					CreatedAt:    time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+					ExpireAt:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+					CustomVal:    destType,
+					EventPayload: []byte(`{"key": "value"}`),
+					LastJobStatus: jobsdb.JobStatusT{
+						AttemptNum:    1,
+						ErrorResponse: []byte(`{"firstAttemptedAt": "2024-01-01T00:00:00.000Z"}`),
+						Parameters:    []byte(`{"importId": "importID", "importCount": 1}`),
+					},
+					Parameters: []byte(`{"source_id": "sourceID", "destination_id": "destinationID"}`),
+				}),
 			).AnyTimes()
 			mockBatchRouterJobsDB.EXPECT().UpdateJobStatusInTx(
 				gomock.Any(), gomock.Any(), gomock.Any(),
@@ -520,7 +415,6 @@ func TestAsyncDestinationManager(t *testing.T) {
 				require.Empty(t, gjson.GetBytes(statuses[0].ErrorResponse, "error").String())
 				require.JSONEq(t, `{}`, string(statuses[0].Parameters))
 				require.JSONEq(t, `{"source_id": "sourceID", "destination_id": "destinationID"}`, string(statuses[0].JobParameters))
-				cancel()
 			}).Return(nil)
 			mockBatchRouterJobsDB.EXPECT().WithUpdateSafeTx(gomock.Any(), gomock.Any()).Times(1).Do(func(ctx context.Context, f func(tx jobsdb.UpdateSafeTx) error) {
 				_ = f(jobsdb.EmptyUpdateSafeTx())
@@ -535,43 +429,19 @@ func TestAsyncDestinationManager(t *testing.T) {
 				require.JSONEq(t, `{"success":"OK"}`, string(deliveryStatus.ErrorResponse))
 			}).Return(true)
 
-			for _, source := range sources {
-				for _, destination := range source.Destinations {
-					batchRouter.destinationsMap[destination.ID] = &routerutils.DestinationWithSources{
-						Destination: destination,
-						Sources:     []backendconfig.SourceT{source},
-					}
-
-					batchRouter.asyncDestinationStruct[destination.ID] = &common.AsyncDestinationStruct{
-						ImportingJobIDs: []int64{1},
-						Destination:     &destination,
-						Exists:          true,
-						FileName:        "testdata/uploadData.txt",
-						Manager: &mockAsyncDestinationManager{
-							pollOutput: common.PollStatusResponse{
-								InProgress: false,
-								StatusCode: http.StatusOK,
-								Complete:   true,
-								HasFailed:  false,
-								HasWarning: false,
-							},
-						},
-					}
-				}
-			}
-
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				batchRouter.pollAsyncStatus(ctx)
-			}()
-			<-done
+			setDestinations(batchRouter)
+			pollWithAsyncWorker(t, batchRouter, &mockAsyncDestinationManager{
+				pollOutput: common.PollStatusResponse{
+					InProgress: false,
+					StatusCode: http.StatusOK,
+					Complete:   true,
+					HasFailed:  false,
+					HasWarning: false,
+				},
+			})
 			require.EqualValues(t, 1, statsStore.Get("async_successful_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
 		})
 		t.Run("HasFailed and HasWarning", func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 1000*time.Second)
-			defer cancel()
-
 			mockCtrl := gomock.NewController(t)
 			mockBatchRouterJobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
 			mockDestinationDebugger := mockdestinationdebugger.NewMockDestinationDebugger(mockCtrl)
@@ -587,35 +457,30 @@ func TestAsyncDestinationManager(t *testing.T) {
 
 			batchRouter.asyncGetImportingIterations = statsStore.NewStat("async_get_importing_iterations", stats.HistogramType)
 
+			var importingJobs []*jobsdb.JobT
+			for i := range 4 {
+				importingJobs = append(importingJobs, &jobsdb.JobT{
+					UUID:         uuid.New(),
+					UserID:       "u" + strconv.Itoa(i+1),
+					JobID:        int64(i + 1),
+					CreatedAt:    time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+					ExpireAt:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+					CustomVal:    destType,
+					EventPayload: []byte(`{"key": "value"}`),
+					LastJobStatus: jobsdb.JobStatusT{
+						AttemptNum:    1,
+						ErrorResponse: []byte(`{"firstAttemptedAt": "2024-01-01T00:00:00.000Z"}`),
+						Parameters:    []byte(`{"importId": "importID", "importCount": 4}`),
+					},
+					Parameters: []byte(`{"source_id": "sourceID", "destination_id": "destinationID"}`),
+				})
+			}
 			mockBatchRouterJobsDB.EXPECT().GetImporting(
 				gomock.Any(),
 				gomock.Any(),
 				gomock.Any(),
 			).DoAndReturn(
-				func(ctx context.Context, params jobsdb.GetQueryParams, _ any) (*jobsdb.MoreJobsResult, error) {
-					jr := &jobsdb.MoreJobsResult{}
-					if params.JobsLimit != 1 && params.JobsLimit != 4 {
-						return jr, nil
-					}
-					for i := range 4 {
-						jr.Jobs = append(jr.Jobs, &jobsdb.JobT{
-							UUID:         uuid.New(),
-							UserID:       "u" + strconv.Itoa(i+1),
-							JobID:        int64(i + 1),
-							CreatedAt:    time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
-							ExpireAt:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
-							CustomVal:    destType,
-							EventPayload: []byte(`{"key": "value"}`),
-							LastJobStatus: jobsdb.JobStatusT{
-								AttemptNum:    1,
-								ErrorResponse: []byte(`{"firstAttemptedAt": "2024-01-01T00:00:00.000Z"}`),
-								Parameters:    []byte(`{"importId": "importID", "importCount": 4}`),
-							},
-							Parameters: []byte(`{"source_id": "sourceID", "destination_id": "destinationID"}`),
-						})
-					}
-					return jr, nil
-				},
+				importingOnce(importingJobs...),
 			).AnyTimes()
 			mockBatchRouterJobsDB.EXPECT().UpdateJobStatusInTx(
 				gomock.Any(), gomock.Any(), gomock.Any(),
@@ -648,8 +513,6 @@ func TestAsyncDestinationManager(t *testing.T) {
 				require.Equal(t, "aborted reason", gjson.GetBytes(statuses[3].ErrorResponse, "Error").String())
 				require.JSONEq(t, `{}`, string(statuses[3].Parameters))
 				require.JSONEq(t, `{"source_id": "sourceID", "destination_id": "destinationID"}`, string(statuses[3].JobParameters))
-
-				cancel()
 			}).Return(nil)
 			mockBatchRouterJobsDB.EXPECT().WithUpdateSafeTx(gomock.Any(), gomock.Any()).Times(1).Do(func(ctx context.Context, f func(tx jobsdb.UpdateSafeTx) error) {
 				_ = f(jobsdb.EmptyUpdateSafeTx())
@@ -664,64 +527,40 @@ func TestAsyncDestinationManager(t *testing.T) {
 				require.NotEmpty(t, deliveryStatus.ErrorResponse)
 			}).Return(true)
 
-			for _, source := range sources {
-				for _, destination := range source.Destinations {
-					batchRouter.destinationsMap[destination.ID] = &routerutils.DestinationWithSources{
-						Destination: destination,
-						Sources:     []backendconfig.SourceT{source},
-					}
-
-					batchRouter.asyncDestinationStruct[destination.ID] = &common.AsyncDestinationStruct{
-						ImportingJobIDs: []int64{1, 2, 3, 4},
-						Destination:     &destination,
-						Exists:          true,
-						FileName:        "testdata/uploadData.txt",
-						Manager: &mockAsyncDestinationManager{
-							pollOutput: common.PollStatusResponse{
-								InProgress: false,
-								StatusCode: http.StatusOK,
-								Complete:   true,
-								HasFailed:  true,
-								HasWarning: true,
-							},
-							statsOutput: common.GetUploadStatsResponse{
-								StatusCode: http.StatusOK,
-								Metadata: common.EventStatMeta{
-									SucceededKeys: []int64{1},
-									FailedKeys:    []int64{2},
-									WarningKeys:   []int64{3},
-									AbortedKeys:   []int64{4},
-									FailedReasons: map[int64]string{
-										2: "failed reason",
-									},
-									WarningReasons: map[int64]string{
-										3: "warning reason",
-									},
-									AbortedReasons: map[int64]string{
-										4: "aborted reason",
-									},
-								},
-							},
+			setDestinations(batchRouter)
+			pollWithAsyncWorker(t, batchRouter, &mockAsyncDestinationManager{
+				pollOutput: common.PollStatusResponse{
+					InProgress: false,
+					StatusCode: http.StatusOK,
+					Complete:   true,
+					HasFailed:  true,
+					HasWarning: true,
+				},
+				statsOutput: common.GetUploadStatsResponse{
+					StatusCode: http.StatusOK,
+					Metadata: common.EventStatMeta{
+						SucceededKeys: []int64{1},
+						FailedKeys:    []int64{2},
+						WarningKeys:   []int64{3},
+						AbortedKeys:   []int64{4},
+						FailedReasons: map[int64]string{
+							2: "failed reason",
 						},
-					}
-				}
-			}
-
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				batchRouter.pollAsyncStatus(ctx)
-			}()
-			<-done
+						WarningReasons: map[int64]string{
+							3: "warning reason",
+						},
+						AbortedReasons: map[int64]string{
+							4: "aborted reason",
+						},
+					},
+				},
+			})
 			require.EqualValues(t, 2, statsStore.Get("async_successful_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
 			require.EqualValues(t, 1, statsStore.Get("async_failed_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
 			require.EqualValues(t, 1, statsStore.Get("async_aborted_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
 		})
 	})
 	t.Run("Poll (StatusCode not StatusOK and StatusBadRequest)", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 1000*time.Second)
-		defer cancel()
-
 		mockCtrl := gomock.NewController(t)
 		mockBatchRouterJobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
 		mockDestinationDebugger := mockdestinationdebugger.NewMockDestinationDebugger(mockCtrl)
@@ -742,28 +581,21 @@ func TestAsyncDestinationManager(t *testing.T) {
 			gomock.Any(),
 			gomock.Any(),
 		).DoAndReturn(
-			func(ctx context.Context, params jobsdb.GetQueryParams, _ any) (*jobsdb.MoreJobsResult, error) {
-				jr := &jobsdb.MoreJobsResult{}
-				if params.JobsLimit != 1 {
-					return jr, nil
-				}
-				jr.Jobs = append(jr.Jobs, &jobsdb.JobT{
-					UUID:         uuid.New(),
-					UserID:       "u1",
-					JobID:        1,
-					CreatedAt:    time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
-					ExpireAt:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
-					CustomVal:    destType,
-					EventPayload: []byte(`{"key": "value"}`),
-					LastJobStatus: jobsdb.JobStatusT{
-						AttemptNum:    1,
-						ErrorResponse: []byte(`{"firstAttemptedAt": "2024-01-01T00:00:00.000Z"}`),
-						Parameters:    []byte(`{"importId": "importID", "importCount": 1}`),
-					},
-					Parameters: []byte(`{"source_id": "sourceID", "destination_id": "destinationID"}`),
-				})
-				return jr, nil
-			},
+			importingOnce(&jobsdb.JobT{
+				UUID:         uuid.New(),
+				UserID:       "u1",
+				JobID:        1,
+				CreatedAt:    time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+				ExpireAt:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+				CustomVal:    destType,
+				EventPayload: []byte(`{"key": "value"}`),
+				LastJobStatus: jobsdb.JobStatusT{
+					AttemptNum:    1,
+					ErrorResponse: []byte(`{"firstAttemptedAt": "2024-01-01T00:00:00.000Z"}`),
+					Parameters:    []byte(`{"importId": "importID", "importCount": 1}`),
+				},
+				Parameters: []byte(`{"source_id": "sourceID", "destination_id": "destinationID"}`),
+			}),
 		).AnyTimes()
 		mockBatchRouterJobsDB.EXPECT().UpdateJobStatusInTx(
 			gomock.Any(), gomock.Any(), gomock.Any(),
@@ -775,7 +607,6 @@ func TestAsyncDestinationManager(t *testing.T) {
 			require.Equal(t, "failed with status code 401", gjson.GetBytes(statuses[0].ErrorResponse, "error").String())
 			require.JSONEq(t, `{}`, string(statuses[0].Parameters))
 			require.JSONEq(t, `{"source_id": "sourceID", "destination_id": "destinationID"}`, string(statuses[0].JobParameters))
-			cancel()
 		}).Return(nil)
 		mockBatchRouterJobsDB.EXPECT().WithUpdateSafeTx(gomock.Any(), gomock.Any()).Times(1).Do(func(ctx context.Context, f func(tx jobsdb.UpdateSafeTx) error) {
 			_ = f(jobsdb.EmptyUpdateSafeTx())
@@ -790,43 +621,23 @@ func TestAsyncDestinationManager(t *testing.T) {
 			require.NotEmpty(t, deliveryStatus.ErrorResponse)
 		}).Return(true)
 
-		for _, source := range sources {
-			for _, destination := range source.Destinations {
-				batchRouter.destinationsMap[destination.ID] = &routerutils.DestinationWithSources{
-					Destination: destination,
-					Sources:     []backendconfig.SourceT{source},
-				}
-
-				batchRouter.asyncDestinationStruct[destination.ID] = &common.AsyncDestinationStruct{
-					ImportingJobIDs: []int64{1},
-					Destination:     &destination,
-					Exists:          true,
-					FileName:        "testdata/uploadData.txt",
-					Manager: &mockAsyncDestinationManager{
-						pollOutput: common.PollStatusResponse{
-							InProgress: false,
-							StatusCode: http.StatusUnauthorized,
-							Error:      "failed with status code 401",
-						},
-					},
-				}
-			}
-		}
-
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			batchRouter.pollAsyncStatus(ctx)
-		}()
-		<-done
+		setDestinations(batchRouter)
+		pollWithAsyncWorker(t, batchRouter, &mockAsyncDestinationManager{
+			pollOutput: common.PollStatusResponse{
+				InProgress: false,
+				StatusCode: http.StatusUnauthorized,
+				Error:      "failed with status code 401",
+			},
+		})
 		require.EqualValues(t, 1, statsStore.Get("async_failed_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
 	})
-	t.Run("SendJobsToStorage", func(t *testing.T) {
+	t.Run("Fetch", func(t *testing.T) {
 		t.Run("Invalid Destination", func(t *testing.T) {
 			destType := "SOME_INVALID_DESTINATION_TYPE"
 			destination := backendconfig.DestinationT{
-				ID:   "destinationID",
-				Name: destType,
+				ID:      "destinationID",
+				Name:    destType,
+				Enabled: true,
 				DestinationDefinition: backendconfig.DestinationDefinitionT{
 					Name: destType,
 				},
@@ -839,17 +650,28 @@ func TestAsyncDestinationManager(t *testing.T) {
 			}
 
 			batchRouter := defaultHandle(destType)
-			batchRouter.initAsyncDestinationStruct(&destination)
-			invalidManager, ok := batchRouter.asyncDestinationStruct[destination.ID].Manager.(*common.InvalidManager)
+			invalidManager, ok := batchRouter.newAsyncDestinationManager(&destination).(*common.InvalidManager)
 			require.True(t, ok)
 			require.Equal(t, batchRouter.now(), invalidManager.FailedAt)
+			batchRouter.destinationsMap[destination.ID] = &routerutils.DestinationWithSources{
+				Destination: destination,
+				Sources:     []backendconfig.SourceT{source},
+			}
+			batchRouter.drainer = routerutils.NewDrainer(config.Default, func(destinationID string) (*routerutils.DestinationWithSources, bool) {
+				dest, ok := batchRouter.destinationsMap[destinationID]
+				return dest, ok
+			})
 			mockCtrl := gomock.NewController(t)
 			mockJobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
 			batchRouter.jobsDB = mockJobsDB
 			job := &jobsdb.JobT{
 				JobID:        1,
+				CreatedAt:    time.Now(),
 				EventPayload: []byte(`{"key": "value"}`),
+				Parameters:   []byte(`{"source_id": "sourceID", "destination_id": "destinationID"}`),
 			}
+			mockJobsDB.EXPECT().GetJobs(gomock.Any(), gomock.Any(), gomock.Any()).Times(1).
+				Return(jobsdb.JobsResult{Jobs: []*jobsdb.JobT{job}}, nil)
 			mockJobsDB.EXPECT().WithUpdateSafeTx(gomock.Any(), gomock.Any()).Times(1).
 				Do(func(ctx context.Context, f func(tx jobsdb.UpdateSafeTx) error) {
 					_ = f(jobsdb.EmptyUpdateSafeTx())
@@ -862,16 +684,9 @@ func TestAsyncDestinationManager(t *testing.T) {
 					require.Equal(t, "SOME_INVALID_DESTINATION_TYPE initialization failed with error: invalid destination type", gjson.GetBytes(statuses[0].ErrorResponse, "Error").String())
 				}).Return(nil)
 
-			err := batchRouter.sendJobsToStorage(BatchedJobs{
-				Jobs: []*jobsdb.JobT{
-					job,
-				},
-				Connection: &Connection{
-					Source:      source,
-					Destination: destination,
-				},
-			})
-			require.Error(t, err)
+			w := newTestAsyncWorker(t, batchRouter, destination.ID, invalidManager)
+			w.fetch()
+			require.True(t, w.batch.empty())
 		})
 	})
 

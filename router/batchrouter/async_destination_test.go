@@ -35,6 +35,7 @@ func TestNewAsyncDestinations(t *testing.T) {
 		{name: "a revision gets its own manager", previous: manager, revision: "rev-2"},
 		{name: "an invalid manager is kept until its retry is due", previous: invalid(retryInterval / 2), revision: "rev-1", keeps: true},
 		{name: "an invalid manager is replaced when its retry is due", previous: invalid(retryInterval), revision: "rev-1"},
+		{name: "an invalid manager without a failure time is replaced", previous: &asynccommon.InvalidManager{Error: errors.New("invalid")}, revision: "rev-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			created := &fakeAsyncManager{}
@@ -67,4 +68,27 @@ func TestNewAsyncDestinations(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("an invalid manager whose retry fails is replaced by one with the time of the new failure", func(t *testing.T) {
+		brt := defaultHandle("ELOQUA")
+		brt.now = func() time.Time { return now }
+		brt.invalidManagerRetryInterval = config.SingleValueLoader(retryInterval)
+		brt.asyncManagerFactory = func(*config.Config, logger.Logger, stats.Stats, *backendconfig.DestinationT, backendconfig.BackendConfig, oauthv2.SecretVersionProvider) (asynccommon.AsyncDestinationManager, error) {
+			return nil, errors.New("still failing")
+		}
+		brt.asyncDestinations = map[string]*asyncDestination{"destination-1": {
+			DestinationWithSources: routerutils.DestinationWithSources{Destination: backendconfig.DestinationT{ID: "destination-1", RevisionID: "rev-1"}},
+			manager:                invalid(2 * retryInterval),
+		}}
+
+		destinations := brt.newAsyncDestinations(
+			map[string]*routerutils.DestinationWithSources{"destination-1": {Destination: backendconfig.DestinationT{ID: "destination-1", RevisionID: "rev-1"}}},
+			map[string]time.Duration{"destination-1": time.Hour},
+		)
+
+		invalidManager, ok := destinations["destination-1"].manager.(*asynccommon.InvalidManager)
+		require.True(t, ok)
+		require.Equal(t, now, invalidManager.FailedAt)
+		require.ErrorContains(t, invalidManager.Error, "still failing")
+	})
 }
