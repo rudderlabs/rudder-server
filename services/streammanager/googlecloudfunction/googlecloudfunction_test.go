@@ -299,3 +299,104 @@ func TestProduceBlocksPrivateIPs(t *testing.T) {
 		require.Equal(t, "Success", responseStatus)
 	})
 }
+
+func wifDestinationConfig() map[string]any {
+	return map[string]any{
+		"googleCloudFunctionUrl":               "https://us-central1-project.cloudfunctions.net/function-x",
+		"requireAuthentication":                true,
+		"authMethod":                           "workloadIdentityFederation",
+		"workloadIdentityProjectNumber":        "123456789012",
+		"workloadIdentityPoolId":               "rudderstack-pool",
+		"workloadIdentityProviderId":           "rudderstack-aws",
+		"workloadIdentityTargetServiceAccount": "invoker@project.iam.gserviceaccount.com",
+	}
+}
+
+func TestNewProducerWorkloadIdentity(t *testing.T) {
+	newProducer := func(destConfig map[string]any) (*GoogleCloudFunctionProducer, error) {
+		return NewProducer(&backendconfig.DestinationT{Config: destConfig, WorkspaceID: "sampleWorkspaceID"}, common.Opts{})
+	}
+
+	t.Run("valid config builds the impersonation client", func(t *testing.T) {
+		producer, err := newProducer(wifDestinationConfig())
+		require.NoError(t, err)
+		require.True(t, producer.config.usesWorkloadIdentity())
+		require.Equal(t, "invoker@project.iam.gserviceaccount.com", producer.config.WorkloadIdentityTargetServiceAccount)
+		require.NotNil(t, producer.config.impersonationClient)
+	})
+
+	t.Run("target service account is required", func(t *testing.T) {
+		destConfig := wifDestinationConfig()
+		delete(destConfig, "workloadIdentityTargetServiceAccount")
+		_, err := newProducer(destConfig)
+		require.ErrorContains(t, err, "target service account is required")
+	})
+
+	t.Run("pool fields are required", func(t *testing.T) {
+		destConfig := wifDestinationConfig()
+		delete(destConfig, "workloadIdentityPoolId")
+		_, err := newProducer(destConfig)
+		require.ErrorContains(t, err, "pool id is required")
+	})
+
+	t.Run("ignored when authentication is not required", func(t *testing.T) {
+		destConfig := wifDestinationConfig()
+		destConfig["requireAuthentication"] = false
+		delete(destConfig, "workloadIdentityTargetServiceAccount")
+		producer, err := newProducer(destConfig)
+		require.NoError(t, err)
+		require.False(t, producer.config.usesWorkloadIdentity())
+		require.Nil(t, producer.config.impersonationClient)
+	})
+}
+
+func TestProduceWithWorkloadIdentity(t *testing.T) {
+	newProducer := func(t *testing.T, functionURL string) (*GoogleCloudFunctionProducer, *mock_googlecloudfunction.MockGoogleCloudFunctionClient) {
+		mockClient := mock_googlecloudfunction.NewMockGoogleCloudFunctionClient(gomock.NewController(t))
+		conf := &Config{
+			RequireAuthentication:                true,
+			FunctionUrl:                          functionURL,
+			TokenTimeout:                         time.Minute,
+			AuthMethod:                           "workloadIdentityFederation",
+			WorkloadIdentityTargetServiceAccount: "invoker@project.iam.gserviceaccount.com",
+			impersonationClient:                  http.DefaultClient,
+		}
+		return &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient}, mockClient
+	}
+
+	t.Run("sends the impersonated ID token", func(t *testing.T) {
+		testSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer impersonatedIDToken" {
+				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(validData))
+		}))
+		defer testSrv.Close()
+
+		producer, mockClient := newProducer(t, testSrv.URL)
+		mockClient.EXPECT().GetToken(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+		mockClient.EXPECT().
+			GetImpersonatedToken(gomock.Any(), testSrv.URL, "invoker@project.iam.gserviceaccount.com", gomock.Any()).
+			Return(&oauth2.Token{AccessToken: "impersonatedIDToken"}, nil).Times(1)
+
+		// the second call reuses the cached token
+		for range 2 {
+			statusCode, responseStatus, _ := producer.Produce([]byte(validData), nil)
+			require.Equal(t, http.StatusOK, statusCode)
+			require.Equal(t, "Success", responseStatus)
+		}
+	})
+
+	t.Run("token failure is retryable and does not expose the error", func(t *testing.T) {
+		producer, mockClient := newProducer(t, "http://rudderstack-non-existing-server:54321")
+		mockClient.EXPECT().
+			GetImpersonatedToken(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(nil, errors.New(`impersonate: status code 403: {"error": "permission denied"}`)).Times(1)
+
+		statusCode, responseStatus, responseMessage := producer.Produce([]byte(validData), nil)
+		require.Equal(t, http.StatusServiceUnavailable, statusCode)
+		require.Equal(t, "Failure", responseStatus)
+		require.Equal(t, "[GoogleCloudFunction] Failed to receive workload identity federation token", responseMessage)
+	})
+}
