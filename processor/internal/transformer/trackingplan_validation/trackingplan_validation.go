@@ -54,11 +54,6 @@ func New(conf *config.Config, log logger.Logger, stat stats.Stats, opts ...Opt) 
 		opt(handle)
 	}
 
-	// log only the host: the configured URL could carry credentials
-	handle.log.Infon("Tracking plan validation endpoint",
-		logger.NewStringField("host", transformerutils.GetEndpointFromURL(handle.trackingPlanValidationURL())),
-	)
-
 	return handle
 }
 
