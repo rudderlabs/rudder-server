@@ -562,6 +562,173 @@ func TestGateway(t *testing.T) {
 			cancel()
 			require.NoError(t, <-wait)
 		})
+
+		t.Run("should add no CORS headers to the internal routes", func(t *testing.T) {
+			f := newAllEndpointsFixture(t)
+			f.mockBackendConfig.EXPECT().WaitForConfig(gomock.Any()).AnyTimes()
+			wait := make(chan error, 1)
+			ctx, cancel := context.WithCancel(t.Context())
+			go func() {
+				wait <- f.gateway.StartWebHandler(ctx)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				require.NoError(t, <-wait)
+			})
+			require.Eventually(t, func() bool {
+				resp, err := http.Get(fmt.Sprintf("%s/version", f.serverURL))
+				if err != nil {
+					return false
+				}
+				defer func() { _ = resp.Body.Close() }()
+				return resp.StatusCode == http.StatusOK
+			}, time.Second*10, 100*time.Millisecond)
+
+			const origin = "http://evil.test"
+			testCases := []struct {
+				name           string
+				method         string
+				path           string
+				preflight      bool // sent as a CORS preflight request, i.e. with the Access-Control-Request-* headers
+				expectedStatus int
+				expectCORS     bool
+			}{
+				// The internal routes get no CORS headers, and the CORS handler does not answer their preflights.
+				{
+					name:           "preflight on an internal route",
+					method:         http.MethodOptions,
+					path:           "/internal/v1/retl",
+					preflight:      true,
+					expectedStatus: http.StatusMethodNotAllowed,
+				},
+				{
+					name:           "preflight on a proxied internal route",
+					method:         http.MethodOptions,
+					path:           "/internal/v1/warehouse/fetch-tables",
+					preflight:      true,
+					expectedStatus: http.StatusMethodNotAllowed,
+				},
+				{
+					name:           "preflight on /internal",
+					method:         http.MethodOptions,
+					path:           "/internal",
+					preflight:      true,
+					expectedStatus: http.StatusNotFound,
+				},
+				{
+					name:           "preflight on //internal",
+					method:         http.MethodOptions,
+					path:           "//internal/v1/retl",
+					preflight:      true,
+					expectedStatus: http.StatusNotFound,
+				},
+				{
+					name:           "preflight on ///internal",
+					method:         http.MethodOptions,
+					path:           "///internal/v2/job-status/123",
+					preflight:      true,
+					expectedStatus: http.StatusNotFound,
+				},
+				{
+					name:           "GET on an internal route",
+					method:         http.MethodGet,
+					path:           "/internal/v2/job-status/123",
+					expectedStatus: http.StatusOK,
+				},
+				{
+					name:           "GET on a proxied internal route",
+					method:         http.MethodGet,
+					path:           "/internal/v1/warehouse/fetch-tables",
+					expectedStatus: http.StatusOK,
+				},
+				{
+					name:           "POST on an internal route",
+					method:         http.MethodPost,
+					path:           "/internal/v1/retl",
+					expectedStatus: http.StatusOK,
+				},
+				// Everything else keeps its CORS headers, including the paths that only look like an internal one.
+				{
+					name:           "preflight on /v1/batch",
+					method:         http.MethodOptions,
+					path:           "/v1/batch",
+					preflight:      true,
+					expectedStatus: http.StatusNoContent,
+					expectCORS:     true,
+				},
+				{
+					name:           "preflight on /internals",
+					method:         http.MethodOptions,
+					path:           "/internals",
+					preflight:      true,
+					expectedStatus: http.StatusNoContent,
+					expectCORS:     true,
+				},
+				{
+					name:           "preflight on /internals/v1/retl",
+					method:         http.MethodOptions,
+					path:           "/internals/v1/retl",
+					preflight:      true,
+					expectedStatus: http.StatusNoContent,
+					expectCORS:     true,
+				},
+				{
+					name:           "preflight on /v1/internal",
+					method:         http.MethodOptions,
+					path:           "/v1/internal",
+					preflight:      true,
+					expectedStatus: http.StatusNoContent,
+					expectCORS:     true,
+				},
+				{
+					name:           "GET on /version",
+					method:         http.MethodGet,
+					path:           "/version",
+					expectedStatus: http.StatusOK,
+					expectCORS:     true,
+				},
+			}
+			for _, tc := range testCases {
+				t.Run(tc.name, func(t *testing.T) {
+					req, err := http.NewRequestWithContext(t.Context(), tc.method, f.serverURL+tc.path, nil)
+					require.NoError(t, err)
+					req.Header.Set("Origin", origin)
+					if tc.preflight {
+						req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+						req.Header.Set("Access-Control-Request-Headers", "x-custom")
+					} else {
+						req.Header.Set("X-Rudder-Source-Id", ReplaySourceID)
+					}
+					resp, err := (&http.Client{
+						CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+					}).Do(req)
+					require.NoError(t, err)
+					defer func() { _ = resp.Body.Close() }()
+
+					require.Equal(t, tc.expectedStatus, resp.StatusCode)
+					if !tc.expectCORS {
+						for _, header := range []string{
+							"Access-Control-Allow-Origin",
+							"Access-Control-Allow-Credentials",
+							"Access-Control-Allow-Methods",
+							"Access-Control-Allow-Headers",
+							"Access-Control-Max-Age",
+							"Access-Control-Expose-Headers",
+						} {
+							require.Empty(t, resp.Header.Values(header), "%s must not be set", header)
+						}
+						return
+					}
+					require.Equal(t, []string{origin}, resp.Header.Values("Access-Control-Allow-Origin"))
+					require.Equal(t, []string{"true"}, resp.Header.Values("Access-Control-Allow-Credentials"))
+					if tc.preflight {
+						require.Equal(t, []string{http.MethodPost}, resp.Header.Values("Access-Control-Allow-Methods"))
+						require.NotEmpty(t, resp.Header.Values("Access-Control-Allow-Headers"))
+						require.Equal(t, []string{"900"}, resp.Header.Values("Access-Control-Max-Age"))
+					}
+				})
+			}
+		})
 	})
 
 	t.Run("Valid requests", func(t *testing.T) {

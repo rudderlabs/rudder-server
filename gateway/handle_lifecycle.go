@@ -590,7 +590,7 @@ func (gw *Handle) StartWebHandler(ctx context.Context) error {
 		middleware.UncompressMiddleware,
 	)
 	if gw.conf.internalEndpointsEnabled {
-		srvMux.Route("/internal", func(r chi.Router) {
+		srvMux.Route(internalRoutesPrefix, func(r chi.Router) {
 			r.Route("/v1", func(r chi.Router) {
 				r.Post("/extract", gw.webExtractHandler())
 				r.Post("/retl", gw.webRetlHandler())
@@ -661,7 +661,7 @@ func (gw *Handle) StartWebHandler(ctx context.Context) error {
 	}
 	srv := &http.Server{
 		Addr:              ":" + strconv.Itoa(gw.conf.webPort),
-		Handler:           c.Handler(crash.Handler(srvMux)),
+		Handler:           withoutCORSOnInternalRoutes(c, crash.Handler(srvMux)),
 		ReadTimeout:       gw.conf.ReadTimeout,
 		ReadHeaderTimeout: gw.conf.ReadHeaderTimeout,
 		WriteTimeout:      gw.conf.WriteTimeout,
@@ -687,4 +687,24 @@ func (gw *Handle) Shutdown() error {
 	}
 
 	return gw.backgroundWait()
+}
+
+// internalRoutesPrefix is the path under which the gateway serves its internal routes, which no web page should call.
+const internalRoutesPrefix = "/internal"
+
+// withoutCORSOnInternalRoutes serves every request with the CORS handler c in front of h, except for the ones whose
+// path is the internal routes prefix or lies under it. Those go straight to h: they get no CORS headers, and a
+// preflight request for them is not answered by c, but reaches the router like any other request.
+func withoutCORSOnInternalRoutes(c *cors.Cors, h http.Handler) http.Handler {
+	withCORS := c.Handler(h)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The router does not clean the path, so //internal/... is not served, but match on the path with its leading
+		// slashes collapsed anyway: no spelling of an internal path gets CORS headers, however the router treats it.
+		path := "/" + strings.TrimLeft(r.URL.Path, "/")
+		if path == internalRoutesPrefix || strings.HasPrefix(path, internalRoutesPrefix+"/") {
+			h.ServeHTTP(w, r)
+			return
+		}
+		withCORS.ServeHTTP(w, r)
+	})
 }
