@@ -68,6 +68,14 @@ type (
 		ProjectID   string `mapstructure:"project"`
 		Namespace   string `mapstructure:"namespace"`
 		Credentials string `mapstructure:"credentials"`
+
+		// AuthMethod is "serviceAccountKey" (or empty, for destinations saved before workload identity
+		// federation) or "workloadIdentityFederation", which uses the WorkloadIdentity* fields instead of Credentials.
+		AuthMethod                           string `mapstructure:"authMethod"`
+		WorkloadIdentityProjectNumber        string `mapstructure:"workloadIdentityProjectNumber"`
+		WorkloadIdentityPoolID               string `mapstructure:"workloadIdentityPoolId"`
+		WorkloadIdentityProviderID           string `mapstructure:"workloadIdentityProviderId"`
+		WorkloadIdentityTargetServiceAccount string `mapstructure:"workloadIdentityTargetServiceAccount"`
 	}
 
 	IntegrationManager interface {
@@ -84,6 +92,8 @@ type (
 	}
 
 	streamWriterFactoryImpl struct {
+		conf                *config.Config
+		workspaceID         string
 		maxInflightRequests int
 		maxInflightBytes    int64
 	}

@@ -16,6 +16,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/rudderlabs/rudder-go-kit/googleutil"
+
 	bigqueryintegration "github.com/rudderlabs/rudder-server/warehouse/integrations/bigquery"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
@@ -134,26 +136,55 @@ func TestShouldAbort(t *testing.T) {
 	tokenError := func(body string) error {
 		return fmt.Errorf("fetching schema: %w", &url.Error{Op: "Post", Err: &auth.Error{Response: &http.Response{StatusCode: http.StatusBadRequest}, Body: []byte(body)}})
 	}
-	for _, tt := range []struct {
-		name  string
-		err   error
-		abort bool
-	}{
-		{"permission denied", status.Error(codes.PermissionDenied, "permission denied"), true},
-		{"unauthenticated", status.Error(codes.Unauthenticated, "unauthenticated"), true},
-		{"unavailable", status.Error(codes.Unavailable, "retryable"), false},
-		{"plain error", errors.New("plain error"), false},
-		{"token invalid grant", tokenError(`{"error":"invalid_grant","error_description":"Invalid grant: account not found"}`), true},
-		{"token server error", tokenError(`{"error":"server_error"}`), false},
-		{"token non-JSON body", tokenError(`<html>503</html>`), false},
-		{"malformed private key", fmt.Errorf("fetching schema: %w", &url.Error{Op: "Post", Err: malformedKeyError(t)}), true},
-		{"incompatible credentials", fmt.Errorf("setting up bigquery manager: %w", fmt.Errorf("%w: %w", bigqueryintegration.ErrIncompatibleCredentials, errors.New("unsupported credential type"))), true},
-		{"event value naming credential errors", errors.Join(fmt.Errorf(`parsing datetime string "incompatible credentials: failed to parse private key"`), status.Error(codes.Unavailable, "retryable")), false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.abort, shouldAbort(tt.err))
-		})
-	}
+	// credentialFetchError is how gRPC reports a client-side token fetch failure, wrapped as the stream writer does.
+	credentialFetchError := fmt.Errorf("appending rows: %w", status.Error(codes.Unauthenticated, "transport: per-RPC creds failed due to error: oauth2/google: status code 403: rejected by the attribute condition"))
+
+	t.Run("service account key", func(t *testing.T) {
+		for _, authMethod := range []string{"", "serviceAccountKey"} {
+			for _, tt := range []struct {
+				name  string
+				err   error
+				abort bool
+			}{
+				{"permission denied", status.Error(codes.PermissionDenied, "permission denied"), true},
+				{"unauthenticated", status.Error(codes.Unauthenticated, "unauthenticated"), true},
+				{"credential fetch failed", credentialFetchError, true},
+				{"failed precondition", status.Error(codes.FailedPrecondition, "failed precondition"), true},
+				{"unavailable", status.Error(codes.Unavailable, "retryable"), false},
+				{"plain error", errors.New("plain error"), false},
+				{"token invalid grant", tokenError(`{"error":"invalid_grant","error_description":"Invalid grant: account not found"}`), true},
+				{"token server error", tokenError(`{"error":"server_error"}`), false},
+				{"token non-JSON body", tokenError(`<html>503</html>`), false},
+				{"malformed private key", fmt.Errorf("fetching schema: %w", &url.Error{Op: "Post", Err: malformedKeyError(t)}), true},
+				{"incompatible credentials", fmt.Errorf("setting up bigquery manager: %w", fmt.Errorf("%w: %w", bigqueryintegration.ErrIncompatibleCredentials, errors.New("unsupported credential type"))), true},
+				{"event value naming credential errors", errors.Join(fmt.Errorf(`parsing datetime string "incompatible credentials: failed to parse private key"`), status.Error(codes.Unavailable, "retryable")), false},
+			} {
+				t.Run(authMethod+"/"+tt.name, func(t *testing.T) {
+					require.Equal(t, tt.abort, shouldAbort(authMethod, tt.err))
+				})
+			}
+		}
+	})
+
+	t.Run("workload identity federation", func(t *testing.T) {
+		for _, tt := range []struct {
+			name  string
+			err   error
+			abort bool
+		}{
+			{"credential fetch failed", credentialFetchError, false},
+			{"token invalid grant", tokenError(`{"error":"invalid_grant"}`), false},
+			{"missing federation field", errors.New("workload identity federation: pool id is required"), false},
+			{"unauthenticated by BigQuery", status.Error(codes.Unauthenticated, "request had invalid authentication credentials"), false},
+			{"permission denied", status.Error(codes.PermissionDenied, "permission denied"), true},
+			{"failed precondition", status.Error(codes.FailedPrecondition, "failed precondition"), true},
+			{"unavailable", status.Error(codes.Unavailable, "retryable"), false},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				require.Equal(t, tt.abort, shouldAbort(googleutil.AuthMethodWorkloadIdentityFederation, tt.err))
+			})
+		}
+	})
 }
 
 // malformedKeyError returns the auth library's own error for an unparseable
