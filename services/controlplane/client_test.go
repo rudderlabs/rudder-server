@@ -87,8 +87,9 @@ func TestDestinationHistory(t *testing.T) {
 	require.NoError(t, err)
 
 	expectedDestination := backendconfig.DestinationT{
-		ID:   "2ENkYVMMUInzUGYp32R6dVghgvj",
-		Name: "webhook.site",
+		ID:         "2ENkYVMMUInzUGYp32R6dVghgvj",
+		OriginalID: "29Z8hE8dc7KpqhnOg8DS1ngSk7T",
+		Name:       "webhook.site",
 		DestinationDefinition: backendconfig.DestinationDefinitionT{
 			ID:          "1aIXpUrvpGno4gEuF2GvI3O9dOe",
 			Name:        "WEBHOOK",
@@ -274,10 +275,10 @@ func TestRetriesTimeout(t *testing.T) {
 				t.Parallel()
 
 				const maxRetries = 2
-				var count int64
+				var count atomic.Int64
 
 				s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					atomic.AddInt64(&count, 1)
+					count.Add(1)
 					w.WriteHeader(http.StatusInternalServerError)
 				}))
 				defer s.Close()
@@ -290,17 +291,17 @@ func TestRetriesTimeout(t *testing.T) {
 				err := m.fn(c)
 				require.EqualError(t, err, "unexpected status code 500: ")
 
-				require.Equalf(t, int64(maxRetries+1), atomic.LoadInt64(&count), "retry %d times", maxRetries)
+				require.Equalf(t, int64(maxRetries+1), count.Load(), "retry %d times", maxRetries)
 			})
 
 			t.Run("unexpected non-retriable status", func(t *testing.T) {
 				t.Parallel()
 
 				const maxRetries = 2
-				var count int64
+				var count atomic.Int64
 
 				s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					atomic.AddInt64(&count, 1)
+					count.Add(1)
 					w.WriteHeader(http.StatusBadRequest)
 				}))
 				defer s.Close()
@@ -313,7 +314,7 @@ func TestRetriesTimeout(t *testing.T) {
 				err := m.fn(c)
 				require.EqualError(t, err, "non retriable: unexpected status code 400: ")
 
-				require.Equalf(t, int64(1), atomic.LoadInt64(&count), "retry %d times", maxRetries)
+				require.Equalf(t, int64(1), count.Load(), "retry %d times", maxRetries)
 			})
 
 			t.Run("timeout", func(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,7 +23,6 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/bytesize"
-	"github.com/rudderlabs/rudder-go-kit/cachettl"
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/filemanager"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -134,6 +134,7 @@ type Handle struct {
 	backgroundCancel           context.CancelFunc
 	statsFactory               stats.Stats
 	stats                      processorStats
+	maxSrcToDestFanout         atomic.Int64
 	payloadLimit               config.ValueLoader[int64]
 	jobsDBCommandTimeout       config.ValueLoader[time.Duration]
 	jobdDBQueryRequestTimeout  config.ValueLoader[time.Duration]
@@ -142,7 +143,8 @@ type Handle struct {
 	fileuploader               fileuploader.Provider
 	utSamplingFileManager      filemanager.FileManager
 	storeSamplingFileManager   filemanager.FileManager
-	mirrorFilteredCache        *cachettl.Cache[string, bool]
+	destinationIsolationMu     sync.RWMutex
+	destinationIsolationCache  map[string]bool
 	rsourcesService            rsources.JobService
 	transformerFeaturesService transformerFeaturesService.FeaturesService
 	destDebugger               destinationdebugger.DestinationDebugger
@@ -150,6 +152,7 @@ type Handle struct {
 	isolationStrategy          isolation.Strategy
 	limiter                    struct {
 		read         kitsync.Limiter
+		pread        kitsync.Limiter // proc pool read (getProcJobs), independent of gw pool read
 		preprocess   kitsync.Limiter
 		srcHydration kitsync.Limiter
 		pretransform kitsync.Limiter
@@ -185,21 +188,28 @@ type Handle struct {
 		GWCustomVal                               string
 		asyncInit                                 *misc.AsyncInit
 		eventSchemaV2Enabled                      bool
+		eventSchemaV2SourceEnabledMu              sync.RWMutex
+		eventSchemaV2SourceEnabled                map[string]config.ValueLoader[bool] // sourceID -> EventSchemas2.<sourceID>.enabled
 		archivalEnabled                           config.ValueLoader[bool]
 		eventAuditEnabled                         map[string]bool
 		credentialsMap                            map[string][]types.Credential
 		nonEventStreamSources                     map[string]bool
 		sourceIdCategoryMap                       map[string]string
 		enableConcurrentStore                     config.ValueLoader[bool]
+		orderedBatchStoreDestTypes                config.ValueLoader[[]string]
 		userTransformationMirroringSanitySampling config.ValueLoader[float64]
 		userTransformationMirroringFireAndForget  config.ValueLoader[bool]
 		userTransformMirrorURL                    string
-		pythonTransformMirrorURL                  string
-		mirrorFilterCacheTTL                      time.Duration
-		pythonTransformConfig                     transformerutils.PythonTransformConfig
 		userTransformationMirroringBlockedIDs     config.ValueLoader[[]string]
 		storeSamplerEnabled                       config.ValueLoader[bool]
-		archiveInPreProcess                       bool
+		forkRsourcesTrackedJobs                   bool
+		reportingSourceOutMetricsEnabled          config.ValueLoader[bool]
+		reportingUTPassThroughMetricsEnabled      config.ValueLoader[bool]
+		reportingDTPassThroughMetricsEnabled      config.ValueLoader[bool]
+		reportingDTDiffMetricsEnabled             config.ValueLoader[bool]
+		reportingEventFilterReasonEnabled         config.ValueLoader[bool]
+
+		dropEventsForDisabledDestAtProcRebuild config.ValueLoader[bool]
 	}
 
 	drainConfig struct {
@@ -219,29 +229,30 @@ type Handle struct {
 }
 type processorStats struct {
 	statGatewayDBR                func(partition string) stats.Measurement
-	statGatewayDBW                func(partition string) stats.Measurement
+	statGatewayDBW                func(partition, pipeline string) stats.Measurement
 	statDBR                       func(partition string) stats.Measurement
-	statDBW                       func(partition string) stats.Measurement
+	statDBW                       func(partition, pipeline string) stats.Measurement
 	validateEventsTime            func(partition string) stats.Measurement // TODO: stop using it in dashboards and delete
 	statNumRequests               func(partition string) stats.Measurement
 	statNumEvents                 func(partition string) stats.Measurement
-	statDBWriteRouterPayloadBytes func(partition string) stats.Measurement // TODO: stop using it in dashboards and delete
-	statDBWriteBatchPayloadBytes  func(partition string) stats.Measurement // TODO: stop using it in dashboards and delete
-	statDestNumOutputEvents       func(partition string) stats.Measurement
-	statBatchDestNumOutputEvents  func(partition string) stats.Measurement
+	statDBWriteRouterPayloadBytes func(partition, pipeline string) stats.Measurement // TODO: stop using it in dashboards and delete
+	statDBWriteBatchPayloadBytes  func(partition, pipeline string) stats.Measurement // TODO: stop using it in dashboards and delete
+	statDestNumOutputEvents       func(partition, pipeline string) stats.Measurement
+	statBatchDestNumOutputEvents  func(partition, pipeline string) stats.Measurement
 	trackedUsersReportGeneration  func(partition string) stats.Measurement // TODO: stop using it in dashboards and delete
+	statSrcToDestFanout           stats.Histogram
+	statMaxSrcToDestFanout        stats.Gauge
 
 	statReadStageCount         func(partition string) stats.Measurement
 	statPretransformStageCount func(partition string) stats.Measurement
 	statPreprocessStageCount   func(partition string) stats.Measurement
 	statSrcHydrationStageCount func(partition string) stats.Measurement
-	statUtransformStageCount   func(partition string) stats.Measurement
-	statDtransformStageCount   func(partition string) stats.Measurement
-	statStoreStageCount        func(partition string) stats.Measurement
+	statUtransformStageCount   func(partition, pipeline string) stats.Measurement
+	statDtransformStageCount   func(partition, pipeline string) stats.Measurement
+	statStoreStageCount        func(partition, pipeline string) stats.Measurement
 
 	utMirroringEqualResponses            func(partition, transformationID string) stats.Measurement
 	utMirroringDifferentResponses        func(partition, transformationID string) stats.Measurement
-	utMirroringFilteredResponses         func(partition, transformationID string) stats.Measurement
 	utMirroringBlockedByTransformationID func(partition, transformationID string) stats.Measurement
 	utMirroringDatetimeForgivenResponses func(partition, transformationID string) stats.Measurement
 }
@@ -476,8 +487,6 @@ func (proc *Handle) Setup(
 		proc.logger.Errorn("failed to create store sampling file manager", obskit.Error(err))
 	}
 
-	proc.mirrorFilteredCache = cachettl.New[string, bool](cachettl.WithNoRefreshTTL)
-
 	if proc.adaptiveLimit == nil {
 		proc.adaptiveLimit = func(limit int64) int64 { return limit }
 	}
@@ -494,9 +503,10 @@ func (proc *Handle) Setup(
 			"partition": partition,
 		})
 	}
-	proc.stats.statGatewayDBW = func(partition string) stats.Measurement {
+	proc.stats.statGatewayDBW = func(partition, pipeline string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("processor_gateway_db_write", stats.CountType, stats.Tags{
 			"partition": partition,
+			"pipeline":  pipeline,
 		})
 	}
 	proc.stats.statDBR = func(partition string) stats.Measurement {
@@ -504,9 +514,10 @@ func (proc *Handle) Setup(
 			"partition": partition,
 		})
 	}
-	proc.stats.statDBW = func(partition string) stats.Measurement {
+	proc.stats.statDBW = func(partition, pipeline string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("processor_gateway_db_write_time", stats.TimerType, stats.Tags{
 			"partition": partition,
+			"pipeline":  pipeline,
 		})
 	}
 	proc.stats.validateEventsTime = func(partition string) stats.Measurement {
@@ -524,28 +535,32 @@ func (proc *Handle) Setup(
 			"partition": partition,
 		})
 	}
-	proc.stats.statDBWriteRouterPayloadBytes = func(partition string) stats.Measurement {
+	proc.stats.statDBWriteRouterPayloadBytes = func(partition, pipeline string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("processor_db_write_payload_bytes", stats.HistogramType, stats.Tags{
 			"module":    "router",
 			"partition": partition,
+			"pipeline":  pipeline,
 		})
 	}
-	proc.stats.statDBWriteBatchPayloadBytes = func(partition string) stats.Measurement {
+	proc.stats.statDBWriteBatchPayloadBytes = func(partition, pipeline string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("processor_db_write_payload_bytes", stats.HistogramType, stats.Tags{
 			"module":    "batch_router",
 			"partition": partition,
+			"pipeline":  pipeline,
 		})
 	}
-	proc.stats.statDestNumOutputEvents = func(partition string) stats.Measurement {
+	proc.stats.statDestNumOutputEvents = func(partition, pipeline string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("processor_num_output_events", stats.CountType, stats.Tags{
 			"module":    "router",
 			"partition": partition,
+			"pipeline":  pipeline,
 		})
 	}
-	proc.stats.statBatchDestNumOutputEvents = func(partition string) stats.Measurement {
+	proc.stats.statBatchDestNumOutputEvents = func(partition, pipeline string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("processor_num_output_events", stats.CountType, stats.Tags{
 			"module":    "batch_router",
 			"partition": partition,
+			"pipeline":  pipeline,
 		})
 	}
 	proc.stats.trackedUsersReportGeneration = func(partition string) stats.Measurement {
@@ -553,6 +568,9 @@ func (proc *Handle) Setup(
 			"partition": partition,
 		})
 	}
+	proc.stats.statMaxSrcToDestFanout = proc.statsFactory.NewStat("processor_max_source_to_destination_fanout", stats.GaugeType)
+	proc.stats.statMaxSrcToDestFanout.Gauge(0)
+	proc.stats.statSrcToDestFanout = proc.statsFactory.NewStat("processor_source_to_destination_fanout", stats.HistogramType)
 	proc.stats.statReadStageCount = func(partition string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("proc_read_jobs", stats.CountType, stats.Tags{
 			"partition": partition,
@@ -573,19 +591,22 @@ func (proc *Handle) Setup(
 			"partition": partition,
 		})
 	}
-	proc.stats.statUtransformStageCount = func(partition string) stats.Measurement {
+	proc.stats.statUtransformStageCount = func(partition, pipeline string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("proc_utransform_jobs", stats.CountType, stats.Tags{
 			"partition": partition,
+			"pipeline":  pipeline,
 		})
 	}
-	proc.stats.statDtransformStageCount = func(partition string) stats.Measurement {
+	proc.stats.statDtransformStageCount = func(partition, pipeline string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("proc_dtransform_jobs", stats.CountType, stats.Tags{
 			"partition": partition,
+			"pipeline":  pipeline,
 		})
 	}
-	proc.stats.statStoreStageCount = func(partition string) stats.Measurement {
+	proc.stats.statStoreStageCount = func(partition, pipeline string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("proc_store_jobs", stats.CountType, stats.Tags{
 			"partition": partition,
+			"pipeline":  pipeline,
 		})
 	}
 	proc.stats.utMirroringEqualResponses = func(partition, transformationID string) stats.Measurement {
@@ -598,12 +619,6 @@ func (proc *Handle) Setup(
 	proc.stats.utMirroringDifferentResponses = func(partition, transformationID string) stats.Measurement {
 		return proc.statsFactory.NewTaggedStat("processor_ut_mirroring_responses_count", stats.CountType, stats.Tags{
 			"equal":            "false",
-			"partition":        partition,
-			"transformationId": transformationID,
-		})
-	}
-	proc.stats.utMirroringFilteredResponses = func(partition, transformationID string) stats.Measurement {
-		return proc.statsFactory.NewTaggedStat("processor_ut_mirroring_filtered_count", stats.CountType, stats.Tags{
 			"partition":        partition,
 			"transformationId": transformationID,
 		})
@@ -623,7 +638,7 @@ func (proc *Handle) Setup(
 
 	if proc.config.enableDedup {
 		var err error
-		proc.dedup, err = dedup.New(proc.conf, proc.statsFactory, proc.logger)
+		proc.dedup, err = dedup.New(ctx, proc.conf, proc.statsFactory, proc.logger)
 		if err != nil {
 			return err
 		}
@@ -650,7 +665,10 @@ func (proc *Handle) Setup(
 			case <-ctx.Done():
 				return nil
 			case <-time.After(15 * time.Second):
-				proc.stats.statGatewayDBW("").Count(0)
+				proc.stats.statGatewayDBW("", pipelineTypeGw).Count(0)
+				if proc.procDB != nil {
+					proc.stats.statGatewayDBW("", pipelineTypeProc).Count(0)
+				}
 			}
 		}
 	}))
@@ -682,6 +700,10 @@ func (proc *Handle) Start(ctx context.Context) error {
 		proc.conf.GetReloadableIntVar(50, 1, "Processor.Limiter.read.limit"),
 		s,
 		kitsync.WithLimiterDynamicPeriod(config.GetDurationVar(1, time.Second, "Processor.Limiter.read.dynamicPeriod")))
+	proc.limiter.pread = kitsync.NewReloadableLimiter(ctx, &limiterGroup, "proc_pread",
+		proc.conf.GetReloadableIntVar(50, 1, "Processor.Limiter.pread.limit"),
+		s,
+		kitsync.WithLimiterDynamicPeriod(config.GetDurationVar(1, time.Second, "Processor.Limiter.pread.dynamicPeriod")))
 	proc.limiter.preprocess = kitsync.NewReloadableLimiter(ctx, &limiterGroup, "proc_preprocess",
 		proc.conf.GetReloadableIntVar(50, 1, "Processor.Limiter.preprocess.limit"),
 		s,
@@ -706,14 +728,15 @@ func (proc *Handle) Start(ctx context.Context) error {
 		proc.conf.GetReloadableIntVar(50, 1, "Processor.Limiter.store.limit"),
 		s,
 		kitsync.WithLimiterDynamicPeriod(config.GetDurationVar(1, time.Second, "Processor.Limiter.store.dynamicPeriod")))
+
 	g.Go(func() error {
 		limiterGroup.Wait()
 		return nil
 	})
 
-	// pinger loop
+	// gw consumer loop
 	g.Go(crash.Wrapper(func() error {
-		proc.logger.Infon("Starting pinger loop")
+		proc.logger.Infon("Starting gw consumer loop")
 		proc.backendConfig.WaitForConfig(ctx)
 		proc.logger.Infon("Backend config received")
 
@@ -739,7 +762,7 @@ func (proc *Handle) Start(ctx context.Context) error {
 
 		h := &workerHandleAdapter{proc}
 		pool := workerpool.New(ctx, func(partition string) workerpool.Worker {
-			return newPartitionWorker(partition, h, proc.statsFactory.NewTracer("partitionWorker"), proc.statsFactory)
+			return newGwPartitionWorker(partition, h, proc.statsFactory.NewTracer("gwPartitionWorker"), proc.statsFactory)
 		}, proc.logger)
 		defer pool.Shutdown()
 		for {
@@ -752,6 +775,11 @@ func (proc *Handle) Start(ctx context.Context) error {
 				pool.PingWorker(partition)
 			}
 		}
+	}))
+
+	// proc consumer loop — no-op unless procDB is configured
+	g.Go(crash.Wrapper(func() error {
+		return proc.startProcConsumer(ctx)
 	}))
 
 	return g.Wait()
@@ -807,8 +835,7 @@ func (proc *Handle) loadConfig() {
 	proc.config.transformTimesPQLength = proc.conf.GetIntVar(5, 1, "Processor.transformTimesPQLength")
 	// GWCustomVal is used as a key in the jobsDB customval column
 	proc.config.GWCustomVal = proc.conf.GetStringVar("GW", "Gateway.CustomVal")
-	proc.config.archiveInPreProcess = proc.conf.GetBoolVar(false, "Processor.archiveInPreProcess")
-	proc.config.pythonTransformConfig = transformerutils.LoadPythonTransformConfig(proc.conf)
+	proc.config.forkRsourcesTrackedJobs = proc.conf.GetBoolVar(false, "Processor.DestinationIsolation.forkRsourcesTrackedJobs")
 	proc.loadReloadableConfig(defaultPayloadLimit, defaultMaxEventsToProcess)
 }
 
@@ -823,14 +850,22 @@ func (proc *Handle) loadReloadableConfig(defaultPayloadLimit int64, defaultMaxEv
 	// Capture event name as a tag in event level stats
 	proc.config.captureEventNameStats = proc.conf.GetReloadableBoolVar(false, "Processor.Stats.captureEventName")
 	proc.config.enableConcurrentStore = proc.conf.GetReloadableBoolVar(false, "Processor.enableConcurrentStore")
+	// Destination types that use job IDs as offsets and need stores for the same destination to commit in order; empty turns it off
+	proc.config.orderedBatchStoreDestTypes = proc.conf.GetReloadableStringSliceVar([]string{"SNOWPIPE_STREAMING"}, "Processor.orderedBatchStore.destinationTypes")
 	// UserTransformation mirroring settings
 	proc.config.userTransformationMirroringSanitySampling = proc.conf.GetReloadableFloat64Var(0, "Processor.userTransformationMirroring.sanitySampling")
 	proc.config.userTransformationMirroringFireAndForget = proc.conf.GetReloadableBoolVar(false, "Processor.userTransformationMirroring.fireAndForget")
 	proc.config.userTransformMirrorURL = proc.conf.GetStringVar("", "USER_TRANSFORM_MIRROR_URL")
-	proc.config.pythonTransformMirrorURL = proc.conf.GetStringVar("", "PYTHON_TRANSFORM_MIRROR_URL")
-	proc.config.mirrorFilterCacheTTL = proc.conf.GetDurationVar(3, time.Hour, "Processor.userTransformationMirroring.filterCacheTTL")
 	proc.config.userTransformationMirroringBlockedIDs = proc.conf.GetReloadableStringSliceVar(nil, "Processor.userTransformationMirroring.blockedTransformationIDs")
 	proc.config.storeSamplerEnabled = proc.conf.GetReloadableBoolVar(false, "Processor.storeSamplerEnabled")
+	proc.config.reportingSourceOutMetricsEnabled = proc.conf.GetReloadableBoolVar(false, "Reporting.sourceOutMetrics.enabled")
+	proc.config.reportingUTPassThroughMetricsEnabled = proc.conf.GetReloadableBoolVar(false, "Reporting.userTransformerPassThroughMetrics.enabled")
+	proc.config.reportingDTPassThroughMetricsEnabled = proc.conf.GetReloadableBoolVar(false, "Reporting.destTransformerPassThroughMetrics.enabled")
+	proc.config.reportingDTDiffMetricsEnabled = proc.conf.GetReloadableBoolVar(false, "Reporting.destTransformerDiffMetrics.enabled")
+	proc.config.reportingEventFilterReasonEnabled = proc.conf.GetReloadableBoolVar(false, "Reporting.eventFilterReasonMetrics.enabled")
+	// Opt-in early drop at the proc rebuild stage for destinations disabled since fan-out;
+	// by default such events keep flowing so the router/batchrouter aborts them with reporting.
+	proc.config.dropEventsForDisabledDestAtProcRebuild = proc.conf.GetReloadableBoolVar(false, "Processor.DestinationIsolation.dropEventsForDisabledDestAtProcRebuild")
 }
 
 type connection struct {
@@ -954,30 +989,33 @@ func (proc *Handle) getSourceCategoriesBySourceID() map[string]string {
 	return proc.config.sourceIdCategoryMap
 }
 
-func (proc *Handle) getEnabledDestinations(sourceId, destinationName string) []backendconfig.DestinationT {
-	proc.config.configSubscriberLock.RLock()
-	defer proc.config.configSubscriberLock.RUnlock()
-	var enabledDests []backendconfig.DestinationT
-	for i := range proc.config.sourceIdDestinationMap[sourceId] {
-		dest := &proc.config.sourceIdDestinationMap[sourceId][i]
-		if destinationName == dest.DestinationDefinition.Name && dest.Enabled {
-			enabledDests = append(enabledDests, *dest)
-		}
-	}
-	return enabledDests
+// sourceDestinations is a snapshot of a source's enabled destinations, taken once per source
+// so that per-event classification doesn't re-scan the config under lock for every event.
+type sourceDestinations struct {
+	// destTypes maps DestinationDefinition.DisplayName -> definition, the shape
+	// integrations.FilterClientIntegrations consumes.
+	destTypes map[string]backendconfig.DestinationDefinitionT
+	// byTypeName maps DestinationDefinition.Name -> enabled destinations, preserving
+	// backend-config order within each type.
+	byTypeName map[string][]backendconfig.DestinationT
 }
 
-func (proc *Handle) getBackendEnabledDestinationTypes(sourceId string) map[string]backendconfig.DestinationDefinitionT {
+func (proc *Handle) getSourceDestinations(sourceId string) sourceDestinations {
 	proc.config.configSubscriberLock.RLock()
 	defer proc.config.configSubscriberLock.RUnlock()
-	enabledDestinationTypes := make(map[string]backendconfig.DestinationDefinitionT)
-	for i := range proc.config.sourceIdDestinationMap[sourceId] {
-		destination := &proc.config.sourceIdDestinationMap[sourceId][i]
-		if destination.Enabled {
-			enabledDestinationTypes[destination.DestinationDefinition.DisplayName] = destination.DestinationDefinition
-		}
+	srcDests := sourceDestinations{
+		destTypes:  make(map[string]backendconfig.DestinationDefinitionT),
+		byTypeName: make(map[string][]backendconfig.DestinationT),
 	}
-	return enabledDestinationTypes
+	for i := range proc.config.sourceIdDestinationMap[sourceId] {
+		dest := &proc.config.sourceIdDestinationMap[sourceId][i]
+		if !dest.Enabled {
+			continue
+		}
+		srcDests.destTypes[dest.DestinationDefinition.DisplayName] = dest.DestinationDefinition
+		srcDests.byTypeName[dest.DestinationDefinition.Name] = append(srcDests.byTypeName[dest.DestinationDefinition.Name], *dest)
+	}
+	return srcDests
 }
 
 // stripActivationMetadata removes the context.activation fields that MAR metering
@@ -1132,7 +1170,7 @@ func (proc *Handle) getTransformerEvents(
 	eventsByMessageID map[string]types.SingularEventWithReceivedAt,
 	destination *backendconfig.DestinationT,
 	connection backendconfig.Connection,
-	inPU, pu string,
+	pu string,
 ) (
 	[]types.TransformerEvent,
 	[]*reportingtypes.PUReportedMetric,
@@ -1234,7 +1272,7 @@ func (proc *Handle) getTransformerEvents(
 			for _, sd := range statusDetailsMap[k] {
 				m := &reportingtypes.PUReportedMetric{
 					ConnectionDetails: *cd,
-					PUDetails:         *reportingtypes.CreatePUDetails(inPU, pu, false, false),
+					PUDetails:         *reportingtypes.CreatePUDetails(pu, false, false),
 					StatusDetail:      sd,
 				}
 				successMetrics = append(successMetrics, m)
@@ -1394,12 +1432,18 @@ func (proc *Handle) updateMetricMaps(
 	sd.ViolationCount += int64(veCount)
 }
 
+// responseStatusCode reports a response under its own status code.
+func responseStatusCode(r types.TransformerResponse) int { return r.StatusCode }
+
+// getNonSuccessfulMetrics builds the failed and filtered metrics of a response.
+// filteredReportStatusCode sets the status code of the report rows built for filtered responses.
 func (proc *Handle) getNonSuccessfulMetrics(
 	response types.Response,
 	inputEvents []types.TransformerEvent,
 	commonMetaData *types.Metadata,
 	eventsByMessageID map[string]types.SingularEventWithReceivedAt,
-	inPU, pu string,
+	pu string,
+	filteredReportStatusCode func(types.TransformerResponse) int,
 ) *NonSuccessfulTransformationMetrics {
 	m := &NonSuccessfulTransformationMetrics{}
 
@@ -1422,8 +1466,9 @@ func (proc *Handle) getNonSuccessfulMetrics(
 		commonMetaData,
 		eventsByMessageID,
 		metadataByMessageID,
-		inPU,
 		pu,
+		procFilteredCountStat,
+		filteredReportStatusCode,
 	)
 
 	m.failedJobs, m.failedMetrics, m.failedCountMap = proc.getTransformationMetrics(
@@ -1432,8 +1477,9 @@ func (proc *Handle) getNonSuccessfulMetrics(
 		commonMetaData,
 		eventsByMessageID,
 		metadataByMessageID,
-		inPU,
 		pu,
+		procErrorCountsStat,
+		responseStatusCode,
 	)
 
 	return m
@@ -1469,17 +1515,15 @@ func (proc *Handle) getTransformationMetrics(
 	commonMetaData *types.Metadata,
 	eventsByMessageID map[string]types.SingularEventWithReceivedAt,
 	metadataByMessageID map[string]*types.Metadata,
-	inPU, pu string,
+	pu string,
+	statFunc func(destType, pu, statusCode string),
+	reportStatusCode func(types.TransformerResponse) int,
 ) ([]procErrorJob, []*reportingtypes.PUReportedMetric, map[string]int64) {
 	metrics := make([]*reportingtypes.PUReportedMetric, 0)
 	connectionDetailsMap := make(map[string]*reportingtypes.ConnectionDetails)
 	statusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
 	countMap := make(map[string]int64)
 	var jobs []procErrorJob
-	statFunc := procErrorCountsStat
-	if state == jobsdb.Filtered.State {
-		statFunc = procFilteredCountStat
-	}
 	for i := range transformerResponses {
 		failedEvent := &transformerResponses[i]
 		messages := lo.Map(
@@ -1495,6 +1539,8 @@ func (proc *Handle) getTransformationMetrics(
 			if metadata, ok := metadataByMessageID[messageID]; ok {
 				failedEventWithMetadata.Metadata = *metadata
 			}
+			// the report row, and its key, carry the reported status code; jobs and stats keep the response's own
+			failedEventWithMetadata.StatusCode = reportStatusCode(*failedEvent)
 
 			proc.updateMetricMaps(
 				nil,
@@ -1570,7 +1616,7 @@ func (proc *Handle) getTransformationMetrics(
 			for _, sd := range statusDetailsMap[k] {
 				m := &reportingtypes.PUReportedMetric{
 					ConnectionDetails: *cd,
-					PUDetails:         *reportingtypes.CreatePUDetails(inPU, pu, false, false),
+					PUDetails:         *reportingtypes.CreatePUDetails(pu, false, false),
 					StatusDetail:      sd,
 				}
 				metrics = append(metrics, m)
@@ -1630,7 +1676,7 @@ func (proc *Handle) updateSourceEventStatsDetailed(event types.SingularEventT, s
 }
 
 func getDiffMetrics(
-	inPU, pu string,
+	pu string,
 	inCountMetadataMap map[string]MetricMetadata,
 	successCountMetadataMap map[string]MetricMetadata,
 	inCountMap, successCountMap, failedCountMap, filteredCountMap map[string]int64,
@@ -1648,24 +1694,19 @@ func getDiffMetrics(
 		}
 
 		metric := &reportingtypes.PUReportedMetric{
-			ConnectionDetails: reportingtypes.ConnectionDetails{
-				SourceID:                metadata.sourceID,
-				DestinationID:           metadata.destinationID,
-				SourceTaskRunID:         metadata.sourceTaskRunID,
-				SourceJobID:             metadata.sourceJobID,
-				SourceJobRunID:          metadata.sourceJobRunID,
-				SourceDefinitionID:      metadata.sourceDefinitionID,
-				DestinationDefinitionID: metadata.destinationDefinitionID,
-				SourceCategory:          metadata.sourceCategory,
-				TransformationID:        metadata.transformationID,
-				TransformationVersionID: metadata.transformationVersionID,
-				TrackingPlanID:          metadata.trackingPlanID,
-				TrackingPlanVersion:     metadata.trackingPlanVersion,
-			},
-			PUDetails: reportingtypes.PUDetails{
-				InPU: inPU,
-				PU:   pu,
-			},
+			SourceID:                metadata.sourceID,
+			DestinationID:           metadata.destinationID,
+			SourceTaskRunID:         metadata.sourceTaskRunID,
+			SourceJobID:             metadata.sourceJobID,
+			SourceJobRunID:          metadata.sourceJobRunID,
+			SourceDefinitionID:      metadata.sourceDefinitionID,
+			DestinationDefinitionID: metadata.destinationDefinitionID,
+			SourceCategory:          metadata.sourceCategory,
+			TransformationID:        metadata.transformationID,
+			TransformationVersionID: metadata.transformationVersionID,
+			TrackingPlanID:          metadata.trackingPlanID,
+			TrackingPlanVersion:     metadata.trackingPlanVersion,
+			PU:                      pu,
 			StatusDetail: &reportingtypes.StatusDetail{
 				Status:      reportingtypes.DiffStatus,
 				Count:       count,
@@ -1729,26 +1770,20 @@ func (proc *Handle) eventAuditEnabled(workspaceID string) bool {
 }
 
 type preTransformationMessage struct {
-	partition                     string
-	subJobs                       subJob
-	eventSchemaJobsBySourceId     map[SourceIDT][]*jobsdb.JobT
-	archivalJobs                  []*jobsdb.JobT
-	connectionDetailsMap          map[string]*reportingtypes.ConnectionDetails
-	statusDetailsMap              map[string]map[string]*reportingtypes.StatusDetail
-	enricherStatusDetailsMap      map[string]map[string]*reportingtypes.StatusDetail
-	botManagementStatusDetailsMap map[string]map[string]*reportingtypes.StatusDetail
-	eventBlockingStatusDetailsMap map[string]map[string]*reportingtypes.StatusDetail
-	destFilterStatusDetailMap     map[string]map[string]*reportingtypes.StatusDetail
-	reportMetrics                 []*reportingtypes.PUReportedMetric
-	totalEvents                   int
-	groupedEventsBySourceId       map[SourceIDT][]types.TransformerEvent
-	eventsByMessageID             map[string]types.SingularEventWithReceivedAt
-	jobIDToSpecificDestMapOnly    map[int64]string
-	statusList                    []*jobsdb.JobStatusT
-	jobList                       []*jobsdb.JobT
-	sourceDupStats                map[dupStatKey]int
-	dedupKeys                     map[string]struct{}
-	srcHydrationEnabledMap        map[SourceIDT]bool
+	partition                  string
+	subJobs                    subJob
+	eventSchemaJobsBySourceId  map[SourceIDT][]*jobsdb.JobT
+	archivalJobs               []*jobsdb.JobT
+	reportMetrics              []*reportingtypes.PUReportedMetric
+	totalEvents                int
+	groupedEventsBySourceId    map[SourceIDT][]types.TransformerEvent
+	eventsByMessageID          map[string]types.SingularEventWithReceivedAt
+	jobIDToSpecificDestMapOnly map[int64]string
+	statusList                 []*jobsdb.JobStatusT
+	nonDroppedJobs             []*jobsdb.JobT
+	sourceDupStats             map[dupStatKey]int
+	dedupKeys                  map[string]struct{}
+	srcHydrationEnabledMap     map[SourceIDT]bool
 }
 
 func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time.Duration) (*srcHydrationMessage, error) {
@@ -1792,10 +1827,12 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 	reportMetrics := make([]*reportingtypes.PUReportedMetric, 0)
 	connectionDetailsMap := make(map[string]*reportingtypes.ConnectionDetails)
 	statusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
-	destFilterStatusDetailMap := make(map[string]map[string]*reportingtypes.StatusDetail)
 	enricherStatusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
 	botManagementStatusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
 	eventBlockingStatusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
+	userSuppressionStatusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
+	dedupStatusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
+	gatewayIngestedStatusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
 	// map of jobID to destinationID: for messages that needs to be delivered to a specific destinations only
 	jobIDToSpecificDestMapOnly := make(map[int64]string)
 
@@ -1879,12 +1916,14 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 		requestIP := gatewayBatchEvent.RequestIP
 		receivedAt := gatewayBatchEvent.ReceivedAt
 
-		proc.statsFactory.NewSampledTaggedStat("processor.event_pickup_lag_seconds", stats.TimerType, stats.Tags{
-			"sourceId":    eventParams.SourceId,
-			"workspaceId": job.WorkspaceId,
-		}).Since(receivedAt)
-
 		source, err := proc.getSourceBySourceID(eventParams.SourceId)
+		// Replayed events keep their original receivedAt, so their lag says nothing about the pipeline.
+		if !source.IsReplaySource() {
+			proc.statsFactory.NewSampledTaggedStat("processor.event_pickup_lag_seconds", stats.TimerType, stats.Tags{
+				"sourceId":    eventParams.SourceId,
+				"workspaceId": job.WorkspaceId,
+			}).Since(receivedAt)
+		}
 		if err != nil {
 			if span != nil {
 				span.SetStatus(stats.SpanStatusError, "source not found for sourceId")
@@ -1961,6 +2000,7 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 			return nil, err
 		}
 	}
+	nonDroppedJobIDs := make(map[int64]struct{}, len(jobList))
 	for _, event := range jobsWithMetaData {
 		sourceId := event.eventParams.SourceId
 		if event.eventParams.DestinationID != "" {
@@ -1980,6 +2020,55 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 		// dummy event for metrics purposes only
 		reportingEvent := &types.TransformerResponse{}
 		reportingEvent.Metadata = *singularEventMetadata
+
+		// REPORTING - GATEWAY_INGESTED metrics - START
+		if proc.isReportingEnabled() {
+			reportingEvent.StatusCode = reportingtypes.SuccessEventCode
+
+			proc.updateMetricMaps(
+				nil,
+				nil,
+				connectionDetailsMap,
+				gatewayIngestedStatusDetailsMap,
+				reportingEvent,
+				jobsdb.Succeeded.State,
+				reportingtypes.GATEWAY_INGESTED,
+				func() json.RawMessage {
+					return nil
+				},
+				nil,
+			)
+			// reset status code to 0 because transformerEvent is reused for other metrics
+			reportingEvent.StatusCode = 0
+		}
+		// REPORTING - GATEWAY_INGESTED metrics - END
+
+		if event.eventParams.IsUserSuppressed {
+			// REPORTING - USER_SUPPRESSION metrics - START
+			if proc.isReportingEnabled() {
+				reportingEvent.StatusCode = reportingtypes.FilterEventCode
+
+				proc.updateMetricMaps(
+					nil,
+					nil,
+					connectionDetailsMap,
+					userSuppressionStatusDetailsMap,
+					reportingEvent,
+					jobsdb.Filtered.State,
+					reportingtypes.USER_SUPPRESSION,
+					func() json.RawMessage {
+						return nil
+					},
+					nil,
+				)
+				// reset status code to 0 because transformerEvent is reused for other metrics
+				reportingEvent.StatusCode = 0
+			}
+			// REPORTING - USER_SUPPRESSION metrics - END
+
+			proc.logger.Debugn("Dropping event because the user is suppressed")
+			continue
+		}
 
 		if event.eventParams.IsBot {
 			// REPORTING - BOT_MANAGEMENT metrics - START
@@ -2046,6 +2135,28 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 			if !allowedBatchKeys[event.dedupKey] {
 				proc.logger.Debugn("Dropping event with duplicate key %s", logger.NewStringField("key", event.dedupKey.Key))
 				sourceDupStats[dupStatKey{sourceID: event.eventParams.SourceId}] += 1
+
+				// REPORTING - DEDUP metrics - START
+				if proc.isReportingEnabled() {
+					reportingEvent.StatusCode = reportingtypes.FilterEventCode
+					proc.updateMetricMaps(
+						nil,
+						nil,
+						connectionDetailsMap,
+						dedupStatusDetailsMap,
+						reportingEvent,
+						jobsdb.Filtered.State,
+						reportingtypes.DEDUP,
+						func() json.RawMessage {
+							return nil
+						},
+						nil,
+					)
+					// reset status code to 0 because transformerEvent is reused for other metrics
+					reportingEvent.StatusCode = 0
+				}
+				// REPORTING - DEDUP metrics - END
+
 				continue
 			}
 			dedupKeys[event.dedupKey.Key] = struct{}{}
@@ -2060,6 +2171,7 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 
 		sourceIsTransient := proc.transientSources.Apply(sourceId)
 		if proc.config.eventSchemaV2Enabled && // schemas enabled
+			proc.eventSchemaV2EnabledForSource(sourceId) &&
 			proc.eventAuditEnabled(event.workspaceID) &&
 			// TODO: could use source.SourceDefinition.Category instead?
 			singularEventMetadata.SourceJobRunID == "" &&
@@ -2143,33 +2255,9 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 			}
 		}
 		// REPORTING - GATEWAY metrics - END
-		// Getting all the destinations which are enabled for this event.
-		// Event will be dropped if no valid destination is present
-		// if empty destinationID is passed in this fn all the destinations for the source are validated
-		// else only passed destinationID will be validated
-		if !proc.isDestinationAvailable(event.singularEvent, sourceId, event.eventParams.DestinationID) {
-			// REPORTING - DESTINATION_FILTER filtered metrics - START
-			if proc.isReportingEnabled() {
-				reportingEvent.StatusCode = reportingtypes.FilterEventCode
-				proc.updateMetricMaps(
-					nil,
-					nil,
-					connectionDetailsMap,
-					destFilterStatusDetailMap,
-					reportingEvent,
-					jobsdb.Filtered.State,
-					reportingtypes.DESTINATION_FILTER,
-					func() json.RawMessage {
-						return nil
-					},
-					nil,
-				)
-				reportingEvent.StatusCode = 0
-			}
-			// REPORTING - DESTINATION_FILTER filtered metrics - END
-			continue
-		}
-
+		// Every event reaches source hydration and tracking-plan validation here; the
+		// destination-filter decision happens once, at fan-out (pretransformStage), which is the
+		// sole drop point for zero-candidate events.
 		if _, ok := groupedEventsBySourceId[SourceIDT(sourceId)]; !ok {
 			groupedEventsBySourceId[SourceIDT(sourceId)] = make([]types.TransformerEvent, 0)
 		}
@@ -2195,40 +2283,142 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 		transformerEvent.Metadata.MergedTpConfig = event.source.DgSourceTrackingPlanConfig.GetMergedConfig(singularEventMetadata.EventType)
 
 		groupedEventsBySourceId[SourceIDT(sourceId)] = append(groupedEventsBySourceId[SourceIDT(sourceId)], transformerEvent)
+		nonDroppedJobIDs[event.jobID] = struct{}{}
 	}
 
 	if len(statusList) != len(jobList) {
 		return nil, fmt.Errorf("len(statusList):%d != len(jobList):%d", len(statusList), len(jobList))
 	}
 
-	if proc.config.archiveInPreProcess {
-		if err := proc.storeArchiveJobs(ctx, archivalJobs); err != nil {
-			return nil, err
-		}
-		archivalJobs = nil
+	if err := proc.storeArchiveJobs(ctx, archivalJobs); err != nil {
+		return nil, err
 	}
+	archivalJobs = nil
+
+	// REPORTING - side-PU status details assembly - START
+	// connectionDetailsMap and every side-PU statusDetailsMap above are only ever populated in
+	// the loop just above, so by this point (end of preprocessStage) they are already complete
+	// for the batch. Assemble them into PUReportedMetric rows here instead of threading nine
+	// separate map fields through srcHydrationMessage/preTransformationMessage down to
+	// pretransformStage.
+	if proc.isReportingEnabled() {
+		reportMetrics = append(reportMetrics, proc.assembleSideStatusDetailMetrics(
+			connectionDetailsMap,
+			statusDetailsMap,
+			enricherStatusDetailsMap,
+			botManagementStatusDetailsMap,
+			eventBlockingStatusDetailsMap,
+			userSuppressionStatusDetailsMap,
+			dedupStatusDetailsMap,
+			gatewayIngestedStatusDetailsMap,
+		)...)
+	}
+	// REPORTING - side-PU status details assembly - END
 
 	return &srcHydrationMessage{
-		partition:                     partition,
-		subJobs:                       subJobs,
-		eventSchemaJobsBySourceId:     eventSchemaJobsBySourceId,
-		archivalJobs:                  archivalJobs,
-		connectionDetailsMap:          connectionDetailsMap,
-		statusDetailsMap:              statusDetailsMap,
-		enricherStatusDetailsMap:      enricherStatusDetailsMap,
-		botManagementStatusDetailsMap: botManagementStatusDetailsMap,
-		eventBlockingStatusDetailsMap: eventBlockingStatusDetailsMap,
-		reportMetrics:                 reportMetrics,
-		destFilterStatusDetailMap:     destFilterStatusDetailMap,
-		totalEvents:                   totalEvents,
-		groupedEventsBySourceId:       groupedEventsBySourceId,
-		eventsByMessageID:             eventsByMessageID,
-		jobIDToSpecificDestMapOnly:    jobIDToSpecificDestMapOnly,
-		statusList:                    statusList,
-		jobList:                       jobList,
-		sourceDupStats:                sourceDupStats,
-		dedupKeys:                     dedupKeys,
+		partition:                  partition,
+		subJobs:                    subJobs,
+		eventSchemaJobsBySourceId:  eventSchemaJobsBySourceId,
+		archivalJobs:               archivalJobs,
+		reportMetrics:              reportMetrics,
+		totalEvents:                totalEvents,
+		groupedEventsBySourceId:    groupedEventsBySourceId,
+		eventsByMessageID:          eventsByMessageID,
+		jobIDToSpecificDestMapOnly: jobIDToSpecificDestMapOnly,
+		statusList:                 statusList,
+		// only jobs that still have at least one event after the drop gates above (suppression,
+		// bot drop, event blocking, dedup) move on, so dropped traffic never counts towards
+		// tracked users or activation records
+		nonDroppedJobs: lo.Filter(jobList, func(job *jobsdb.JobT, _ int) bool {
+			_, ok := nonDroppedJobIDs[job.JobID]
+			return ok
+		}),
+		sourceDupStats: sourceDupStats,
+		dedupKeys:      dedupKeys,
 	}, nil
+}
+
+// assembleSideStatusDetailMetrics converts the side-PU status-details maps accumulated in the
+// preprocess loop into PUReportedMetric rows. It requires connectionDetailsMap and every
+// statusDetailsMap argument to already be complete for the batch — callers must not invoke this
+// before the maps have stopped being written to.
+func (proc *Handle) assembleSideStatusDetailMetrics(
+	connectionDetailsMap map[string]*reportingtypes.ConnectionDetails,
+	statusDetailsMap map[string]map[string]*reportingtypes.StatusDetail,
+	enricherStatusDetailsMap map[string]map[string]*reportingtypes.StatusDetail,
+	botManagementStatusDetailsMap map[string]map[string]*reportingtypes.StatusDetail,
+	eventBlockingStatusDetailsMap map[string]map[string]*reportingtypes.StatusDetail,
+	userSuppressionStatusDetailsMap map[string]map[string]*reportingtypes.StatusDetail,
+	dedupStatusDetailsMap map[string]map[string]*reportingtypes.StatusDetail,
+	gatewayIngestedStatusDetailsMap map[string]map[string]*reportingtypes.StatusDetail,
+) []*reportingtypes.PUReportedMetric {
+	reportingtypes.AssertKeysSubset(connectionDetailsMap, statusDetailsMap)
+	reportingtypes.AssertKeysSubset(connectionDetailsMap, botManagementStatusDetailsMap)
+	reportingtypes.AssertKeysSubset(connectionDetailsMap, eventBlockingStatusDetailsMap)
+	reportingtypes.AssertKeysSubset(connectionDetailsMap, userSuppressionStatusDetailsMap)
+	reportingtypes.AssertKeysSubset(connectionDetailsMap, dedupStatusDetailsMap)
+	reportingtypes.AssertKeysSubset(connectionDetailsMap, gatewayIngestedStatusDetailsMap)
+	reportingtypes.AssertKeysSubset(connectionDetailsMap, enricherStatusDetailsMap)
+
+	metrics := make([]*reportingtypes.PUReportedMetric, 0)
+	for k, cd := range connectionDetailsMap {
+		for _, sd := range botManagementStatusDetailsMap[k] {
+			metrics = append(metrics, &reportingtypes.PUReportedMetric{
+				ConnectionDetails: *cd,
+				PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.BOT_MANAGEMENT, false, false),
+				StatusDetail:      sd,
+			})
+		}
+
+		for _, sd := range eventBlockingStatusDetailsMap[k] {
+			metrics = append(metrics, &reportingtypes.PUReportedMetric{
+				ConnectionDetails: *cd,
+				PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.EVENT_BLOCKING, false, false),
+				StatusDetail:      sd,
+			})
+		}
+
+		for _, sd := range userSuppressionStatusDetailsMap[k] {
+			metrics = append(metrics, &reportingtypes.PUReportedMetric{
+				ConnectionDetails: *cd,
+				PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.USER_SUPPRESSION, false, false),
+				StatusDetail:      sd,
+			})
+		}
+
+		for _, sd := range dedupStatusDetailsMap[k] {
+			metrics = append(metrics, &reportingtypes.PUReportedMetric{
+				ConnectionDetails: *cd,
+				PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.DEDUP, false, false),
+				StatusDetail:      sd,
+			})
+		}
+
+		for _, sd := range gatewayIngestedStatusDetailsMap[k] {
+			metrics = append(metrics, &reportingtypes.PUReportedMetric{
+				ConnectionDetails: *cd,
+				PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.GATEWAY_INGESTED, false, false),
+				StatusDetail:      sd,
+			})
+		}
+
+		for _, sd := range statusDetailsMap[k] {
+			metrics = append(metrics, &reportingtypes.PUReportedMetric{
+				ConnectionDetails: *cd,
+				PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.GATEWAY, false, true),
+				StatusDetail:      sd,
+			})
+		}
+
+		for _, sd := range enricherStatusDetailsMap[k] {
+			metrics = append(metrics, &reportingtypes.PUReportedMetric{
+				ConnectionDetails: *cd,
+				PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.GATEWAY, false, true),
+				StatusDetail:      sd,
+			})
+		}
+	}
+	return metrics
 }
 
 func (proc *Handle) pretransformStage(partition string, preTrans *preTransformationMessage) (*transformationMessage, error) {
@@ -2247,86 +2437,48 @@ func (proc *Handle) pretransformStage(partition string, preTrans *preTransformat
 	groupedEvents := make(map[string][]types.TransformerEvent)
 	uniqueMessageIdsBySrcDestKey := make(map[string]map[string]struct{})
 
-	if !proc.config.archiveInPreProcess {
-		g, groupCtx := errgroup.WithContext(ctx)
+	destEnterConnectionDetailsMap := make(map[string]*reportingtypes.ConnectionDetails)
+	destEnterStatusDetailMap := make(map[string]map[string]*reportingtypes.StatusDetail)
+	// source_out: one row per event that reaches the destination fan-out loop below, succeeded
+	// or filtered depending on whether the event has any candidate destination. Gated by
+	// Reporting.sourceOutMetrics.enabled.
+	sourceOutConnectionDetailsMap := make(map[string]*reportingtypes.ConnectionDetails)
+	sourceOutStatusDetailMap := make(map[string]map[string]*reportingtypes.StatusDetail)
+	sourceLevelDestFilterConnectionDetailsMap := make(map[string]*reportingtypes.ConnectionDetails)
+	sourceLevelDestFilterStatusDetailMap := make(map[string]map[string]*reportingtypes.StatusDetail)
+	destFilterPerDestConnectionDetailsMap := make(map[string]*reportingtypes.ConnectionDetails)
+	destFilterPerDestStatusDetailMap := make(map[string]map[string]*reportingtypes.StatusDetail)
+	nilPayload := func() json.RawMessage { return nil }
 
-		g.Go(func() error {
-			return proc.storeEventSchemaJobs(groupCtx,
-				lo.Flatten(lo.MapToSlice(preTrans.eventSchemaJobsBySourceId, func(_ SourceIDT, jobs []*jobsdb.JobT) []*jobsdb.JobT {
-					return jobs
-				})))
-		})
-
-		g.Go(func() error {
-			return proc.storeArchiveJobs(groupCtx, preTrans.archivalJobs)
-		})
-
-		if err := g.Wait(); err != nil {
-			return nil, err
+	// Forked (proc) jobs siphoned at fan-out. gwParams looks up a forked event's parent gw
+	// job parameters (source-level: source_id, source_job_run_id, traceparent, …), reused
+	// verbatim so a proc job resolves back to the same source/jobRun as its gw job. The
+	// backing map is built lazily on the first fork, so batches that fork nothing (the
+	// common case even when isolation is configured) pay no allocation. The pretransform
+	// event loop below is single-goroutine, so the lazy init needs no synchronisation.
+	var forkedJobs []*jobsdb.JobT
+	var gwParamsByJobID map[int64]json.RawMessage
+	gwParams := func(jobID int64) json.RawMessage {
+		if gwParamsByJobID == nil {
+			gwParamsByJobID = lo.SliceToMap(preTrans.nonDroppedJobs, func(job *jobsdb.JobT) (int64, json.RawMessage) {
+				return job.JobID, job.Parameters
+			})
 		}
-	} else {
-		if err := proc.storeEventSchemaJobs(ctx,
-			lo.Flatten(lo.MapToSlice(preTrans.eventSchemaJobsBySourceId, func(_ SourceIDT, jobs []*jobsdb.JobT) []*jobsdb.JobT {
-				return jobs
-			}))); err != nil {
-			return nil, err
-		}
+		return gwParamsByJobID[jobID]
 	}
 
-	// REPORTING - START
-	if proc.isReportingEnabled() {
-
-		reportingtypes.AssertKeysSubset(preTrans.connectionDetailsMap, preTrans.statusDetailsMap)
-		reportingtypes.AssertKeysSubset(preTrans.connectionDetailsMap, preTrans.destFilterStatusDetailMap)
-		reportingtypes.AssertKeysSubset(preTrans.connectionDetailsMap, preTrans.botManagementStatusDetailsMap)
-		reportingtypes.AssertKeysSubset(preTrans.connectionDetailsMap, preTrans.eventBlockingStatusDetailsMap)
-		reportingtypes.AssertKeysSubset(preTrans.connectionDetailsMap, preTrans.enricherStatusDetailsMap)
-
-		for k, cd := range preTrans.connectionDetailsMap {
-			for _, sd := range preTrans.botManagementStatusDetailsMap[k] {
-				preTrans.reportMetrics = append(preTrans.reportMetrics, &reportingtypes.PUReportedMetric{
-					ConnectionDetails: *cd,
-					PUDetails:         *reportingtypes.CreatePUDetails("", reportingtypes.BOT_MANAGEMENT, false, false),
-					StatusDetail:      sd,
-				})
-			}
-
-			for _, sd := range preTrans.eventBlockingStatusDetailsMap[k] {
-				preTrans.reportMetrics = append(preTrans.reportMetrics, &reportingtypes.PUReportedMetric{
-					ConnectionDetails: *cd,
-					PUDetails:         *reportingtypes.CreatePUDetails("", reportingtypes.EVENT_BLOCKING, false, false),
-					StatusDetail:      sd,
-				})
-			}
-
-			for _, sd := range preTrans.statusDetailsMap[k] {
-				m := &reportingtypes.PUReportedMetric{
-					ConnectionDetails: *cd,
-					PUDetails:         *reportingtypes.CreatePUDetails("", reportingtypes.GATEWAY, false, true),
-					StatusDetail:      sd,
-				}
-				preTrans.reportMetrics = append(preTrans.reportMetrics, m)
-			}
-
-			for _, sd := range preTrans.enricherStatusDetailsMap[k] {
-				preTrans.reportMetrics = append(preTrans.reportMetrics, &reportingtypes.PUReportedMetric{
-					ConnectionDetails: *cd,
-					PUDetails:         *reportingtypes.CreatePUDetails("", reportingtypes.GATEWAY, false, true),
-					StatusDetail:      sd,
-				})
-			}
-
-			for _, dsd := range preTrans.destFilterStatusDetailMap[k] {
-				destFilterMetric := &reportingtypes.PUReportedMetric{
-					ConnectionDetails: *cd,
-					PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.GATEWAY, reportingtypes.DESTINATION_FILTER, false, false),
-					StatusDetail:      dsd,
-				}
-				preTrans.reportMetrics = append(preTrans.reportMetrics, destFilterMetric)
-			}
-		}
+	if err := proc.storeEventSchemaJobs(ctx,
+		lo.Flatten(lo.MapToSlice(preTrans.eventSchemaJobsBySourceId, func(_ SourceIDT, jobs []*jobsdb.JobT) []*jobsdb.JobT {
+			return jobs
+		}))); err != nil {
+		return nil, err
 	}
-	// REPORTING - END
+
+	// REPORTING - the side-PU status-details maps (GATEWAY, BOT_MANAGEMENT, EVENT_BLOCKING,
+	// USER_SUPPRESSION, DEDUP, GATEWAY_INGESTED) are assembled into
+	// PUReportedMetric rows at the end of preprocessStage, as soon as connectionDetailsMap and
+	// those maps are complete for the batch — see assembleSideStatusDetailMetrics. They already
+	// arrive on preTrans.reportMetrics.
 
 	proc.stats.statNumEvents(preTrans.partition).Count(preTrans.totalEvents)
 
@@ -2355,68 +2507,189 @@ func (proc *Handle) pretransformStage(partition string, preTrans *preTransformat
 
 	// The below part further segregates events by sourceID and DestinationID.
 	for sourceIdT, eventList := range validatedEventsBySourceId {
+		sourceId := string(sourceIdT)
+		srcDests := proc.getSourceDestinations(sourceId)
 		for idx := range eventList {
 			event := &eventList[idx]
-			sourceId := string(sourceIdT)
 			singularEvent := event.Message
 
-			backendEnabledDestTypes := proc.getBackendEnabledDestinationTypes(sourceId)
-			enabledDestTypes := integrations.FilterClientIntegrations(singularEvent, backendEnabledDestTypes)
 			workspaceID := event.Metadata.WorkspaceID
 			workspaceLibraries := proc.getWorkspaceLibraries(workspaceID)
 
-			for _, destType := range enabledDestTypes {
-				enabledDestinationsList := proc.getConsentFilteredDestinations(
-					singularEvent,
-					sourceId,
-					lo.Filter(proc.getEnabledDestinations(sourceId, destType), func(item backendconfig.DestinationT, index int) bool {
-						destId := preTrans.jobIDToSpecificDestMapOnly[event.Metadata.JobID]
-						if destId != "" {
-							return destId == item.ID
-						}
-						return destId == ""
-					}),
-				)
+			specificDestID := preTrans.jobIDToSpecificDestMapOnly[event.Metadata.JobID]
+			availableDestinations, excludedDestinations := proc.classifyDestinations(singularEvent, srcDests, sourceId, specificDestID)
 
-				// Adding a singular event multiple times if there are multiple destinations of same type
-				for idx := range enabledDestinationsList {
-					destination := &enabledDestinationsList[idx]
-					destinationEvent := types.TransformerEvent{}
-					destinationEvent.Connection = proc.getConnectionConfig(connection{sourceID: sourceId, destinationID: destination.ID})
-					destinationEvent.Message = singularEvent
-					destinationEvent.Destination = *destination
-					destinationEvent.Libraries = workspaceLibraries
-					destinationEvent.Metadata = event.Metadata
-
-					// At the TP flow we are not having destination information, so adding it here.
-					destinationEvent.Metadata.DestinationID = destination.ID
-					destinationEvent.Metadata.DestinationName = destination.Name
-					destinationEvent.Metadata.DestinationType = destination.DestinationDefinition.Name
-					destinationEvent.Metadata.DestinationDefinitionID = destination.DestinationDefinition.ID
-					if len(destination.Transformations) > 0 {
-						destinationEvent.Metadata.TransformationID = destination.Transformations[0].ID
-						destinationEvent.Metadata.TransformationVersionID = destination.Transformations[0].VersionID
-					}
-					destinationEvent.Credentials = proc.config.credentialsMap[destination.WorkspaceID]
-					filterConfig(&destinationEvent)
-					metadata := &destinationEvent.Metadata
-					srcAndDestKey := getKeyFromSourceAndDest(metadata.SourceID, metadata.DestinationID)
-					// We have at-least one event so marking it good
-					_, ok := groupedEvents[srcAndDestKey]
-					if !ok {
-						groupedEvents[srcAndDestKey] = make([]types.TransformerEvent, 0)
-					}
-					groupedEvents[srcAndDestKey] = append(groupedEvents[srcAndDestKey], destinationEvent)
-					if _, ok := uniqueMessageIdsBySrcDestKey[srcAndDestKey]; !ok {
-						uniqueMessageIdsBySrcDestKey[srcAndDestKey] = make(map[string]struct{})
-					}
-					uniqueMessageIdsBySrcDestKey[srcAndDestKey][metadata.MessageID] = struct{}{}
+			// REPORTING - SOURCE_OUT - START
+			// With Reporting.sourceOutMetrics.enabled, every event that reaches this point (tracking
+			// plan and source hydration drops already happened upstream in validateEvents) gets one
+			// source-level source_out row, whatever the number of destinations it fans out to:
+			//   - succeeded/200 when the event has at least one candidate destination, available or
+			//     excluded (excluded candidates still get their per-destination rows below);
+			//   - filtered/298 when it has no candidate destination at all.
+			// destinationId stays empty. The filtered row replaces the source-level
+			// destination_filter/filtered_no_destination row emitted below, so a zero-candidate
+			// event is never reported by both PUs.
+			sourceOutEnabled := proc.isReportingEnabled() && proc.config.reportingSourceOutMetricsEnabled.Load()
+			if sourceOutEnabled {
+				sourceOutEvent := &types.TransformerResponse{Metadata: event.Metadata}
+				sourceOutStatus := jobsdb.Succeeded.State
+				sourceOutEvent.StatusCode = reportingtypes.SuccessEventCode
+				if len(availableDestinations) == 0 && len(excludedDestinations) == 0 {
+					sourceOutStatus = jobsdb.Filtered.State
+					sourceOutEvent.StatusCode = reportingtypes.FilterEventCode
 				}
+				proc.updateMetricMaps(nil, nil, sourceOutConnectionDetailsMap, sourceOutStatusDetailMap, sourceOutEvent, sourceOutStatus, reportingtypes.SOURCE_OUT, nilPayload, nil)
+			}
+			// REPORTING - SOURCE_OUT - END
+
+			// REPORTING - DESTINATION_ENTER / DESTINATION_FILTER (per-destination visibility) - START
+			// The destination filter runs here at fan-out with per-destination visibility: every
+			// candidate destination gets a destination_enter row, excluded candidates additionally
+			// get a per-destination destination_filter row, and zero-candidate events get the
+			// source-level filtered_no_destination row.
+			if proc.isReportingEnabled() {
+				reportingEvent := &types.TransformerResponse{Metadata: event.Metadata}
+				setReportingDestination := func(dest *backendconfig.DestinationT) {
+					reportingEvent.Metadata.DestinationID = dest.ID
+					reportingEvent.Metadata.DestinationName = dest.Name
+					reportingEvent.Metadata.DestinationType = dest.DestinationDefinition.Name
+					reportingEvent.Metadata.DestinationDefinitionID = dest.DestinationDefinition.ID
+				}
+
+				for i := range availableDestinations {
+					setReportingDestination(&availableDestinations[i])
+					reportingEvent.StatusCode = reportingtypes.SuccessEventCode
+					proc.updateMetricMaps(nil, nil, destEnterConnectionDetailsMap, destEnterStatusDetailMap, reportingEvent, jobsdb.Succeeded.State, reportingtypes.DESTINATION_ENTER, nilPayload, nil)
+				}
+				for _, ex := range excludedDestinations {
+					setReportingDestination(ex.destination)
+					reportingEvent.StatusCode = reportingtypes.SuccessEventCode
+					proc.updateMetricMaps(nil, nil, destEnterConnectionDetailsMap, destEnterStatusDetailMap, reportingEvent, jobsdb.Succeeded.State, reportingtypes.DESTINATION_ENTER, nilPayload, nil)
+					reportingEvent.StatusCode = ex.statusCode
+					proc.updateMetricMaps(nil, nil, destFilterPerDestConnectionDetailsMap, destFilterPerDestStatusDetailMap, reportingEvent, ex.reason, reportingtypes.DESTINATION_FILTER, nilPayload, nil)
+				}
+				// todo: clean up this branch once we have source_out metrics enabled by default and remove the config flag
+				if len(availableDestinations) == 0 && len(excludedDestinations) == 0 && !sourceOutEnabled {
+					// zero-candidate event: source has no destinations, or the RETL-stamped
+					// destination is unavailable — no per-destination row is possible. With
+					// source_out enabled the source_out filtered row reports it instead.
+					reportingEvent.Metadata.DestinationID = ""
+					reportingEvent.Metadata.DestinationName = ""
+					reportingEvent.Metadata.DestinationType = ""
+					reportingEvent.Metadata.DestinationDefinitionID = ""
+					reportingEvent.StatusCode = reportingtypes.FilterEventCode
+					proc.updateMetricMaps(nil, nil, sourceLevelDestFilterConnectionDetailsMap, sourceLevelDestFilterStatusDetailMap, reportingEvent, reportingtypes.FilteredNoDestinationStatus, reportingtypes.DESTINATION_FILTER, nilPayload, nil)
+				}
+			}
+			// REPORTING - DESTINATION_ENTER / DESTINATION_FILTER (per-destination visibility) - END
+
+			// Destinations whose events are siphoned to the intermediate (proc) jobsdb
+			// rather than transformed inline.
+			var forkedDestIDs []string
+			forkable := proc.forkableEvent(event)
+			eventFanout := len(availableDestinations)
+
+			// Adding a singular event multiple times if there are multiple destinations
+			for i := range availableDestinations {
+				destination := &availableDestinations[i]
+				if forkable && proc.shouldForkDestination(destination.ID) {
+					forkedDestIDs = append(forkedDestIDs, destination.ID)
+					continue
+				}
+				destinationEvent := types.TransformerEvent{}
+				destinationEvent.Connection = proc.getConnectionConfig(connection{sourceID: sourceId, destinationID: destination.ID})
+				destinationEvent.Message = singularEvent
+				destinationEvent.Destination = *destination
+				destinationEvent.Libraries = workspaceLibraries
+				destinationEvent.Metadata = event.Metadata
+
+				// At the TP flow we are not having destination information, so adding it here.
+				destinationEvent.Metadata.DestinationID = destination.ID
+				destinationEvent.Metadata.OriginalDestinationID = destination.OriginalID
+				destinationEvent.Metadata.DestinationName = destination.Name
+				destinationEvent.Metadata.DestinationType = destination.DestinationDefinition.Name
+				destinationEvent.Metadata.DestinationDefinitionID = destination.DestinationDefinition.ID
+				if len(destination.Transformations) > 0 {
+					destinationEvent.Metadata.TransformationID = destination.Transformations[0].ID
+					destinationEvent.Metadata.TransformationVersionID = destination.Transformations[0].VersionID
+				}
+				destinationEvent.Credentials = proc.config.credentialsMap[destination.WorkspaceID]
+				filterConfig(&destinationEvent)
+				metadata := &destinationEvent.Metadata
+				srcAndDestKey := getKeyFromSourceAndDest(metadata.SourceID, metadata.DestinationID)
+				// We have at-least one event so marking it good
+				_, ok := groupedEvents[srcAndDestKey]
+				if !ok {
+					groupedEvents[srcAndDestKey] = make([]types.TransformerEvent, 0)
+				}
+				groupedEvents[srcAndDestKey] = append(groupedEvents[srcAndDestKey], destinationEvent)
+				if _, ok := uniqueMessageIdsBySrcDestKey[srcAndDestKey]; !ok {
+					uniqueMessageIdsBySrcDestKey[srcAndDestKey] = make(map[string]struct{})
+				}
+				uniqueMessageIdsBySrcDestKey[srcAndDestKey][metadata.MessageID] = struct{}{}
+			}
+			proc.recordSrcToDestFanout(eventFanout)
+
+			if len(forkedDestIDs) > 0 {
+				job, err := proc.newForkedJob(event, forkedDestIDs, sourcePipelineSteps[sourceIdT], gwParams(event.Metadata.JobID))
+				if err != nil {
+					return nil, fmt.Errorf("building forked job for message %q: %w", event.Metadata.MessageID, err)
+				}
+				forkedJobs = append(forkedJobs, job)
 			}
 		}
 	}
+
+	// REPORTING - SOURCE_OUT - START
+	if proc.isReportingEnabled() {
+		for k, cd := range sourceOutConnectionDetailsMap {
+			for _, sd := range sourceOutStatusDetailMap[k] {
+				preTrans.reportMetrics = append(preTrans.reportMetrics, &reportingtypes.PUReportedMetric{
+					ConnectionDetails: *cd,
+					PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.SOURCE_OUT, false, false),
+					StatusDetail:      sd,
+				})
+			}
+		}
+	}
+	// REPORTING - SOURCE_OUT - END
+
+	// REPORTING - DESTINATION_ENTER / DESTINATION_FILTER (per-destination visibility) - START
+	if proc.isReportingEnabled() {
+		for k, cd := range destEnterConnectionDetailsMap {
+			for _, sd := range destEnterStatusDetailMap[k] {
+				preTrans.reportMetrics = append(preTrans.reportMetrics, &reportingtypes.PUReportedMetric{
+					ConnectionDetails: *cd,
+					PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.DESTINATION_ENTER, false, false),
+					StatusDetail:      sd,
+				})
+			}
+		}
+
+		for k, cd := range destFilterPerDestConnectionDetailsMap {
+			for _, sd := range destFilterPerDestStatusDetailMap[k] {
+				preTrans.reportMetrics = append(preTrans.reportMetrics, &reportingtypes.PUReportedMetric{
+					ConnectionDetails: *cd,
+					PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.DESTINATION_FILTER, false, false),
+					StatusDetail:      sd,
+				})
+			}
+		}
+
+		for k, cd := range sourceLevelDestFilterConnectionDetailsMap {
+			for _, sd := range sourceLevelDestFilterStatusDetailMap[k] {
+				preTrans.reportMetrics = append(preTrans.reportMetrics, &reportingtypes.PUReportedMetric{
+					ConnectionDetails: *cd,
+					PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.DESTINATION_FILTER, false, false),
+					StatusDetail:      sd,
+				})
+			}
+		}
+	}
+	// REPORTING - DESTINATION_ENTER / DESTINATION_FILTER (per-destination visibility) - END
+
 	trackedUsersReportGenStart := time.Now()
-	trackedUsersReports := proc.trackedUsersReporter.GenerateReportsFromJobs(preTrans.jobList, proc.getNonEventStreamSources())
+	trackedUsersReports := proc.trackedUsersReporter.GenerateReportsFromJobs(preTrans.nonDroppedJobs, proc.getNonEventStreamSources())
 	proc.stats.trackedUsersReportGeneration(preTrans.partition).SendTiming(time.Since(trackedUsersReportGenStart))
 
 	// GenerateReportsFromJobs reads context.activation from the raw job payloads
@@ -2426,26 +2699,46 @@ func (proc *Handle) pretransformStage(partition string, preTrans *preTransformat
 	// atomically on config change), then pass it to the reporter, which indexes it
 	// per job to classify reverse-ETL sources.
 	sourceCategoriesBySourceID := proc.getSourceCategoriesBySourceID()
-	activationRecordsReports := proc.activationRecordsReporter.GenerateReportsFromJobs(preTrans.jobList, sourceCategoriesBySourceID)
+	activationRecordsReports := proc.activationRecordsReporter.GenerateReportsFromJobs(preTrans.nonDroppedJobs, sourceCategoriesBySourceID)
 
 	return &transformationMessage{
-		preTrans.subJobs.ctx,
-		groupedEvents,
-		sourcePipelineSteps,
-		preTrans.eventsByMessageID,
-		uniqueMessageIdsBySrcDestKey,
-		preTrans.reportMetrics,
-		preTrans.statusList,
-		preTrans.sourceDupStats,
-		preTrans.dedupKeys,
-
-		preTrans.totalEvents,
-
-		preTrans.subJobs.hasMore,
-		preTrans.subJobs.rsourcesStats,
-		trackedUsersReports,
-		activationRecordsReports,
+		ctx:                          preTrans.subJobs.ctx,
+		pipeline:                     pipelineTypeGw,
+		groupedEvents:                groupedEvents,
+		forkedJobs:                   forkedJobs,
+		srcPipelineSteps:             sourcePipelineSteps,
+		eventsByMessageID:            preTrans.eventsByMessageID,
+		uniqueMessageIdsBySrcDestKey: uniqueMessageIdsBySrcDestKey,
+		reportMetrics:                preTrans.reportMetrics,
+		statusList:                   preTrans.statusList,
+		sourceDupStats:               preTrans.sourceDupStats,
+		dedupKeys:                    preTrans.dedupKeys,
+		totalEvents:                  preTrans.totalEvents,
+		hasMore:                      preTrans.subJobs.hasMore,
+		rsourcesStats:                preTrans.subJobs.rsourcesStats,
+		trackedUsersReports:          trackedUsersReports,
+		activationRecordsReports:     activationRecordsReports,
 	}, nil
+}
+
+// eventSchemaV2EnabledForSource returns the value of the reloadable EventSchemas2.<sourceID>.enabled config (default true),
+// which can be used for turning off event schemas v2 for individual sources.
+func (proc *Handle) eventSchemaV2EnabledForSource(sourceID string) bool {
+	proc.config.eventSchemaV2SourceEnabledMu.RLock()
+	enabled, ok := proc.config.eventSchemaV2SourceEnabled[sourceID]
+	proc.config.eventSchemaV2SourceEnabledMu.RUnlock()
+	if !ok {
+		proc.config.eventSchemaV2SourceEnabledMu.Lock()
+		if enabled, ok = proc.config.eventSchemaV2SourceEnabled[sourceID]; !ok {
+			if proc.config.eventSchemaV2SourceEnabled == nil {
+				proc.config.eventSchemaV2SourceEnabled = make(map[string]config.ValueLoader[bool])
+			}
+			enabled = proc.conf.GetReloadableBoolVar(true, "EventSchemas2."+sourceID+".enabled")
+			proc.config.eventSchemaV2SourceEnabled[sourceID] = enabled
+		}
+		proc.config.eventSchemaV2SourceEnabledMu.Unlock()
+	}
+	return enabled.Load()
 }
 
 func (proc *Handle) storeEventSchemaJobs(ctx context.Context, eventSchemaJobs []*jobsdb.JobT) error {
@@ -2500,9 +2793,25 @@ type SourcePipelineSteps struct {
 }
 type sourceIDPipelineSteps map[SourceIDT]SourcePipelineSteps
 
+// pipeline tag values used to attribute stats emitted by stages shared between
+// the gw pool and the proc pool ([gwPipelineWorker] and [procPipelineWorker]).
+const (
+	pipelineTypeGw   = "gw"
+	pipelineTypeProc = "proc"
+)
+
 type transformationMessage struct {
 	ctx           context.Context
 	groupedEvents map[string][]types.TransformerEvent
+
+	// pipeline identifies which pipeline produced this message (pipelineTypeGw or
+	// pipelineTypeProc); it travels through the shared stages for stats attribution.
+	pipeline string
+
+	// forkedJobs are intermediate (proc) jobs siphoned at fan-out; they bypass the gw
+	// pool's transform stages and are committed to procDB atomically with the gateway
+	// status update in storeStage. Always empty in the proc pool (it never re-forks).
+	forkedJobs []*jobsdb.JobT
 
 	srcPipelineSteps             sourceIDPipelineSteps
 	eventsByMessageID            map[string]types.SingularEventWithReceivedAt
@@ -2523,7 +2832,9 @@ type transformationMessage struct {
 
 type userTransformData struct {
 	ctx                           context.Context
+	pipeline                      string // see transformationMessage.pipeline
 	userTransformAndFilterOutputs map[string]userTransformAndFilterOutput
+	forkedJobs                    []*jobsdb.JobT
 	reportMetrics                 []*reportingtypes.PUReportedMetric
 	statusList                    []*jobsdb.JobStatusT
 	sourceDupStats                map[dupStatKey]int
@@ -2546,7 +2857,7 @@ func (proc *Handle) userTransformStage(partition string, in *transformationMessa
 
 	if proc.limiter.utransform != nil {
 		defer proc.limiter.utransform.BeginWithPriority(partition, proc.getLimiterPriority(partition))()
-		defer proc.stats.statUtransformStageCount(partition).Count(len(in.statusList))
+		defer proc.stats.statUtransformStageCount(partition, in.pipeline).Count(len(in.statusList))
 	}
 	// Now do the actual transformation. We call it in batches, once
 	// for each destination ID
@@ -2596,7 +2907,6 @@ func (proc *Handle) userTransformStage(partition string, in *transformationMessa
 				partition,
 				srcAndDestKey,
 				eventList,
-				in.srcPipelineSteps,
 				in.eventsByMessageID,
 				in.uniqueMessageIdsBySrcDestKey,
 			)
@@ -2614,7 +2924,9 @@ func (proc *Handle) userTransformStage(partition string, in *transformationMessa
 
 	return &userTransformData{
 		ctx:                           in.ctx,
+		pipeline:                      in.pipeline,
 		userTransformAndFilterOutputs: userTransformAndFilterOutputs,
+		forkedJobs:                    in.forkedJobs,
 		reportMetrics:                 in.reportMetrics,
 		statusList:                    in.statusList,
 		sourceDupStats:                in.sourceDupStats,
@@ -2635,7 +2947,7 @@ func (proc *Handle) destinationTransformStage(partition string, in *userTransfor
 
 	if proc.limiter.dtransform != nil {
 		defer proc.limiter.dtransform.BeginWithPriority(partition, proc.getLimiterPriority(partition))()
-		defer proc.stats.statDtransformStageCount(partition).Count(len(in.statusList))
+		defer proc.stats.statDtransformStageCount(partition, in.pipeline).Count(len(in.statusList))
 	}
 
 	procErrorJobsByDestID := make(map[string][]procErrorJob)
@@ -2690,30 +3002,32 @@ func (proc *Handle) destinationTransformStage(partition string, in *userTransfor
 	}
 
 	return &storeMessage{
-		in.ctx,
-		in.trackedUsersReports,
-		in.activationRecordsReports,
-		in.statusList,
-		destJobs,
-		batchDestJobs,
-		droppedJobs,
-
-		procErrorJobsByDestID,
-		lo.Keys(routerDestIDs),
-
-		in.reportMetrics,
-		in.sourceDupStats,
-		in.dedupKeys,
-		in.totalEvents,
-		in.start,
-		in.hasMore,
-		in.rsourcesStats,
-		in.traces,
+		ctx:                      in.ctx,
+		pipeline:                 in.pipeline,
+		forkedJobs:               in.forkedJobs,
+		trackedUsersReports:      in.trackedUsersReports,
+		activationRecordsReports: in.activationRecordsReports,
+		statusList:               in.statusList,
+		destJobs:                 destJobs,
+		batchDestJobs:            batchDestJobs,
+		droppedJobs:              droppedJobs,
+		procErrorJobsByDestID:    procErrorJobsByDestID,
+		routerDestIDs:            lo.Keys(routerDestIDs),
+		reportMetrics:            in.reportMetrics,
+		sourceDupStats:           in.sourceDupStats,
+		dedupKeys:                in.dedupKeys,
+		totalEvents:              in.totalEvents,
+		start:                    in.start,
+		hasMore:                  in.hasMore,
+		rsourcesStats:            in.rsourcesStats,
+		traces:                   in.traces,
 	}
 }
 
 type storeMessage struct {
 	ctx                 context.Context
+	pipeline            string // see transformationMessage.pipeline
+	forkedJobs          []*jobsdb.JobT
 	trackedUsersReports []*trackedusers.UsersReport
 
 	activationRecordsReports []*activationrecords.ActivationRecord
@@ -2735,10 +3049,26 @@ type storeMessage struct {
 	hasMore       bool
 	rsourcesStats rsources.StatsCollector
 	traces        map[string]stats.Tags
+
+	// statusDB is the jobsdb whose job statuses (statusList) are updated in the final
+	// commit. When nil it defaults to gatewayDB (the in-memory gw pipeline). The
+	// proc pool sets it to procDB so the same storeStage commits its
+	// status update + reports + rsources against the intermediate jobsdb instead.
+	statusDB jobsdb.JobsDB
+}
+
+// statusUpdateDB returns the jobsdb whose statuses storeStage must update: the
+// explicit statusDB when set (proc pool / procDB), otherwise gatewayDB (gw pool).
+func (proc *Handle) statusUpdateDB(in *storeMessage) jobsdb.JobsDB {
+	if in.statusDB != nil {
+		return in.statusDB
+	}
+	return proc.gatewayDB
 }
 
 func (sm *storeMessage) merge(subJob *storeMessage) {
 	sm.statusList = append(sm.statusList, subJob.statusList...)
+	sm.forkedJobs = append(sm.forkedJobs, subJob.forkedJobs...)
 	sm.destJobs = append(sm.destJobs, subJob.destJobs...)
 	sm.batchDestJobs = append(sm.batchDestJobs, subJob.batchDestJobs...)
 	sm.droppedJobs = append(sm.droppedJobs, subJob.droppedJobs...)
@@ -2775,6 +3105,27 @@ func (proc *Handle) sendQueryRetryStats(attempt int) {
 }
 
 func (proc *Handle) storeStage(partition string, pipelineIndex int, in *storeMessage) {
+	lockBatchRouterDestIDs := func() func() {
+		// The returned unlock only releases the locks taken here, so the setting can change between calls.
+		destTypes := proc.config.orderedBatchStoreDestTypes.Load()
+		destIDSet := lo.FilterSliceToMap(in.batchDestJobs, func(job *jobsdb.JobT) (string, struct{}, bool) {
+			if !slices.Contains(destTypes, job.CustomVal) {
+				return "", struct{}{}, false
+			}
+			return gjson.GetBytes(job.Parameters, "destination_id").String(), struct{}{}, true
+		})
+		destIDs := lo.Keys(destIDSet)
+		slices.Sort(destIDs)
+		for _, destID := range destIDs {
+			// Batch router offsets span all user partitions, so do not include pipelineIndex.
+			proc.storePlocker.Lock("batchrouter:" + destID)
+		}
+		return func() {
+			for _, destID := range slices.Backward(destIDs) {
+				proc.storePlocker.Unlock("batchrouter:" + destID)
+			}
+		}
+	}
 	lockRouterDestIDs := func() func() {
 		var deferred []func()
 		if len(in.destJobs) == 0 {
@@ -2828,7 +3179,7 @@ func (proc *Handle) storeStage(partition string, pipelineIndex int, in *storeMes
 
 	if proc.limiter.store != nil {
 		defer proc.limiter.store.BeginWithPriority(partition, proc.getLimiterPriority(partition))()
-		defer proc.stats.statStoreStageCount(partition).Count(len(in.statusList))
+		defer proc.stats.statStoreStageCount(partition, in.pipeline).Count(len(in.statusList))
 	}
 
 	statusList, destJobs, batchDestJobs := in.statusList, in.destJobs, in.batchDestJobs
@@ -2840,10 +3191,16 @@ func (proc *Handle) storeStage(partition string, pipelineIndex int, in *storeMes
 	} else {
 		// lock early to avoid deadlocks due to connection pool exhaustion
 		defer lockRouterDestIDs()()
+		defer lockBatchRouterDestIDs()()
 	}
 	// XX: Need to do this in a transaction
 	if len(batchDestJobs) > 0 {
 		g.Go(func() error {
+			// Hold the destination locks through commit so lower job IDs cannot become
+			// visible after higher ones. Acquire multiple locks in sorted order.
+			if !enableConcurrentStore {
+				defer lockBatchRouterDestIDs()()
+			}
 			err := misc.RetryWithNotify(
 				ctx,
 				proc.jobsDBCommandTimeout.Load(),
@@ -2891,8 +3248,8 @@ func (proc *Handle) storeStage(partition string, pipelineIndex int, in *storeMes
 				return err
 			}
 			proc.logger.Debugn("[Processor] Total jobs written to batch router", logger.NewIntField("jobCount", int64(len(batchDestJobs))))
-			proc.stats.statBatchDestNumOutputEvents(partition).Count(len(batchDestJobs))
-			proc.stats.statDBWriteBatchPayloadBytes(partition).Observe(
+			proc.stats.statBatchDestNumOutputEvents(partition, in.pipeline).Count(len(batchDestJobs))
+			proc.stats.statDBWriteBatchPayloadBytes(partition, in.pipeline).Observe(
 				float64(lo.SumBy(destJobs, func(j *jobsdb.JobT) int { return len(j.EventPayload) })),
 			)
 			return nil
@@ -2932,8 +3289,8 @@ func (proc *Handle) storeStage(partition string, pipelineIndex int, in *storeMes
 				return err
 			}
 			proc.logger.Debugn("[Processor] Total jobs written to router", logger.NewIntField("jobCount", int64(len(destJobs))))
-			proc.stats.statDestNumOutputEvents(partition).Count(len(destJobs))
-			proc.stats.statDBWriteRouterPayloadBytes(partition).Observe(
+			proc.stats.statDestNumOutputEvents(partition, in.pipeline).Count(len(destJobs))
+			proc.stats.statDBWriteRouterPayloadBytes(partition, in.pipeline).Observe(
 				float64(lo.SumBy(destJobs, func(j *jobsdb.JobT) int { return len(j.EventPayload) })),
 			)
 			return nil
@@ -2946,11 +3303,28 @@ func (proc *Handle) storeStage(partition string, pipelineIndex int, in *storeMes
 		}
 	}
 	in.rsourcesStats.CollectStats(statusList)
-	err := misc.RetryWithNotify(context.Background(), proc.jobsDBCommandTimeout.Load(), proc.jobdDBMaxRetries.Load(), func(ctx context.Context) error {
-		return proc.gatewayDB.WithUpdateSafeTx(ctx, func(tx jobsdb.UpdateSafeTx) error {
-			err := proc.gatewayDB.UpdateJobStatusInTx(ctx, tx, statusList)
+	// forkedJobs are only ever populated in the gw pool (the proc pool never re-forks),
+	// so this is a no-op when storeStage is invoked via procStoreStage.
+	in.rsourcesStats.JobsForked(in.forkedJobs)
+	statusDB := proc.statusUpdateDB(in)
+	commitStatuses := func(ctx context.Context) error {
+		return statusDB.WithUpdateSafeTx(ctx, func(tx jobsdb.UpdateSafeTx) error {
+			err := statusDB.UpdateJobStatusInTx(ctx, tx, statusList)
 			if err != nil {
-				return fmt.Errorf("updating gateway jobs statuses: %w", err)
+				return fmt.Errorf("updating %s jobs statuses: %w", statusDB.Identifier(), err)
+			}
+
+			// Siphon forked events into the intermediate (proc) jobsdb in the same
+			// transaction as the gateway status update: a gateway job is marked done iff
+			// its forked jobs are durably persisted. procDB shares the connection pool
+			// with statusDB, so both writes commit atomically. Only ever populated in the
+			// gw pool; the proc pool never re-forks.
+			if len(in.forkedJobs) > 0 {
+				if err = proc.procDB.WithStoreSafeTxFromTx(ctx, tx.Tx(), func(stx jobsdb.StoreSafeTx) error {
+					return proc.procDB.StoreInTx(ctx, stx, in.forkedJobs)
+				}); err != nil {
+					return fmt.Errorf("storing forked jobs: %w", err)
+				}
 			}
 
 			if proc.isReportingEnabled() {
@@ -2986,6 +3360,21 @@ func (proc *Handle) storeStage(partition string, pipelineIndex int, in *storeMes
 			}
 			return nil
 		})
+	}
+	// Forked jobs are stored into procDB within this gateway status-update transaction. procDB routes
+	// each job to its primary or buffer store from the currently buffered partitions, so that routing
+	// must stay consistent with a concurrent flush switchover for the whole transaction. procDB owns
+	// the buffered-partitions read lock, which must be held from before the transaction opens until it
+	// commits — a buffered write only becomes visible to a switchover's drain once committed, so
+	// releasing the lock any earlier could orphan it.
+	storeConsistently := func(_ context.Context, fn func() error) error { return fn() }
+	if locker, ok := proc.procDB.(interface {
+		WithStoreConsistency(context.Context, func() error) error
+	}); ok && len(in.forkedJobs) > 0 {
+		storeConsistently = locker.WithStoreConsistency
+	}
+	err := misc.RetryWithNotify(context.Background(), proc.jobsDBCommandTimeout.Load(), proc.jobdDBMaxRetries.Load(), func(ctx context.Context) error {
+		return storeConsistently(ctx, func() error { return commitStatuses(ctx) })
 	}, proc.sendRetryUpdateStats)
 	if err != nil {
 		panic(err)
@@ -3001,9 +3390,9 @@ func (proc *Handle) storeStage(partition string, pipelineIndex int, in *storeMes
 	if len(in.procErrorJobsByDestID) > 0 {
 		proc.recordEventDeliveryStatus(in.procErrorJobsByDestID)
 	}
-	proc.stats.statDBW(partition).Since(beforeStoreStatus)
+	proc.stats.statDBW(partition, in.pipeline).Since(beforeStoreStatus)
 	proc.logger.Debugn("Processor GW DB Write Complete", logger.NewIntField("totalProcessed", int64(len(statusList))))
-	proc.stats.statGatewayDBW(partition).Count(len(statusList))
+	proc.stats.statGatewayDBW(partition, in.pipeline).Count(len(statusList))
 }
 
 func getStoreSamplingUploader(conf *config.Config, log logger.Logger) (*filemanager.S3Manager, error) {
@@ -3052,9 +3441,14 @@ type userTransformAndFilterOutput struct {
 	srcAndDestKey         string
 	response              types.Response
 	transformAt           string
+	// inCountMap and inCountMetadataMap are the event-filter output counts (the dest_transformer
+	// stage's input counts), threaded through so destTransform can compute DEST_TRANSFORMER diff
+	// metrics without recomputing them.
+	inCountMap         map[string]int64
+	inCountMetadataMap map[string]MetricMetadata
 }
 
-func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAndDestKey string, eventList []types.TransformerEvent, srcPipelineSteps sourceIDPipelineSteps, eventsByMessageID map[string]types.SingularEventWithReceivedAt, uniqueMessageIdsBySrcDestKey map[string]map[string]struct{}) userTransformAndFilterOutput {
+func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAndDestKey string, eventList []types.TransformerEvent, eventsByMessageID map[string]types.SingularEventWithReceivedAt, uniqueMessageIdsBySrcDestKey map[string]map[string]struct{}) userTransformAndFilterOutput {
 	if len(eventList) == 0 {
 		return userTransformAndFilterOutput{
 			eventsToTransform: eventList,
@@ -3074,8 +3468,6 @@ func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAn
 	proc.config.configSubscriberLock.RLock()
 	transformationEnabled := len(destination.Transformations) > 0
 	proc.config.configSubscriberLock.RUnlock()
-
-	sourceSteps := srcPipelineSteps[SourceIDT(sourceID)]
 
 	var inCountMap map[string]int64
 	var inCountMetadataMap map[string]MetricMetadata
@@ -3120,15 +3512,6 @@ func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAn
 
 	var response types.Response
 	var eventsToTransform []types.TransformerEvent
-	var inPU string
-	switch {
-	case sourceSteps.trackingPlanValidation:
-		inPU = reportingtypes.TRACKINGPLAN_VALIDATOR
-	case sourceSteps.srcHydration:
-		inPU = reportingtypes.SOURCE_HYDRATION
-	default:
-		inPU = reportingtypes.DESTINATION_FILTER
-	}
 	// Send to custom transformer only if the destination has a transformer enabled
 	if transformationEnabled {
 		noOfEvents := len(eventList)
@@ -3149,20 +3532,6 @@ func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAn
 			if utMirroringEnabled {
 				go func() { // mirroring go routine
 					response := proc.transformerClients.UserMirror().Transform(ctx, eventList)
-					if response.MirrorFiltered {
-						_, versionID, transformationID := transformerutils.GetTransformationInfo(eventList)
-						proc.mirrorFilteredCache.Put(versionID, true, proc.config.mirrorFilterCacheTTL)
-						proc.stats.utMirroringFilteredResponses(partition, transformationID).Increment()
-						proc.logger.Infon("UT mirroring filtered by mirror response",
-							logger.NewStringField("versionId", versionID),
-							logger.NewStringField("transformationId", transformationID),
-						)
-						if utMirroringSanityChecks != nil {
-							utMirroringSanityChecks <- response
-							close(utMirroringSanityChecks)
-						}
-						return
-					}
 					d := time.Since(startedAt)
 					userTransformationMirroringStat.transformTime.SendTiming(d)
 					userTransformationMirroringStat.numOutputSuccessEvents.Count(len(response.Events))
@@ -3205,11 +3574,6 @@ func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAn
 					}
 
 					mirroredResponse := <-utMirroringSanityChecks
-					if mirroredResponse.MirrorFiltered {
-						// filtered metric already bumped and transformation already cached as mirror-filtered
-						// in the mirroring go routine
-						return
-					}
 
 					var response types.Response
 					err := jsonrs.Unmarshal(responseCopy, &response)
@@ -3311,8 +3675,8 @@ func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAn
 			var successMetrics []*reportingtypes.PUReportedMetric
 			var successCountMap map[string]int64
 			var successCountMetadataMap map[string]MetricMetadata
-			eventsToTransform, successMetrics, successCountMap, successCountMetadataMap = proc.getTransformerEvents(response, commonMetaData, eventsByMessageID, destination, connection, inPU, reportingtypes.USER_TRANSFORMER)
-			nonSuccessMetrics := proc.getNonSuccessfulMetrics(response, eventList, commonMetaData, eventsByMessageID, inPU, reportingtypes.USER_TRANSFORMER)
+			eventsToTransform, successMetrics, successCountMap, successCountMetadataMap = proc.getTransformerEvents(response, commonMetaData, eventsByMessageID, destination, connection, reportingtypes.USER_TRANSFORMER)
+			nonSuccessMetrics := proc.getNonSuccessfulMetrics(response, eventList, commonMetaData, eventsByMessageID, reportingtypes.USER_TRANSFORMER, responseStatusCode)
 			allNonSuccess := append(nonSuccessMetrics.failedJobs, nonSuccessMetrics.filteredJobs...)
 			droppedJobs = append(droppedJobs, proc.getDroppedJobs(response, eventList)...)
 			droppedJobs = append(droppedJobs, procErrorJobs(allNonSuccess)...)
@@ -3328,7 +3692,6 @@ func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAn
 			// REPORTING - START
 			if proc.isReportingEnabled() {
 				diffMetrics := getDiffMetrics(
-					inPU,
 					reportingtypes.USER_TRANSFORMER,
 					inCountMetadataMap,
 					successCountMetadataMap,
@@ -3349,11 +3712,38 @@ func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAn
 				inCountMetadataMap = successCountMetadataMap
 			}
 			// REPORTING - END
-			inPU = reportingtypes.USER_TRANSFORMER // for the next step in the pipeline
 		})
 	} else {
 		proc.logger.Debugn("No custom transformation")
 		eventsToTransform = eventList
+
+		// REPORTING - USER_TRANSFORMER PASS-THROUGH - START
+		// No user transformation is configured for this destination, so the branch above never
+		// runs and user_transformer's succeeded count would otherwise be undefined here. Every
+		// event that entered this stage passes through unchanged, so one succeeded row per event
+		// is enough - nothing can fail or get filtered in a stage that never executes. The row
+		// carries initialState=false, because this stage did no work of its own.
+		if proc.isReportingEnabled() && proc.config.reportingUTPassThroughMetricsEnabled.Load() {
+			passThroughConnectionDetailsMap := make(map[string]*reportingtypes.ConnectionDetails)
+			passThroughStatusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
+			for i := range eventList {
+				passThroughEvent := &types.TransformerResponse{
+					Metadata:   eventList[i].Metadata,
+					StatusCode: reportingtypes.SuccessEventCode,
+				}
+				proc.updateMetricMaps(nil, nil, passThroughConnectionDetailsMap, passThroughStatusDetailsMap, passThroughEvent, jobsdb.Succeeded.State, reportingtypes.USER_TRANSFORMER, func() json.RawMessage { return nil }, nil)
+			}
+			for key, cd := range passThroughConnectionDetailsMap {
+				for _, sd := range passThroughStatusDetailsMap[key] {
+					reportMetrics = append(reportMetrics, &reportingtypes.PUReportedMetric{
+						ConnectionDetails: *cd,
+						PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.USER_TRANSFORMER, false, false),
+						StatusDetail:      sd,
+					})
+				}
+			}
+		}
+		// REPORTING - USER_TRANSFORMER PASS-THROUGH - END
 	}
 
 	if len(eventsToTransform) == 0 {
@@ -3402,12 +3792,27 @@ func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAn
 	var successMetrics []*reportingtypes.PUReportedMetric
 	var successCountMap map[string]int64
 	var successCountMetadataMap map[string]MetricMetadata
-	nonSuccessMetrics := proc.getNonSuccessfulMetrics(response, eventList, commonMetaData, eventsByMessageID, inPU, reportingtypes.EVENT_FILTER)
+	// with the reason metrics enabled, filtered responses are reported under a per-reason status code
+	// and the succeeded rows are not reported
+	eventFilterReasonMetrics := proc.config.reportingEventFilterReasonEnabled.Load()
+	filteredReportStatusCode := responseStatusCode
+	if eventFilterReasonMetrics {
+		filteredReportStatusCode = func(r types.TransformerResponse) int {
+			if r.StatusCode != reportingtypes.FilterEventCode {
+				return r.StatusCode
+			}
+			return eventfilter.FilteredCodeForReason(r.Error)
+		}
+	}
+	nonSuccessMetrics := proc.getNonSuccessfulMetrics(response, eventList, commonMetaData, eventsByMessageID, reportingtypes.EVENT_FILTER, filteredReportStatusCode)
 	allNonSuccess := append(nonSuccessMetrics.failedJobs, nonSuccessMetrics.filteredJobs...)
 	droppedJobs = append(droppedJobs, proc.getDroppedJobs(response, eventsToTransform)...)
 	droppedJobs = append(droppedJobs, procErrorJobs(allNonSuccess)...)
 	procErrorJobsByDestID[destID] = append(procErrorJobsByDestID[destID], nonSuccessMetrics.failedJobs...)
-	eventsToTransform, successMetrics, successCountMap, successCountMetadataMap = proc.getTransformerEvents(response, commonMetaData, eventsByMessageID, destination, connection, inPU, reportingtypes.EVENT_FILTER)
+	eventsToTransform, successMetrics, successCountMap, successCountMetadataMap = proc.getTransformerEvents(response, commonMetaData, eventsByMessageID, destination, connection, reportingtypes.EVENT_FILTER)
+	if eventFilterReasonMetrics {
+		successMetrics = nil
+	}
 	proc.logger.Debugn("Supported messages filtering output size", logger.NewIntField("eventCount", int64(len(eventsToTransform))))
 
 	// REPORTING - START
@@ -3439,6 +3844,8 @@ func (proc *Handle) userTransformAndFilter(ctx context.Context, partition, srcAn
 		srcAndDestKey:         srcAndDestKey,
 		response:              response,
 		transformAt:           transformAt,
+		inCountMap:            inCountMap,
+		inCountMetadataMap:    inCountMetadataMap,
 	}
 }
 
@@ -3489,7 +3896,7 @@ func (proc *Handle) destTransform(ctx context.Context, data userTransformAndFilt
 
 			nonSuccessMetrics := proc.getNonSuccessfulMetrics(
 				response, data.eventsToTransform, data.commonMetaData, eventsByMessageID,
-				reportingtypes.EVENT_FILTER, reportingtypes.DEST_TRANSFORMER,
+				reportingtypes.DEST_TRANSFORMER, responseStatusCode,
 			)
 			destTransformationStat.numEvents.Count(len(data.eventsToTransform))
 			destTransformationStat.numOutputSuccessEvents.Count(len(response.Events))
@@ -3503,11 +3910,13 @@ func (proc *Handle) destTransform(ctx context.Context, data userTransformAndFilt
 			// REPORTING - PROCESSOR metrics - START
 			if proc.isReportingEnabled() {
 				successMetrics := make([]*reportingtypes.PUReportedMetric, 0)
+				successCountMetadataMap := make(map[string]MetricMetadata)
+				successCountMap := make(map[string]int64)
 				connectionDetailsMap := make(map[string]*reportingtypes.ConnectionDetails)
 				statusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
 				for i := range response.Events {
 					// Update metrics maps
-					proc.updateMetricMaps(nil, nil, connectionDetailsMap, statusDetailsMap, &response.Events[i], jobsdb.Succeeded.State, reportingtypes.DEST_TRANSFORMER, func() json.RawMessage { return nil }, nil)
+					proc.updateMetricMaps(successCountMetadataMap, successCountMap, connectionDetailsMap, statusDetailsMap, &response.Events[i], jobsdb.Succeeded.State, reportingtypes.DEST_TRANSFORMER, func() json.RawMessage { return nil }, nil)
 				}
 				reportingtypes.AssertSameKeys(connectionDetailsMap, statusDetailsMap)
 
@@ -3515,7 +3924,7 @@ func (proc *Handle) destTransform(ctx context.Context, data userTransformAndFilt
 					for _, sd := range statusDetailsMap[k] {
 						m := &reportingtypes.PUReportedMetric{
 							ConnectionDetails: *cd,
-							PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.EVENT_FILTER, reportingtypes.DEST_TRANSFORMER, false, false),
+							PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.DEST_TRANSFORMER, false, false),
 							StatusDetail:      sd,
 						}
 						successMetrics = append(successMetrics, m)
@@ -3525,9 +3934,56 @@ func (proc *Handle) destTransform(ctx context.Context, data userTransformAndFilt
 				data.reportMetrics = append(data.reportMetrics, nonSuccessMetrics.failedMetrics...)
 				data.reportMetrics = append(data.reportMetrics, nonSuccessMetrics.filteredMetrics...)
 				data.reportMetrics = append(data.reportMetrics, successMetrics...)
+
+				// Destination transformation can multiplex (one input event can yield several
+				// output events, or fewer), so succeeded + filtered + aborted does not equal the
+				// stage's input - emit a diff row to account for the gap, same as USER_TRANSFORMER.
+				if proc.config.reportingDTDiffMetricsEnabled.Load() {
+					diffMetrics := getDiffMetrics(
+						reportingtypes.DEST_TRANSFORMER,
+						data.inCountMetadataMap,
+						successCountMetadataMap,
+						data.inCountMap,
+						successCountMap,
+						nonSuccessMetrics.failedCountMap,
+						nonSuccessMetrics.filteredCountMap,
+						proc.statsFactory,
+					)
+					data.reportMetrics = append(data.reportMetrics, diffMetrics...)
+				}
 			}
 			// REPORTING - PROCESSOR metrics - END
 		})
+	} else {
+		// REPORTING - DEST_TRANSFORMER PASS-THROUGH - START
+		// The processor does not run the destination transformer for these events: either no
+		// destination transformation exists, or it runs later in the router. The router emits no
+		// dest_transformer row of its own, so this row is the stage's only succeeded count for
+		// these destinations. Every event that entered this stage passes through unchanged, so one
+		// succeeded row per event is enough - nothing can fail or get filtered in a stage that
+		// never executes. The row carries initialState=false, because this stage did no work of
+		// its own.
+		if proc.isReportingEnabled() && proc.config.reportingDTPassThroughMetricsEnabled.Load() {
+			passThroughConnectionDetailsMap := make(map[string]*reportingtypes.ConnectionDetails)
+			passThroughStatusDetailsMap := make(map[string]map[string]*reportingtypes.StatusDetail)
+			for i := range data.eventsToTransform {
+				passThroughEvent := &types.TransformerResponse{
+					Metadata:   data.eventsToTransform[i].Metadata,
+					StatusCode: reportingtypes.SuccessEventCode,
+				}
+				proc.updateMetricMaps(nil, nil, passThroughConnectionDetailsMap, passThroughStatusDetailsMap, passThroughEvent, jobsdb.Succeeded.State, reportingtypes.DEST_TRANSFORMER, func() json.RawMessage { return nil }, nil)
+			}
+			for key, cd := range passThroughConnectionDetailsMap {
+				for _, sd := range passThroughStatusDetailsMap[key] {
+					data.reportMetrics = append(data.reportMetrics, &reportingtypes.PUReportedMetric{
+						ConnectionDetails: *cd,
+						PUDetails:         *reportingtypes.CreatePUDetails(reportingtypes.DEST_TRANSFORMER, false, false),
+						StatusDetail:      sd,
+					})
+				}
+			}
+		}
+		// REPORTING - DEST_TRANSFORMER PASS-THROUGH - END
 	}
 
 	trace.WithRegion(ctx, "MarshalForDB", func() {
@@ -3659,6 +4115,11 @@ func (proc *Handle) isUserTransformMirroringEnabled(eventList []types.Transforme
 
 	language, versionID, transformationID := transformerutils.GetTransformationInfo(eventList)
 
+	// Mirroring is supported for JavaScript transformations only.
+	if transformerutils.IsPythonLanguage(language) {
+		return false, nil
+	}
+
 	if blockedIDs := proc.config.userTransformationMirroringBlockedIDs.Load(); slices.Contains(blockedIDs, transformationID) {
 		proc.stats.utMirroringBlockedByTransformationID(partition, transformationID).Increment()
 		proc.logger.Debugn("UT mirroring blocked by transformation ID",
@@ -3668,26 +4129,7 @@ func (proc *Handle) isUserTransformMirroringEnabled(eventList []types.Transforme
 		return false, nil
 	}
 
-	if proc.mirrorFilteredCache.Get(versionID) {
-		proc.stats.utMirroringFilteredResponses(partition, transformationID).Increment()
-		proc.logger.Debugn("UT mirroring filtered by cache",
-			logger.NewStringField("versionId", versionID),
-			logger.NewStringField("transformationId", transformationID),
-		)
-		return false, nil
-	}
-
-	// Check if this is a Python transformation and apply version-based filtering
-	isPython := strings.HasPrefix(language, "python")
-	if isPython && !proc.config.pythonTransformConfig.IsVersionAllowed(versionID) {
-		return false, nil
-	}
-
-	// Check if the mirror URL is configured for the transformation language
-	if isPython && proc.config.pythonTransformMirrorURL == "" {
-		return false, nil
-	}
-	if !isPython && proc.config.userTransformMirrorURL == "" {
+	if proc.config.userTransformMirrorURL == "" {
 		return false, nil
 	}
 
@@ -3786,7 +4228,7 @@ func ConvertToFilteredTransformerResponse(
 							Output:     event.Message,
 							StatusCode: reportingtypes.FilterEventCode,
 							Metadata:   event.Metadata,
-							Error:      "Event not supported",
+							Error:      eventfilter.MessageEventNotSupportedReason,
 						},
 					)
 					continue
@@ -4012,38 +4454,96 @@ func (*Handle) getLimiterPriority(partition string) kitsync.LimiterPriorityValue
 	return kitsync.LimiterPriorityValue(config.GetIntVar(1, 1, fmt.Sprintf("Processor.Limiter.%s.Priority", partition)))
 }
 
-// check if event has eligible destinations to send to
+// recordSrcToDestFanout records source-to-destination fanout and the maximum seen so far.
+func (proc *Handle) recordSrcToDestFanout(fanout int) {
+	proc.stats.statSrcToDestFanout.Observe(float64(fanout))
+
+	// The max is a monotonic high-water mark, so the common per-event case is a lock-free
+	// atomic read that returns early. Only a new maximum publishes the gauge, via a CAS
+	// loop. Two distinct new maxima observed truly concurrently could, in a rare
+	// interleaving, leave the gauge one observation stale; that is acceptable for a
+	// high-water-mark monitoring stat and avoids a lock on the fan-out hot path.
+	f := int64(fanout)
+	for {
+		prev := proc.maxSrcToDestFanout.Load()
+		if f <= prev {
+			return
+		}
+		if proc.maxSrcToDestFanout.CompareAndSwap(prev, f) {
+			proc.stats.statMaxSrcToDestFanout.Gauge(fanout)
+			return
+		}
+	}
+}
+
+// excludedDestination is a candidate destination classifyDestinations excluded, along with the
+// reason and reporting status code (filtered_integration/298, filtered_consent/298 — the
+// status string, not the code, is the discriminator within the filtered_* family).
+type excludedDestination struct {
+	destination *backendconfig.DestinationT
+	reason      string
+	statusCode  int
+}
+
+// classifyDestinations returns the candidate destinations of a source split into the ones that
+// survive filtering (available) and the ones excluded, with reason and status code, in the same
+// order and applying the same filters the fan-out uses today: client-integration filtering first,
+// then consent filtering. When specificDestID is set (RETL), the candidate set is narrowed to that
+// single destination before classification: rudder-sources runs one job per (source, destination)
+// connection, so each connection sends its own copy of the event stamped with its destination ID —
+// the source's other destinations are never candidates for this copy and produce no rows.
 //
-// event will be dropped if no destination is found
-func (proc *Handle) isDestinationAvailable(event types.SingularEventT, sourceId, destinationID string) bool {
-	enabledDestTypes := integrations.FilterClientIntegrations(
-		event,
-		proc.getBackendEnabledDestinationTypes(sourceId),
-	)
-	if len(enabledDestTypes) == 0 {
-		proc.logger.Debugn("No enabled destination types")
-		return false
+// srcDests must be the source's destination snapshot (getSourceDestinations(sourceId)) — passed
+// in so callers looping over a source's events build it once instead of per event.
+func (proc *Handle) classifyDestinations(event types.SingularEventT, srcDests sourceDestinations, sourceId, specificDestID string,
+) (available []backendconfig.DestinationT, excluded []excludedDestination) {
+	narrow := func(dests []backendconfig.DestinationT) []backendconfig.DestinationT {
+		if specificDestID == "" {
+			return dests
+		}
+		return lo.Filter(dests, func(dest backendconfig.DestinationT, _ int) bool {
+			return dest.ID == specificDestID
+		})
 	}
 
-	if enabledDestinationsList := lo.Filter(proc.getConsentFilteredDestinations(
-		event,
-		sourceId,
-		lo.Flatten(
-			lo.Map(
-				enabledDestTypes,
-				func(destType string, _ int) []backendconfig.DestinationT {
-					return proc.getEnabledDestinations(sourceId, destType)
-				},
-			),
-		),
-	), func(dest backendconfig.DestinationT, index int) bool {
-		return len(destinationID) == 0 || dest.ID == destinationID
-	}); len(enabledDestinationsList) == 0 {
-		proc.logger.Debugn("No destination to route this event to")
-		return false
+	enabledDestTypeNames := integrations.FilterClientIntegrations(event, srcDests.destTypes)
+	enabledDestTypeNameSet := lo.SliceToMap(enabledDestTypeNames, func(name string) (string, struct{}) {
+		return name, struct{}{}
+	})
+
+	for _, destDef := range srcDests.destTypes {
+		if _, ok := enabledDestTypeNameSet[destDef.Name]; ok {
+			continue
+		}
+		for _, dest := range narrow(srcDests.byTypeName[destDef.Name]) {
+			excluded = append(excluded, excludedDestination{
+				destination: &dest,
+				reason:      reportingtypes.FilteredIntegrationStatus,
+				statusCode:  reportingtypes.FilterEventCode,
+			})
+		}
 	}
 
-	return true
+	for _, destType := range enabledDestTypeNames {
+		candidates := narrow(srcDests.byTypeName[destType])
+		survivors := proc.getConsentFilteredDestinations(event, sourceId, candidates)
+		survivorIDs := lo.SliceToMap(survivors, func(dest backendconfig.DestinationT) (string, struct{}) {
+			return dest.ID, struct{}{}
+		})
+		for _, dest := range candidates {
+			if _, ok := survivorIDs[dest.ID]; ok {
+				available = append(available, dest)
+			} else {
+				excluded = append(excluded, excludedDestination{
+					destination: &dest,
+					reason:      reportingtypes.FilteredConsentStatus,
+					statusCode:  reportingtypes.FilterEventCode,
+				})
+			}
+		}
+	}
+
+	return available, excluded
 }
 
 // pipelineDelayStats reports the delay of the pipeline as a range:
@@ -4064,7 +4564,16 @@ func (proc *Handle) pipelineDelayStats(partition string, first, last *jobsdb.Job
 	proc.statsFactory.NewTaggedStat("pipeline_delay_max_seconds", stats.GaugeType, stats.Tags{"partition": partition, "module": "processor"}).Gauge(firstJobDelay)
 }
 
-func (proc *Handle) countPendingEvents(ctx context.Context) error {
+// countPendingEvents seeds the pending events registry with the jobs that were already pending as of
+// cutoff, i.e. before this processor started producing jobs.
+//
+// The registry must have been reset by the caller, and cutoff captured, before any writer is started:
+// the processor is the only writer of router & batch router jobs and it always starts before router
+// and batch router, so nothing can be written below the cutoff once it has been captured. Everything
+// below the cutoff is therefore accounted for by the queries here and everything above it by the
+// increase/decrease calls of the pending events jobsdb wrappers, with no overlap in between. Metrics
+// are published to the global registry once the baseline is in place.
+func (proc *Handle) countPendingEvents(ctx context.Context, cutoff time.Time) error {
 	dbs := map[string]jobsdb.JobsDB{"rt": proc.routerDB, "batch_rt": proc.batchRouterDB}
 	if proc.procDB != nil {
 		dbs["proc"] = proc.procDB
@@ -4072,23 +4581,30 @@ func (proc *Handle) countPendingEvents(ctx context.Context) error {
 	jobdDBQueryRequestTimeout := proc.conf.GetDurationVar(600, time.Second, "JobsDB.GetPileUpCounts.QueryRequestTimeout", "JobsDB.QueryRequestTimeout")
 	jobdDBMaxRetries := proc.conf.GetReloadableIntVar(2, 1, "JobsDB.Processor.MaxRetries", "JobsDB.MaxRetries")
 
+	defer proc.pendingEventsRegistry.Publish()
 	err := misc.RetryWithNotify(ctx,
 		jobdDBQueryRequestTimeout,
 		jobdDBMaxRetries.Load(),
 		func(ctx context.Context) error {
-			startTime := time.Now()
-			proc.pendingEventsRegistry.Reset()
-			defer proc.pendingEventsRegistry.Publish()
+			// Counts are accumulated separately and applied to the registry only after all queries
+			// have succeeded: an attempt that fails halfway must not leave its partial counts behind
+			// for the next attempt to add on top of, and the registry cannot be reset in between
+			// without discarding the concurrent increases & decreases of the running processor.
+			baseline := &pendingEventsBaseline{}
 			g, ctx := errgroup.WithContext(ctx)
 			for tablePrefix, db := range dbs {
 				g.Go(func() error {
-					if err := db.GetPileUpCounts(ctx, startTime, proc.pendingEventsRegistry.IncreasePendingEvents); err != nil {
+					if err := db.GetPileUpCounts(ctx, cutoff, baseline.add); err != nil {
 						return fmt.Errorf("pileup counts for %s: %w", tablePrefix, err)
 					}
 					return nil
 				})
 			}
-			return g.Wait()
+			if err := g.Wait(); err != nil {
+				return err
+			}
+			baseline.flush(proc.pendingEventsRegistry.IncreasePendingEvents)
+			return nil
 		}, func(attempt int) {
 			proc.logger.Warnn("Timeout during GetPileUpCounts",
 				logger.NewIntField("attempt", int64(attempt)))
@@ -4098,6 +4614,38 @@ func (proc *Handle) countPendingEvents(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// pendingEventsBaseline accumulates pileup counts, reported concurrently by multiple jobsdbs, until
+// they are ready to be applied to the pending events registry.
+type pendingEventsBaseline struct {
+	mu     sync.Mutex
+	counts map[pendingEventsBaselineKey]float64
+}
+
+type pendingEventsBaselineKey struct {
+	tablePrefix   string
+	workspaceID   string
+	destType      string
+	destinationID string
+}
+
+func (b *pendingEventsBaseline) add(tablePrefix, workspaceID, destType, destinationID string, value float64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.counts == nil {
+		b.counts = make(map[pendingEventsBaselineKey]float64)
+	}
+	b.counts[pendingEventsBaselineKey{tablePrefix, workspaceID, destType, destinationID}] += value
+}
+
+func (b *pendingEventsBaseline) flush(increaseFunc rmetrics.IncreasePendingEventsFunc) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for key, value := range b.counts {
+		increaseFunc(key.tablePrefix, key.workspaceID, key.destType, key.destinationID, value)
+	}
+	b.counts = nil
 }
 
 // shouldSample sampling percentage precision can be with two decimals like 12.34%.

@@ -1,16 +1,19 @@
 package batch_test
 
 import (
-	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +25,8 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/regulation-worker/internal/delete/batch"
 	"github.com/rudderlabs/rudder-server/regulation-worker/internal/model"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 var (
@@ -116,31 +121,147 @@ func TestBatchDelete(t *testing.T) {
 			sort.Strings(goldenFilesList)
 			require.Equal(t, len(goldenFilesList), len(cleanedFilesList), "actual number of files in destination bucket different than expected")
 			for i := 0; i < len(goldenFilesList); i++ {
-				func() {
-					goldenFilePtr, err := os.Open(goldenFilesList[i])
-					require.NoError(t, err)
-					defer func() { _ = goldenFilePtr.Close() }()
-
-					goldenFileContent, err := io.ReadAll(goldenFilePtr)
-					require.NoError(t, err)
-
-					cleanedFilePtr, err := os.Open(cleanedFilesList[i])
-					require.NoError(t, err)
-					defer func() { _ = cleanedFilePtr.Close() }()
-
-					cleanedFileContent, err := io.ReadAll(cleanedFilePtr)
-					require.NoError(t, err)
-
-					require.Equalf(t,
-						0, bytes.Compare(goldenFileContent, cleanedFileContent),
-						"comparing: %v against %v", goldenFilesList[i], cleanedFilesList[i],
-					)
-				}()
+				require.Equalf(t,
+					readGzippedFile(t, goldenFilesList[i]), readGzippedFile(t, cleanedFilesList[i]),
+					"comparing: %v against %v", goldenFilesList[i], cleanedFilesList[i],
+				)
 			}
 			err = os.RemoveAll(mockBucketLocation)
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestBatchDeleteTestConfigMode(t *testing.T) {
+	newDest := func(destType string, withEndpoint bool) *backendconfig.DestinationT {
+		destConfig := map[string]any{"bucketName": "regulation-test-data"}
+		if withEndpoint {
+			destConfig["endPoint"] = "http://localhost:9000"
+		}
+		return &backendconfig.DestinationT{
+			ID:                    "1234",
+			Config:                destConfig,
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: destType},
+		}
+	}
+	job := model.Job{ID: 1, WorkspaceID: "1001", DestinationID: "1234", Status: model.JobStatus{Status: model.JobStatusPending}}
+
+	newManager := func(t *testing.T) (*batch.BatchManager, *int) {
+		factoryCalls := new(int)
+		return &batch.BatchManager{FMFactory: func(settings *filemanager.Settings) (filemanager.FileManager, error) {
+			*factoryCalls++
+			fm, err := mockFileManagerFactory(settings)
+			if err == nil {
+				t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(mockBucketLocation)) })
+			}
+			return fm, err
+		}}, factoryCalls
+	}
+
+	t.Run("aborted for an S3 endpoint when blocked", func(t *testing.T) {
+		t.Setenv("RSERVER_FILE_MANAGER_S3_TEST_CONFIG_MODE", "block")
+		bm, factoryCalls := newManager(t)
+
+		status := bm.Delete(context.Background(), job, newDest("S3", true))
+		require.Equal(t, model.JobStatusAborted, status.Status)
+		require.ErrorIs(t, status.Error, testconfig.ErrBlocked)
+		require.Zero(t, *factoryCalls)
+	})
+
+	t.Run("S3_DATALAKE uses the S3 keys", func(t *testing.T) {
+		t.Setenv("RSERVER_FILE_MANAGER_S3_TEST_CONFIG_MODE", "block")
+		bm, factoryCalls := newManager(t)
+
+		status := bm.Delete(context.Background(), job, newDest("S3_DATALAKE", true))
+		require.Equal(t, model.JobStatusAborted, status.Status)
+		require.ErrorIs(t, status.Error, testconfig.ErrBlocked)
+		require.Zero(t, *factoryCalls)
+	})
+
+	t.Run("S3 without an endpoint is deleted from when blocked", func(t *testing.T) {
+		t.Setenv("RSERVER_FILE_MANAGER_S3_TEST_CONFIG_MODE", "block")
+		bm, factoryCalls := newManager(t)
+
+		status := bm.Delete(context.Background(), job, newDest("S3", false))
+		require.Equal(t, model.JobStatusComplete, status.Status)
+		require.NoError(t, status.Error)
+		require.Equal(t, 1, *factoryCalls)
+	})
+
+	t.Run("S3 with an endpoint reaches the file manager when reported", func(t *testing.T) {
+		t.Setenv("RSERVER_FILE_MANAGER_S3_TEST_CONFIG_MODE", "report")
+		bm, factoryCalls := newManager(t)
+
+		status := bm.Delete(context.Background(), job, newDest("S3", true))
+		require.Equal(t, model.JobStatusComplete, status.Status)
+		require.NoError(t, status.Error)
+		require.Equal(t, 1, *factoryCalls)
+	})
+}
+
+func TestBatchDeleteBlockPrivateIPs(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+
+	dest := &backendconfig.DestinationT{
+		ID: "1234",
+		Config: map[string]any{
+			"bucketName":      "regulation-test-data",
+			"endPoint":        strings.TrimPrefix(srv.URL, "http://"),
+			"accessKeyID":     "key",
+			"secretAccessKey": "secret",
+			"useSSL":          false,
+		},
+		DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "MINIO"},
+	}
+	job := model.Job{ID: 1, WorkspaceID: "1001", DestinationID: "1234", Status: model.JobStatus{Status: model.JobStatusPending}}
+	bm := batch.BatchManager{FMFactory: filemanager.New}
+
+	t.Run("loopback endpoint is refused when blocked", func(t *testing.T) {
+		t.Setenv("RSERVER_FILE_MANAGER_MINIO_BLOCK_PRIVATE_IPS", "true")
+
+		status := bm.Delete(context.Background(), job, dest)
+		require.Equal(t, model.JobStatusAborted, status.Status)
+		require.ErrorIs(t, status.Error, privateip.ErrDenied)
+		require.Zero(t, requests.Load())
+	})
+
+	t.Run("loopback endpoint is reached when only router settings block", func(t *testing.T) {
+		t.Setenv("RSERVER_ROUTER_BLOCK_PRIVATE_IPS", "true")
+		t.Setenv("RSERVER_ROUTER_MINIO_BLOCK_PRIVATE_IPS", "true")
+
+		_ = bm.Delete(context.Background(), job, dest)
+		require.Positive(t, requests.Load())
+	})
+
+	t.Run("loopback endpoint is reached when not blocked", func(t *testing.T) {
+		requests.Store(0)
+		_ = bm.Delete(context.Background(), job, dest)
+		require.Positive(t, requests.Load())
+	})
+}
+
+// readGzippedFile returns the decompressed contents of a gzipped file. The golden files are
+// compared after decompression because gzip's encoding is not stable across Go releases -
+// go1.27 changed compress/flate - while the records they hold must stay identical.
+func readGzippedFile(t *testing.T, path string) []byte {
+	t.Helper()
+
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	defer func() { _ = f.Close() }()
+
+	gzipReader, err := gzip.NewReader(f)
+	require.NoError(t, err)
+	defer func() { _ = gzipReader.Close() }()
+
+	content, err := io.ReadAll(gzipReader)
+	require.NoError(t, err)
+	return content
 }
 
 // creates a tmp directory and copy all the content of testData in it, to use it as mockBucket & store it in the mockFileManager struct.

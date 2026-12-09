@@ -6,6 +6,9 @@ rudder-server
 runtime.log
 dist/*
 workspaceConfig.json
+# namespace captures, raw and scrubbed: see backend-config/testdata/namespace_capture_fixtures.md
+v[12]-raw.json
+v[12]-anon.json
 **/node_modules
 imports/enterprise.go
 *.coverprofile
@@ -21,7 +24,6 @@ coverage.html
 *.orig
 build/wait-for-go/wait-for-go
 **/gomock_reflect_*/*
-ginkgo.report
 *.prof
 .cursor/*
 .claude/settings.local.json

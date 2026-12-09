@@ -9,6 +9,8 @@ import (
 	"github.com/samber/lo"
 	"github.com/xitongsys/parquet-go/writer"
 
+	"github.com/rudderlabs/rudder-go-kit/bytesize"
+
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
@@ -22,25 +24,20 @@ const (
 	parquetTimestampMicros = "type=INT64, convertedtype=TIMESTAMP_MICROS, repetitiontype=OPTIONAL"
 )
 
+// parquetTypesWithText is the Parquet type set used by RS and S3 datalake; Microsoft Fabric extends a copy with json.
+var parquetTypesWithText = map[string]string{
+	"bigint":   parquetInt64,
+	"int":      parquetInt64,
+	"boolean":  parquetBoolean,
+	"float":    parquetDouble,
+	"string":   parquetString,
+	"text":     parquetString,
+	"datetime": parquetTimestampMicros,
+}
+
 var rudderDataTypeToParquetDataType = map[string]map[string]string{
-	warehouseutils.RS: {
-		"bigint":   parquetInt64,
-		"int":      parquetInt64,
-		"boolean":  parquetBoolean,
-		"float":    parquetDouble,
-		"string":   parquetString,
-		"text":     parquetString,
-		"datetime": parquetTimestampMicros,
-	},
-	warehouseutils.S3Datalake: {
-		"bigint":   parquetInt64,
-		"int":      parquetInt64,
-		"boolean":  parquetBoolean,
-		"float":    parquetDouble,
-		"string":   parquetString,
-		"text":     parquetString,
-		"datetime": parquetTimestampMicros,
-	},
+	warehouseutils.RS:         parquetTypesWithText,
+	warehouseutils.S3Datalake: parquetTypesWithText,
 	warehouseutils.GCSDatalake: {
 		"int":      parquetInt64,
 		"boolean":  parquetBoolean,
@@ -62,14 +59,22 @@ var rudderDataTypeToParquetDataType = map[string]map[string]string{
 		"string":   parquetString,
 		"datetime": parquetTimestampMicros,
 	},
+	warehouseutils.MicrosoftFabric: lo.Assign(parquetTypesWithText, map[string]string{"json": parquetString}),
 }
 
 type parquetWriter struct {
-	writer     *writer.CSVWriter
-	fileWriter misc.BufferedWriter
+	writer         *writer.CSVWriter
+	fileWriter     misc.BufferedWriter
+	maxQueuedBytes int64
+	queuedBytes    int64
 }
 
-func createParquetWriter(outputFilePath string, schema model.TableSchema, destType string, maxParallelWriters int64, disableParquetColumnIndex bool) (LoadFileWriter, error) {
+const (
+	maxParquetQueuedBytes = 64 * bytesize.MB
+	cellOverhead          = 32 // Interface, string header, and allocation rounding cost 19–42 B per cell.
+)
+
+func createParquetWriter(outputFilePath string, schema model.TableSchema, destType string, maxParallelWriters int64, disableParquetColumnIndex bool, pageSize int64) (LoadFileWriter, error) {
 	bufWriter, err := misc.CreateBufferedWriter(outputFilePath)
 	if err != nil {
 		return nil, err
@@ -85,15 +90,43 @@ func createParquetWriter(outputFilePath string, schema model.TableSchema, destTy
 	if err != nil {
 		return nil, err
 	}
+	w.PageSize = pageSize
 
-	return &parquetWriter{
+	pw := &parquetWriter{
 		writer:     w,
 		fileWriter: bufWriter,
-	}, nil
+	}
+	// The default 8 KiB page path keeps parquet-go's existing flush behavior.
+	if pageSize > defaultParquetPageSize {
+		pw.maxQueuedBytes = maxParquetQueuedBytes
+	}
+	return pw, nil
 }
 
 func (p *parquetWriter) WriteRow(row []any) error {
-	return p.writer.Write(row)
+	if err := p.writer.Write(row); err != nil {
+		return err
+	}
+	if p.maxQueuedBytes == 0 {
+		return nil
+	}
+	p.queuedBytes += rowSize(row)
+	if p.queuedBytes < p.maxQueuedBytes {
+		return nil
+	}
+	p.queuedBytes = 0
+	return p.writer.Flush(false)
+}
+
+// rowSize estimates queued memory; parquet-go estimates every value as four bytes.
+func rowSize(row []any) (n int64) {
+	for _, v := range row {
+		n += cellOverhead
+		if s, ok := v.(string); ok {
+			n += int64(len(s))
+		}
+	}
+	return n
 }
 
 func (p *parquetWriter) Close() error {
@@ -131,7 +164,11 @@ func parquetSchema(schema model.TableSchema, destType string) ([]string, error) 
 
 	var pSchema []string
 	for _, col := range sortedTableColumns(schema) {
-		pType := fmt.Sprintf("name=%s, %s", warehouseutils.ToProviderCase(destType, col), whTypeMap[schema[col]])
+		parquetType, ok := whTypeMap[schema[col]]
+		if !ok {
+			return nil, fmt.Errorf("unsupported data type %q for parquet load files in warehouse %q", schema[col], destType)
+		}
+		pType := fmt.Sprintf("name=%s, %s", warehouseutils.ToProviderCase(destType, col), parquetType)
 		pSchema = append(pSchema, pType)
 	}
 	return pSchema, nil

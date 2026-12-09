@@ -331,6 +331,10 @@ func TestGetFailedRecords(t *testing.T) {
 		respBody             string
 	}{
 		{
+			// The captured message rides on the v2 leaf under the `error` key, alongside
+			// `record` and `code`, and is omitted entirely for a record the delegate
+			// captured nothing for - so a client of the previous shape sees exactly what
+			// it saw before.
 			name:                 "basic test - GetFailedRecords succeeds",
 			jobID:                "123",
 			endpoint:             prepURL("/{job_run_id}/failed-records", "123"),
@@ -351,12 +355,19 @@ func TestGetFailedRecords(t *testing.T) {
 							ID: "d1",
 							Records: []rsources.FailedRecord{
 								{Record: json.RawMessage(`{"id":"record_123"}`)},
+								{
+									Record: json.RawMessage(`{"id":"record_456"}`),
+									Code:   422,
+									// A structured message: it is a string on the wire,
+									// escaped, not an embedded object.
+									Error: `{"message":"invalid email"}`,
+								},
 							},
 						}},
 					}},
 				}},
 			},
-			respBody: `{"id":"123","tasks":[{"id":"t1","sources":[{"id":"s1","records":null,"destinations":[{"id":"d1","records":[{"record":{"id":"record_123"},"code":0}]}]}]}]}`,
+			respBody: `{"id":"123","tasks":[{"id":"t1","sources":[{"id":"s1","records":null,"destinations":[{"id":"d1","records":[{"record":{"id":"record_123"},"code":0},{"record":{"id":"record_456"},"code":422,"error":"{\"message\":\"invalid email\"}"}]}]}]}]}`,
 		},
 		{
 			name:                 "get failed records basic test with no failed records",
@@ -421,6 +432,32 @@ func TestGetFailedRecords(t *testing.T) {
 
 			require.Equal(t, tt.expectedResponseCode, resp.Code, "actual response code different than expected")
 			require.Equal(t, tt.respBody, string(body), "actual response body different than expected")
+		})
+	}
+}
+
+func TestFailedRecordsPagination(t *testing.T) {
+	for _, tc := range []struct {
+		name, query string
+		size        int
+		token       string
+		status      int
+	}{
+		{name: "token without size", query: "?pageToken=next", status: http.StatusBadRequest},
+		{name: "token with zero size", query: "?pageSize=0&pageToken=next", status: http.StatusBadRequest},
+		{name: "token with size", query: "?pageSize=2&pageToken=next", size: 2, token: "next", status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			service := rsources.NewMockJobService(ctrl)
+			handler := rsources_http.NewV2Handler(service, mock_logger.NewMockLogger(ctrl))
+			if tc.status == http.StatusOK {
+				service.EXPECT().GetFailedRecords(gomock.Any(), "123", rsources.JobFilter{}, rsources.PagingInfo{Size: tc.size, NextPageToken: tc.token}).Return(rsources.JobFailedRecordsV2{ID: "123"}, nil)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/123/failed-records"+tc.query, http.NoBody)
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+			require.Equal(t, tc.status, resp.Code)
 		})
 	}
 }

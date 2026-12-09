@@ -156,6 +156,7 @@ func (sh *sourcesHandler) AddFailedRecords(ctx context.Context, tx *sql.Tx, jobR
 		seenRecordIDs := make(map[string]struct{}, len(batch))
 		recordIDs := make([]string, 0, len(batch))
 		codes := make([]int64, 0, len(batch))
+		errorResponses := make([]string, 0, len(batch))
 		for _, rec := range batch {
 			if _, exists := seenRecordIDs[string(rec.Record)]; exists {
 				continue
@@ -164,13 +165,14 @@ func (sh *sourcesHandler) AddFailedRecords(ctx context.Context, tx *sql.Tx, jobR
 			ids = append(ids, id)
 			recordIDs = append(recordIDs, string(rec.Record))
 			codes = append(codes, int64(rec.Code))
+			errorResponses = append(errorResponses, rec.Error)
 		}
 
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO rsources_failed_keys_v2_records (id, record_id, code)
-			SELECT * FROM unnest($1::varchar(27)[], $2::text[], $3::numeric(4)[])
+			`INSERT INTO rsources_failed_keys_v2_records (id, record_id, code, error_response)
+			SELECT * FROM unnest($1::varchar(27)[], $2::text[], $3::numeric(4)[], $4::text[])
 			ON CONFLICT (id, record_id) DO UPDATE SET ts = NOW()`,
-			pq.Array(ids), pq.Array(recordIDs), pq.Array(codes),
+			pq.Array(ids), pq.Array(recordIDs), pq.Array(codes), pq.Array(errorResponses),
 		); err != nil {
 			return fmt.Errorf("inserting into rsources_failed_keys_v2_records: %w", err)
 		}
@@ -215,26 +217,47 @@ func (sh *sourcesHandler) GetFailedRecords(ctx context.Context, jobRunId string,
 		return JobFailedRecordsV2{ID: jobRunId}, fmt.Errorf("failed to get failed record ids: %w", err)
 	}
 
-	filters := "WHERE r.id = ANY($1)"
-	params := []any{pq.Array(ids)}
-	var limit string
-	if paging.Size > 0 {
-		filters = filters + fmt.Sprintf(` AND r.id >= $%[1]d AND r.record_id > $%[2]d`, len(params)+1, len(params)+2)
-		params = append(params, nextPageToken.ID, nextPageToken.RecordID)
-		limit = fmt.Sprintf(`LIMIT %d`, paging.Size)
-	}
-	sqlStatement := fmt.Sprintf(
-		`SELECT
+	const selectFrom = `SELECT
 			k.task_run_id,
 			k.source_id,
 			k.destination_id,
 			r.id,
 			r.record_id,
-			r.code
+			r.code,
+			r.error_response
 		FROM "rsources_failed_keys_v2_records" r
-		JOIN "rsources_failed_keys_v2" k ON r.id = k.id %[1]s
-		ORDER BY r.id, r.record_id ASC %[2]s`,
-		filters, limit)
+		JOIN "rsources_failed_keys_v2" k ON r.id = k.id`
+	var sqlStatement string
+	var params []any
+	var limit string
+	if paging.Size > 0 {
+		// Everything strictly after the cursor in (id, record_id) order, split in two:
+		// the rest of the cursor's id and all later ids. A single row-value comparison with
+		// r.id = ANY(...) makes the index scan start at the beginning of the cursor's id,
+		// so each page would read every record before the cursor.
+		// $2 = ANY($1) keeps a page token from reading records outside the job run.
+		var laterIDs []string
+		for _, id := range ids {
+			if id > nextPageToken.ID { // bytewise, matching the COLLATE "C" of id
+				laterIDs = append(laterIDs, id)
+			}
+		}
+		limit = fmt.Sprintf(`LIMIT %d`, paging.Size)
+		sqlStatement = fmt.Sprintf(
+			`(%[1]s
+			WHERE r.id = $2 AND $2 = ANY($1) AND r.record_id > $3
+			ORDER BY r.record_id %[2]s)
+			UNION ALL
+			(%[1]s
+			WHERE r.id = ANY($4)
+			ORDER BY r.id, r.record_id %[2]s)
+			ORDER BY 4, 5 %[2]s`,
+			selectFrom, limit)
+		params = []any{pq.Array(ids), nextPageToken.ID, nextPageToken.RecordID, pq.Array(laterIDs)}
+	} else {
+		sqlStatement = selectFrom + ` WHERE r.id = ANY($1) ORDER BY r.id, r.record_id ASC`
+		params = []any{pq.Array(ids)}
+	}
 
 	failedRecordsMap := map[JobTargetKey][]FailedRecord{}
 	rows, err := sh.readDB().QueryContext(ctx, sqlStatement, params...)
@@ -246,6 +269,7 @@ func (sh *sourcesHandler) GetFailedRecords(ctx context.Context, jobRunId string,
 	for rows.Next() {
 		var key JobTargetKey
 		var code int
+		var errorResponse string
 		err := rows.Scan(
 			&key.TaskRunID,
 			&key.SourceID,
@@ -253,11 +277,16 @@ func (sh *sourcesHandler) GetFailedRecords(ctx context.Context, jobRunId string,
 			&nextPageToken.ID,
 			&nextPageToken.RecordID,
 			&code,
+			&errorResponse,
 		)
 		if err != nil {
 			return JobFailedRecordsV2{ID: jobRunId}, err
 		}
-		failedRecordsMap[key] = append(failedRecordsMap[key], FailedRecord{Record: json.RawMessage(nextPageToken.RecordID), Code: code})
+		failedRecordsMap[key] = append(failedRecordsMap[key], FailedRecord{
+			Record: json.RawMessage(nextPageToken.RecordID),
+			Code:   code,
+			Error:  errorResponse,
+		})
 		queryResultSize++
 	}
 	if err := rows.Err(); err != nil {
@@ -453,6 +482,22 @@ func (sh *sourcesHandler) init(ctx context.Context) error {
 
 	const lockID = 100020001
 
+	// The shared tables are upgraded before the local ones. Logical replication
+	// streams local -> shared, so a column added locally first would have nowhere to
+	// land and replication would stay broken for as long as the two schemas disagree.
+	if sh.config.ShouldSetupSharedDB && sh.sharedDB != nil {
+		if err := withAdvisoryLock(ctx, sh.sharedDB, lockID, func(_ *sql.Tx) error {
+			sh.log.Debugn("setting up rsources tables for shared db", logger.NewStringField("sharedConn", sh.config.SharedConn))
+			if err := setupTables(ctx, sh.sharedDB, "shared", sh.log); err != nil {
+				return err
+			}
+			sh.log.Debugn("rsources tables for shared db setup successfully", logger.NewStringField("sharedConn", sh.config.SharedConn))
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
 	if err := withAdvisoryLock(ctx, sh.localDB, lockID, func(tx *sql.Tx) error {
 		sh.log.Debugn("setting up rsources tables", logger.NewStringField("hostname", sh.config.LocalHostname))
 		if err := setupTables(ctx, sh.localDB, sh.config.LocalHostname, sh.log); err != nil {
@@ -464,14 +509,10 @@ func (sh *sourcesHandler) init(ctx context.Context) error {
 		return err
 	}
 
+	// Replication is set up last: the publication it creates is on the local tables,
+	// so it cannot run before those exist.
 	if sh.config.ShouldSetupSharedDB && sh.sharedDB != nil {
 		if err := withAdvisoryLock(ctx, sh.sharedDB, lockID, func(_ *sql.Tx) error {
-			sh.log.Debugn("setting up rsources tables for shared db", logger.NewStringField("sharedConn", sh.config.SharedConn))
-			if err := setupTables(ctx, sh.sharedDB, "shared", sh.log); err != nil {
-				return err
-			}
-			sh.log.Debugn("rsources tables for shared db setup successfully", logger.NewStringField("sharedConn", sh.config.SharedConn))
-
 			sh.log.Debugn("setting up rsources logical replication", logger.NewStringField("hostname", sh.config.LocalHostname))
 			if err := sh.setupLogicalReplication(ctx); err != nil {
 				return fmt.Errorf("logical replication in %q: %w", sh.config.LocalHostname, err)
@@ -525,13 +566,37 @@ func setupFailedKeysTable(ctx context.Context, db *sql.DB, defaultDbName string,
 			return err
 		}
 	}
-	if _, err := db.ExecContext(ctx, `alter table rsources_failed_keys_v2_records add column if not exists code numeric(4) not null default 0`); err != nil {
+	if err := addColumnIfMissing(ctx, db, "rsources_failed_keys_v2_records", "code", "numeric(4) not null default 0"); err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, `alter table rsources_failed_keys_v2 add column if not exists ts timestamp not null default now()`); err != nil {
+	if err := addColumnIfMissing(ctx, db, "rsources_failed_keys_v2_records", "error_response", "text not null default ''"); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(ctx, db, "rsources_failed_keys_v2", "ts", "timestamp not null default now()"); err != nil {
 		return err
 	}
 
+	return nil
+}
+
+// addColumnIfMissing runs the ALTER TABLE only when the column is not in the catalog yet.
+// "add column if not exists" alone is not enough: it takes an ACCESS EXCLUSIVE lock even when the
+// column exists, so on every startup it waits behind any long-running query on the table and,
+// while waiting, blocks every query that comes after it.
+func addColumnIfMissing(ctx context.Context, db *sql.DB, table, column, definition string) error {
+	var exists bool
+	if err := db.QueryRowContext(ctx, `select exists (
+		select 1 from information_schema.columns
+		where table_schema = current_schema() and table_name = $1 and column_name = $2
+	)`, table, column).Scan(&exists); err != nil {
+		return fmt.Errorf("checking if column %s.%s exists: %w", table, column, err)
+	}
+	if exists {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, fmt.Sprintf(`alter table %s add column if not exists %s %s`, pq.QuoteIdentifier(table), pq.QuoteIdentifier(column), definition)); err != nil {
+		return fmt.Errorf("adding column %s.%s: %w", table, column, err)
+	}
 	return nil
 }
 
@@ -555,6 +620,15 @@ func setupStatsTable(ctx context.Context, db *sql.DB, defaultDbName string, log 
 		} else {
 			return err
 		}
+	}
+	// "create index if not exists" takes a SHARE lock on the table before it checks the name, so it
+	// waits behind any open write transaction on rsources_stats even when the index exists.
+	var indexExists bool
+	if err := db.QueryRowContext(ctx, `select to_regclass('rsources_stats_job_run_id_idx') is not null`).Scan(&indexExists); err != nil {
+		return fmt.Errorf("checking if index rsources_stats_job_run_id_idx exists: %w", err)
+	}
+	if indexExists {
+		return nil
 	}
 	if _, err := db.ExecContext(ctx, `create index if not exists rsources_stats_job_run_id_idx on "rsources_stats" (job_run_id)`); err != nil {
 		return err

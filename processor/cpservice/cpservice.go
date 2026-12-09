@@ -31,20 +31,10 @@ import (
 // registers as. It must match cp-router's allowed-services list.
 const ServiceName = "rudderstack-processor"
 
-// Forwarder forwards a control-plane transformation-test request to a target
-// pyt transformer's baseURL, one method per pyt endpoint, returning the pyt
-// HTTP status and body. It is satisfied by *user_transformer.Client, reusing the
-// processor's existing transformer HTTP client (connection pooling, cold-start
-// retry).
+// Forwarder forwards a control-plane transformation-test request to a PYT pod.
 //
-// baseURL is resolved by the caller: [Service.Forward] passes the freshly
-// created ephemeral pyt Service's address for execution ops (test, testRun)
-// and the static AST deployment URL for AST ops (testLibrary, extractLibs).
-// workspaceID is carried through for logging/metrics only.
-//
-// NOTE: this path handles Python transformation tests only. JavaScript tests
-// stay on rudder-transformer and never reach the processor; routing JS here
-// would require its own handling.
+// NOTE: this path handles Python transformation tests only. JS tests stay on rudder-transformer and never reach the
+// processor.
 type Forwarder interface {
 	Test(ctx context.Context, baseURL, workspaceID string, payload []byte) (statusCode int, body []byte, err error)
 	TestRun(ctx context.Context, baseURL, workspaceID string, payload []byte) (statusCode int, body []byte, err error)
@@ -62,6 +52,7 @@ type Service struct {
 	proto.UnimplementedProcessorServiceServer
 
 	log             logger.Logger
+	stat            stats.Stats
 	deployer        pytdeployer.Deployer
 	forwarder       Forwarder
 	staticASTURL    string
@@ -117,6 +108,7 @@ func (u *unavailableDeployer) RunOnEphemeral(
 func NewService(conf *config.Config, log logger.Logger, stat stats.Stats, opts ...ServiceOpt) *Service {
 	s := &Service{
 		log:             log.Child("cpservice"),
+		stat:            stat,
 		staticASTURL:    conf.GetStringVar("", "Processor.pytTestStaticASTURL"),
 		prodURLTemplate: conf.GetStringVar(user_transformer.DefaultPerWorkspacePyTURLTemplate, "Processor.UserTransformer.perWorkspacePyTURLTemplate"),
 		prodRouted:      conf.GetReloadableStringMapVar(nil, "Processor.pytTestOverrides.routeToProduction"),
@@ -125,7 +117,7 @@ func NewService(conf *config.Config, log logger.Logger, stat stats.Stats, opts .
 		opt(s)
 	}
 	if s.deployer == nil {
-		deployer, err := pytdeployer.New(conf, log)
+		deployer, err := pytdeployer.New(conf, log, stat)
 		if err != nil {
 			log.Warnn("ephemeral pyt deployer unavailable; execution test ops will fail", obskit.Error(err))
 			deployer = &unavailableDeployer{err: err}

@@ -26,19 +26,29 @@ const (
 	BotFlaggedStatus  = "bot_flagged"
 	BotDetectedStatus = "bot_detected"
 
-	// Module names
+	// Module names, in the order the pipeline reports them
+	GATEWAY_INGESTED       = "gw_ingested"
+	USER_SUPPRESSION       = "user_suppression"
 	BOT_MANAGEMENT         = "bot_management"
 	EVENT_BLOCKING         = "event_blocking"
+	DEDUP                  = "dedup"
 	GATEWAY                = "gateway"
-	DESTINATION_FILTER     = "destination_filter"
 	SOURCE_HYDRATION       = "source_hydration"
 	TRACKINGPLAN_VALIDATOR = "tracking_plan_validator"
+	SOURCE_OUT             = "source_out"
+	DESTINATION_ENTER      = "destination_enter"
+	DESTINATION_FILTER     = "destination_filter"
 	USER_TRANSFORMER       = "user_transformer"
 	EVENT_FILTER           = "event_filter"
 	DEST_TRANSFORMER       = "dest_transformer"
 	ROUTER                 = "router"
 	BATCH_ROUTER           = "batch_router"
 	WAREHOUSE              = "warehouse"
+
+	// destination_filter statuses (per-destination visibility, at the destination_enter boundary)
+	FilteredIntegrationStatus   = "filtered_integration"
+	FilteredConsentStatus       = "filtered_consent"
+	FilteredNoDestinationStatus = "filtered_no_destination"
 )
 
 var (
@@ -226,41 +236,32 @@ func PUReportedMetricToEDReportsDB(
 	}
 
 	return &EDReportsDB{
-		EDInstanceDetails: EDInstanceDetails{
-			WorkspaceID: params.WorkspaceID,
-			Namespace:   params.Namespace,
-			InstanceID:  params.InstanceID,
-		},
-		EDConnectionDetails: EDConnectionDetails{
-			SourceID:                metric.SourceID,
-			DestinationID:           metric.DestinationID,
-			SourceDefinitionId:      metric.SourceDefinitionID,
-			DestinationDefinitionId: params.DestinationDefinitionID,
-			DestType:                params.DestType,
-		},
-		ReportMetadata: ReportMetadata{
-			ReportedAt: time.Now().UTC().Unix() / 60,
-		},
-		PU: metric.PU,
-		EDErrorDetails: EDErrorDetails{
-			EDErrorDetailsKey: EDErrorDetailsKey{
-				StatusCode:   statusCode,
-				ErrorCode:    params.ErrorDetails.Code,
-				ErrorMessage: params.ErrorDetails.Message,
-				EventType:    eventType,
-				EventName:    eventName,
-			},
-			SampleResponse: sampleResponse,
-			SampleEvent:    sampleEvent,
-			ErrorCount:     count,
-		},
-		Count: count,
+		WorkspaceID:             params.WorkspaceID,
+		Namespace:               params.Namespace,
+		InstanceID:              params.InstanceID,
+		SourceID:                metric.SourceID,
+		DestinationID:           metric.DestinationID,
+		SourceDefinitionId:      metric.SourceDefinitionID,
+		DestinationDefinitionId: params.DestinationDefinitionID,
+		DestType:                params.DestType,
+		ReportedAt:              time.Now().UTC().Unix() / 60,
+		PU:                      metric.PU,
+		StatusCode:              statusCode,
+		ErrorCode:               params.ErrorDetails.Code,
+		ErrorMessage:            params.ErrorDetails.Message,
+		EventType:               eventType,
+		EventName:               eventName,
+		SampleResponse:          sampleResponse,
+		SampleEvent:             sampleEvent,
+		ErrorCount:              count,
+		Count:                   count,
 	}
 }
 
-func CreatePUDetails(inPU, pu string, terminalPU, initialPU bool) *PUDetails {
+// CreatePUDetails creates the details of a processing unit. Producers no longer set InPU: the field
+// stays on PUDetails for the wire and the reports table, and is always empty.
+func CreatePUDetails(pu string, terminalPU, initialPU bool) *PUDetails {
 	return &PUDetails{
-		InPU:       inPU,
 		PU:         pu,
 		TerminalPU: terminalPU,
 		InitialPU:  initialPU,

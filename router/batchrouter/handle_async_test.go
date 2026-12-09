@@ -23,6 +23,7 @@ import (
 	"github.com/rudderlabs/rudder-server/jobsdb"
 	mocksJobsDB "github.com/rudderlabs/rudder-server/mocks/jobsdb"
 	mockdestinationdebugger "github.com/rudderlabs/rudder-server/mocks/services/debugger/destination"
+	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
 	routerutils "github.com/rudderlabs/rudder-server/router/utils"
 	destinationdebugger "github.com/rudderlabs/rudder-server/services/debugger/destination"
@@ -63,6 +64,8 @@ func defaultHandle(destType string) *Handle {
 	batchRouter.setupReloadableVars()
 	batchRouter.logger = logger.NOP
 	batchRouter.conf = config.Default
+	batchRouter.asyncManagerFactory = asyncdestinationmanager.NewManager
+	batchRouter.rsourcesSyncSettings = rsources.NewStaticSyncSettingDelegate("", nil)
 	batchRouter.adaptiveLimit = func(i int64) int64 {
 		return i
 	}
@@ -70,6 +73,17 @@ func defaultHandle(destType string) *Handle {
 		return time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	}
 	return batchRouter
+}
+
+// useMemStats replaces stats.Default with an in-memory store until the test ends.
+func useMemStats(t *testing.T) *memstats.Store {
+	t.Helper()
+	statsStore, err := memstats.New()
+	require.NoError(t, err)
+	originalStats := stats.Default
+	stats.Default = statsStore
+	t.Cleanup(func() { stats.Default = originalStats })
+	return statsStore
 }
 
 func TestAsyncDestinationManager(t *testing.T) {
@@ -360,11 +374,8 @@ func TestAsyncDestinationManager(t *testing.T) {
 		batchRouter.jobsDB = mockBatchRouterJobsDB
 		batchRouter.debugger = mockDestinationDebugger
 
-		statsStore, err := memstats.New()
-		require.NoError(t, err)
+		statsStore := useMemStats(t)
 
-		batchRouter.asyncPollTimeStat = statsStore.NewStat("async_poll_time", stats.TimerType)
-		batchRouter.asyncAbortedJobCount = statsStore.NewStat("async_aborted_job_count", stats.CountType)
 		batchRouter.asyncGetImportingIterations = statsStore.NewStat("async_get_importing_iterations", stats.HistogramType)
 
 		mockBatchRouterJobsDB.EXPECT().GetImporting(
@@ -447,8 +458,12 @@ func TestAsyncDestinationManager(t *testing.T) {
 			batchRouter.pollAsyncStatus(ctx)
 		}()
 		<-done
-		require.EqualValues(t, 1, statsStore.Get("async_aborted_job_count", stats.Tags{}).LastValue())
+		require.EqualValues(t, 1, statsStore.Get("async_aborted_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
 		require.EqualValues(t, 1, statsStore.Get("async_get_importing_iterations", stats.Tags{}).LastValue())
+		require.Len(t, statsStore.Get("async_find_import_time", batchRouter.asyncDestinationTags("destinationID")).Durations(), 1)
+		require.Len(t, statsStore.Get("async_get_importing_time", batchRouter.asyncDestinationTags("destinationID")).Durations(), 1)
+		require.Len(t, statsStore.Get("async_poll_status_update_time", batchRouter.asyncDestinationTags("destinationID")).Durations(), 1)
+		require.Len(t, statsStore.Get("async_import_duration", batchRouter.asyncDestinationTags("destinationID")).Durations(), 1)
 	})
 	t.Run("Poll (StatusCode=StatusOK)", func(t *testing.T) {
 		t.Run("not HasFailed and HasWarning", func(t *testing.T) {
@@ -463,11 +478,8 @@ func TestAsyncDestinationManager(t *testing.T) {
 			batchRouter.jobsDB = mockBatchRouterJobsDB
 			batchRouter.debugger = mockDestinationDebugger
 
-			statsStore, err := memstats.New()
-			require.NoError(t, err)
+			statsStore := useMemStats(t)
 
-			batchRouter.asyncPollTimeStat = statsStore.NewStat("async_poll_time", stats.TimerType)
-			batchRouter.asyncSuccessfulJobCount = statsStore.NewStat("async_successful_job_count", stats.CountType)
 			batchRouter.asyncGetImportingIterations = statsStore.NewStat("async_get_importing_iterations", stats.HistogramType)
 
 			mockBatchRouterJobsDB.EXPECT().GetImporting(
@@ -554,7 +566,7 @@ func TestAsyncDestinationManager(t *testing.T) {
 				batchRouter.pollAsyncStatus(ctx)
 			}()
 			<-done
-			require.EqualValues(t, 1, statsStore.Get("async_successful_job_count", stats.Tags{}).LastValue())
+			require.EqualValues(t, 1, statsStore.Get("async_successful_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
 		})
 		t.Run("HasFailed and HasWarning", func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 1000*time.Second)
@@ -571,14 +583,8 @@ func TestAsyncDestinationManager(t *testing.T) {
 			batchRouter.jobsDB = mockBatchRouterJobsDB
 			batchRouter.debugger = mockDestinationDebugger
 
-			statsStore, err := memstats.New()
-			require.NoError(t, err)
+			statsStore := useMemStats(t)
 
-			batchRouter.asyncPollTimeStat = statsStore.NewStat("async_poll_time", stats.TimerType)
-			batchRouter.asyncFailedJobsTimeStat = statsStore.NewStat("async_failed_job_poll_time", stats.TimerType)
-			batchRouter.asyncSuccessfulJobCount = statsStore.NewStat("async_successful_job_count", stats.CountType)
-			batchRouter.asyncFailedJobCount = statsStore.NewStat("async_failed_job_count", stats.CountType)
-			batchRouter.asyncAbortedJobCount = statsStore.NewStat("async_aborted_job_count", stats.CountType)
 			batchRouter.asyncGetImportingIterations = statsStore.NewStat("async_get_importing_iterations", stats.HistogramType)
 
 			mockBatchRouterJobsDB.EXPECT().GetImporting(
@@ -707,9 +713,9 @@ func TestAsyncDestinationManager(t *testing.T) {
 				batchRouter.pollAsyncStatus(ctx)
 			}()
 			<-done
-			require.EqualValues(t, 2, statsStore.Get("async_successful_job_count", stats.Tags{}).LastValue())
-			require.EqualValues(t, 1, statsStore.Get("async_failed_job_count", stats.Tags{}).LastValue())
-			require.EqualValues(t, 1, statsStore.Get("async_aborted_job_count", stats.Tags{}).LastValue())
+			require.EqualValues(t, 2, statsStore.Get("async_successful_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
+			require.EqualValues(t, 1, statsStore.Get("async_failed_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
+			require.EqualValues(t, 1, statsStore.Get("async_aborted_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
 		})
 	})
 	t.Run("Poll (StatusCode not StatusOK and StatusBadRequest)", func(t *testing.T) {
@@ -727,11 +733,8 @@ func TestAsyncDestinationManager(t *testing.T) {
 		batchRouter.jobsDB = mockBatchRouterJobsDB
 		batchRouter.debugger = mockDestinationDebugger
 
-		statsStore, err := memstats.New()
-		require.NoError(t, err)
+		statsStore := useMemStats(t)
 
-		batchRouter.asyncPollTimeStat = statsStore.NewStat("async_poll_time", stats.TimerType)
-		batchRouter.asyncFailedJobCount = statsStore.NewStat("async_failed_job_count", stats.CountType)
 		batchRouter.asyncGetImportingIterations = statsStore.NewStat("async_get_importing_iterations", stats.HistogramType)
 
 		mockBatchRouterJobsDB.EXPECT().GetImporting(
@@ -816,7 +819,7 @@ func TestAsyncDestinationManager(t *testing.T) {
 			batchRouter.pollAsyncStatus(ctx)
 		}()
 		<-done
-		require.EqualValues(t, 1, statsStore.Get("async_failed_job_count", stats.Tags{}).LastValue())
+		require.EqualValues(t, 1, statsStore.Get("async_failed_job_count", batchRouter.asyncDestinationTags("destinationID")).LastValue())
 	})
 	t.Run("SendJobsToStorage", func(t *testing.T) {
 		t.Run("Invalid Destination", func(t *testing.T) {
@@ -837,6 +840,9 @@ func TestAsyncDestinationManager(t *testing.T) {
 
 			batchRouter := defaultHandle(destType)
 			batchRouter.initAsyncDestinationStruct(&destination)
+			invalidManager, ok := batchRouter.asyncDestinationStruct[destination.ID].Manager.(*common.InvalidManager)
+			require.True(t, ok)
+			require.Equal(t, batchRouter.now(), invalidManager.FailedAt)
 			mockCtrl := gomock.NewController(t)
 			mockJobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
 			batchRouter.jobsDB = mockJobsDB
@@ -900,12 +906,10 @@ func TestAsyncDestinationManager(t *testing.T) {
 		}).Return(nil)
 
 		batchRouter.setMultipleJobStatus(setMultipleJobStatusParams{
-			asyncJobMetadata: asyncJobMetadata{
-				AttemptNums:       map[int64]int{jobID: 1},
-				FirstAttemptedAts: map[int64]time.Time{jobID: firstAttempt},
-				JobParameters:     map[int64]stdjson.RawMessage{jobID: jobParameters},
-				PartitionIDs:      map[int64]string{jobID: "partition-1"},
-			},
+			AttemptNums:       map[int64]int{jobID: 1},
+			FirstAttemptedAts: map[int64]time.Time{jobID: firstAttempt},
+			JobParameters:     map[int64]stdjson.RawMessage{jobID: jobParameters},
+			PartitionIDs:      map[int64]string{jobID: "partition-1"},
 			AsyncOutput: common.AsyncUploadOutput{
 				DestinationID: "destinationID",
 				FailedJobIDs:  []int64{jobID},

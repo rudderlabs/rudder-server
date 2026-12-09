@@ -103,7 +103,10 @@ func newDestination(t *testing.T, manager *CustomManagerT, dest backendconfig.De
 }
 
 func newClientAttempt(t *testing.T, manager *CustomManagerT, destId string, attempt int, errorString string) {
-	err := manager.newClient(destId)
+	dest := manager.destinations[destId]
+	dest.mu.Lock()
+	err := dest.newClient(manager.createClient)
+	dest.mu.Unlock()
 	assert.NotNil(t, err, "it should return an error for attempt no %d", attempt)
 	assert.True(t, strings.HasPrefix(err.Error(), errorString), fmt.Sprintf("error %s should start with %s for attempt no %d", err.Error(), errorString, attempt))
 }
@@ -145,14 +148,65 @@ func TestSendDataWithStreamDestination(t *testing.T) {
 	}
 	err := customManager.onNewDestination(someDestination)
 	assert.Nil(t, err)
-	assert.NotNil(t, customManager.client[someDestination.ID])
+	assert.NotNil(t, customManager.destinations[someDestination.ID].client)
 
 	ctrl := gomock.NewController(t)
 	mockProducer := mock_streammanager.NewMockStreamProducer(ctrl)
-	customManager.client[someDestination.ID].client = mockProducer
+	customManager.destinations[someDestination.ID].client.client = mockProducer
 	event := json.RawMessage{}
 	mockProducer.EXPECT().Produce(event, someDestination.Config).Times(1)
 	customManager.SendData(event, someDestination.ID)
+}
+
+func TestSendDataDuringConfigChangeOfAnotherDestination(t *testing.T) {
+	initCustomerManager()
+	customManager := New("LAMBDA", Opts{}).(*CustomManagerT)
+	lambdaDestination := func(id string, destConfig map[string]any) backendconfig.DestinationT {
+		return backendconfig.DestinationT{
+			ID:                    id,
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "LAMBDA"},
+			Config:                destConfig,
+			Enabled:               true,
+		}
+	}
+
+	require.NoError(t, customManager.onNewDestination(lambdaDestination("withClient", map[string]any{"region": "us-east-1"})))
+	// without a region the client can't be created, so every SendData tries to create it again
+	require.Error(t, customManager.onNewDestination(lambdaDestination("withoutClient", map[string]any{})))
+
+	// an empty payload makes the lambda producer return before any network call
+	event := json.RawMessage(`{}`)
+	var wg, sendersStarted sync.WaitGroup
+	configChangesDone := make(chan struct{})
+	sendUntilDone := func(destID, expectedRespBody string) {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			statusCode, respBody := customManager.SendData(event, destID)
+			assert.Equal(t, http.StatusBadRequest, statusCode)
+			assert.Contains(t, respBody, expectedRespBody)
+			if i == 0 {
+				sendersStarted.Done()
+			}
+			select {
+			case <-configChangesDone:
+				return
+			default:
+			}
+		}
+	}
+	wg.Add(3)
+	sendersStarted.Add(2)
+	go sendUntilDone("withClient", "[Lambda] error :: Invalid payload")
+	go sendUntilDone("withoutClient", "[CDM LAMBDA] Unable to create client for withoutClient")
+	go func() {
+		defer wg.Done()
+		defer close(configChangesDone)
+		sendersStarted.Wait() // so that the config changes overlap with the sends
+		for i := range 100 {
+			assert.NoError(t, customManager.onNewDestination(lambdaDestination("changing", map[string]any{"region": "us-east-1", "version": i})))
+		}
+	}()
+	wg.Wait()
 }
 
 type transformedResponseJSON struct {
@@ -1144,10 +1198,7 @@ func BenchmarkRedisHighNoOfEvents(b *testing.B) {
 	customManager := &CustomManagerT{
 		destType:                 "REDIS",
 		managerType:              KV,
-		client:                   make(map[string]*clientHolder),
-		clientMu:                 make(map[string]*sync.RWMutex),
-		config:                   make(map[string]backendconfig.DestinationT),
-		breaker:                  make(map[string]*breakerHolder),
+		destinations:             make(map[string]*destinationState),
 		backendConfigInitialized: make(chan struct{}),
 	}
 	someDestination := backendconfig.DestinationT{

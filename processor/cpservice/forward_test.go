@@ -3,7 +3,12 @@ package cpservice
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -14,7 +19,10 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/rudder-go-kit/stats/memstats"
 
+	transformerclient "github.com/rudderlabs/rudder-server/internal/transformer-client"
+	"github.com/rudderlabs/rudder-server/processor/internal/transformer/user_transformer"
 	proto "github.com/rudderlabs/rudder-server/proto/processor"
 )
 
@@ -136,6 +144,8 @@ func TestForward(t *testing.T) {
 			require.Zero(t, deployer.calls.Load(), "a prod-routed workspace must never touch the deployer")
 			require.Equal(t, "http://pyt-ws-prod-routed:8080", fwd.gotBaseURL,
 				"the forward must target the workspace's production pyt deployment")
+			require.Equal(t, "ws-prod-routed", fwd.gotWorkspaceID,
+				"the production pod checks the forwarded workspace against its own")
 		}
 
 		// AST ops stay on the static AST deployment even for flagged workspaces.
@@ -200,7 +210,7 @@ func TestForward(t *testing.T) {
 		// No WithDeployer override: NewService tries to build a real k8s-backed
 		// deployer, which fails outside a cluster/without a kubeconfig, and
 		// falls back to unavailableDeployer.
-		svc := NewService(conf, logger.NOP, nil, WithForwarder(fwd))
+		svc := NewService(conf, logger.NOP, stats.NOP, WithForwarder(fwd))
 
 		_, err := svc.Forward(context.Background(), &proto.ForwardRequest{Op: proto.Op_OP_TEST, WorkspaceId: "ws-1"})
 		require.Equal(t, codes.FailedPrecondition, status.Code(err),
@@ -226,6 +236,154 @@ func TestForward(t *testing.T) {
 		_, err := svc.Forward(context.Background(), &proto.ForwardRequest{Op: proto.Op_OP_TEST, WorkspaceId: "ws-1"})
 		require.Equal(t, codes.Unavailable, status.Code(err))
 	})
+
+	t.Run("emits total and request timers tagged by op, route and workspace", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			op        proto.Op
+			prodRoute bool
+			fwdErr    error
+			wantRoute string
+		}{
+			{"execution op on an ephemeral deployment", proto.Op_OP_TEST, false, nil, "ephemeral"},
+			{"execution op routed to production", proto.Op_OP_TEST_RUN, true, nil, "production"},
+			{"AST op on the static deployment", proto.Op_OP_TEST_LIBRARY, false, nil, "static"},
+			{"emitted on a failed forward too", proto.Op_OP_TEST, false, errors.New("connection refused"), "ephemeral"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				statsStore, err := memstats.New()
+				require.NoError(t, err)
+				conf := config.New()
+				conf.Set("Processor.pytTestStaticASTURL", staticASTURL)
+				if tc.prodRoute {
+					conf.Set("Processor.pytTestOverrides.routeToProduction", map[string]any{"ws-1": true})
+				}
+				// The real forwarder returns no status code alongside an error.
+				fwdStatus := 200
+				if tc.fwdErr != nil {
+					fwdStatus = 0
+				}
+				svc := NewService(conf, logger.NOP, statsStore,
+					WithDeployer(&fakeDeployer{baseURL: "http://pyt-test-abc.ns.svc:8080"}),
+					WithForwarder(&fakeForwarder{statusCode: fwdStatus, err: tc.fwdErr}))
+
+				_, err = svc.Forward(context.Background(), &proto.ForwardRequest{Op: tc.op, WorkspaceId: "ws-1"})
+				if tc.fwdErr != nil {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+
+				wantTags := stats.Tags{
+					"op":          tc.op.String(),
+					"route":       tc.wantRoute,
+					"workspaceId": "ws-1",
+					"success":     strconv.FormatBool(tc.fwdErr == nil),
+				}
+				metrics := statsStore.GetByName("processor_pyt_forward_rpc_time")
+				require.Len(t, metrics, 1)
+				require.Equal(t, wantTags, metrics[0].Tags)
+
+				wantReqTags := stats.Tags{
+					"op":          tc.op.String(),
+					"route":       tc.wantRoute,
+					"workspaceId": "ws-1",
+					"success":     strconv.FormatBool(tc.fwdErr == nil),
+				}
+				execMetrics := statsStore.GetByName("processor_pyt_request_handle_time")
+				require.Len(t, execMetrics, 1, "the forward ran, so the request timer must have a sample too")
+				require.Equal(t, wantReqTags, execMetrics[0].Tags)
+			})
+		}
+	})
+
+	t.Run("no request timer when the deployer fails before forwarding", func(t *testing.T) {
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		conf := config.New()
+		conf.Set("Processor.pytTestStaticASTURL", staticASTURL)
+		svc := NewService(conf, logger.NOP, statsStore,
+			WithDeployer(&fakeDeployer{err: errors.New("create failed")}),
+			WithForwarder(&fakeForwarder{statusCode: 200}))
+
+		_, err = svc.Forward(context.Background(), &proto.ForwardRequest{Op: proto.Op_OP_TEST, WorkspaceId: "ws-1"})
+		require.Error(t, err)
+
+		require.Empty(t, statsStore.GetByName("processor_pyt_request_handle_time"),
+			"no request was made, so no request sample must be recorded")
+		rpcMetrics := statsStore.GetByName("processor_pyt_forward_rpc_time")
+		require.Len(t, rpcMetrics, 1, "the total timer still records the failed attempt")
+		require.Equal(t, "false", rpcMetrics[0].Tags["success"],
+			"a deployer failure must be distinguishable from a slow success")
+	})
+
+	t.Run("no timers when the request is rejected before forwarding", func(t *testing.T) {
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		conf := config.New()
+		conf.Set("Processor.pytTestStaticASTURL", staticASTURL)
+		svc := NewService(conf, logger.NOP, statsStore,
+			WithDeployer(&fakeDeployer{}), WithForwarder(&fakeForwarder{}))
+
+		_, err = svc.Forward(context.Background(), &proto.ForwardRequest{Op: proto.Op_OP_UNSPECIFIED, WorkspaceId: "ws-1"})
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		_, err = svc.Forward(context.Background(), &proto.ForwardRequest{Op: proto.Op_OP_TEST, WorkspaceId: "a@evil.com#"})
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+		require.Empty(t, statsStore.GetByName("processor_pyt_forward_rpc_time"))
+	})
+}
+
+// TestForwardProductionRouteSendsWorkspaceHeader runs Forward with the real user_transformer client, so the header the
+// production pod checks is asserted on the wire rather than on a fake forwarder's arguments.
+func TestForwardProductionRouteSendsWorkspaceHeader(t *testing.T) {
+	type hit struct{ path, workspaceID string }
+	var (
+		mu   sync.Mutex
+		hits []hit
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		hits = append(hits, hit{r.URL.Path, r.Header.Get(transformerclient.HeaderWorkspaceID)})
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	conf := config.New()
+	conf.Set("Processor.pytTestOverrides.routeToProduction", map[string]any{"WS-Prod-Routed": true})
+	// No {workspaceID} placeholder: every production URL is the test server.
+	conf.Set("Processor.UserTransformer.perWorkspacePyTURLTemplate", srv.URL)
+	forwarder := user_transformer.New(conf, logger.NOP, stats.NOP)
+	deployer := &fakeDeployer{err: errors.New("must never be called")}
+	svc := newService(t, conf, deployer, forwarder)
+
+	for _, tc := range []struct {
+		op       proto.Op
+		wantPath string
+	}{
+		{proto.Op_OP_TEST, "/test"},
+		{proto.Op_OP_TEST_RUN, "/testRun"},
+	} {
+		t.Run(tc.op.String(), func(t *testing.T) {
+			mu.Lock()
+			hits = nil
+			mu.Unlock()
+
+			resp, err := svc.Forward(context.Background(),
+				&proto.ForwardRequest{Op: tc.op, WorkspaceId: "WS-Prod-Routed", Payload: []byte(`{}`)})
+			require.NoError(t, err)
+			require.Equal(t, int32(http.StatusOK), resp.StatusCode)
+			require.Zero(t, deployer.calls.Load(), "a prod-routed workspace must never touch the deployer")
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, []hit{{tc.wantPath, "WS-Prod-Routed"}}, hits,
+				"the workspace id goes out as the request gave it, case included")
+		})
+	}
 }
 
 // fakeForwarder records which endpoint method was called (and the baseURL it
@@ -288,5 +446,5 @@ func newService(t *testing.T, conf *config.Config, deployer *fakeDeployer, fwd F
 		conf = config.New()
 	}
 	conf.Set("Processor.pytTestStaticASTURL", staticASTURL)
-	return NewService(conf, logger.NOP, nil, WithDeployer(deployer), WithForwarder(fwd))
+	return NewService(conf, logger.NOP, stats.NOP, WithDeployer(deployer), WithForwarder(fwd))
 }

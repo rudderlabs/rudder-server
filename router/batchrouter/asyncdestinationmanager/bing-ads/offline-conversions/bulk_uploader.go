@@ -24,6 +24,7 @@ func NewBingAdsBulkUploader(logger logger.Logger, statsFactory stats.Stats, dest
 	return &BingAdsBulkUploader{
 		isHashRequired: isHashRequired,
 		destName:       destName,
+		apiProtocol:    string(bingads.ProtocolSOAP), //nolint:staticcheck // Direct callers still use the SOAP default.
 		service:        service,
 		logger:         logger.Child("BingAds").Child("BingAdsBulkUploader"),
 		statsFactory:   statsFactory,
@@ -69,14 +70,14 @@ func (b *BingAdsBulkUploader) Transform(job *jobsdb.JobT) (string, error) {
 		}
 	}
 
-	err = validateAndTransformTimeFields(fields)
+	err = validateAndTransformTimeFields(fields, event.Action)
 	if err != nil {
 		return payload, err
 	}
 
 	// validate for mscklid
 	clickID, hasClickID := fields["microsoftClickId"]
-	enhancedConversionProvided := hasClickID && clickID != ""
+	enhancedConversionProvided := hasClickID && clickID != nil && clickID != ""
 
 	// Check for enhanced conversion fields: email or phone.
 	if !enhancedConversionProvided {
@@ -90,9 +91,11 @@ func (b *BingAdsBulkUploader) Transform(job *jobsdb.JobT) (string, error) {
 
 	// Convert all fields to string as customer can provide it as integer or float
 	fields = lo.MapValues(fields, func(value any, key string) any {
-		_, ok := value.(string)
-		if ok {
-			return value
+		if value == nil {
+			return ""
+		}
+		if s, ok := value.(string); ok {
+			return s
 		}
 		return fmt.Sprintf("%v", value)
 	})
@@ -167,8 +170,9 @@ func (b *BingAdsBulkUploader) Upload(_ context.Context, asyncDestStruct *common.
 		}
 	}
 	uploadRetryableStat := b.statsFactory.NewTaggedStat("events_over_prescribed_limit", stats.CountType, map[string]string{
-		"module":   "batch_router",
-		"destType": b.destName,
+		"module":       "batch_router",
+		"destType":     b.destName,
+		"api_protocol": b.apiProtocol,
 	})
 	for _, actionFile := range actionFiles {
 		uploadRetryableStat.Count(len(actionFile.FailedJobIDs))
@@ -185,8 +189,9 @@ func (b *BingAdsBulkUploader) Upload(_ context.Context, asyncDestStruct *common.
 		}
 
 		uploadTimeStat := b.statsFactory.NewTaggedStat("async_upload_time", stats.TimerType, map[string]string{
-			"module":   "batch_router",
-			"destType": b.destName,
+			"module":       "batch_router",
+			"destType":     b.destName,
+			"api_protocol": b.apiProtocol,
 		})
 
 		startTime := time.Now()

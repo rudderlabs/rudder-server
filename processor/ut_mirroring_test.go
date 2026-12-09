@@ -11,10 +11,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ory/dockertest/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
-	"github.com/rudderlabs/rudder-go-kit/cachettl"
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -24,11 +24,11 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/jobsdb"
-	transformerutils "github.com/rudderlabs/rudder-server/processor/internal/transformer"
 	"github.com/rudderlabs/rudder-server/processor/isolation"
 	"github.com/rudderlabs/rudder-server/processor/transformer"
 	"github.com/rudderlabs/rudder-server/processor/types"
-	testutils "github.com/rudderlabs/rudder-server/utils/tests"
+	"github.com/rudderlabs/rudder-server/utils/misc"
+	reportingtypes "github.com/rudderlabs/rudder-server/utils/types"
 )
 
 func TestUTMirroring(t *testing.T) {
@@ -127,15 +127,13 @@ func TestUTMirroring(t *testing.T) {
 	pool.MaxWait = time.Minute
 
 	assertStoreJob := func(t testing.TB, job *jobsdb.JobT, i int, destination string) {
-		isValidUUID, err := testutils.BeValidUUID().Match(job.UUID.String())
-		require.NoError(t, err)
-		require.True(t, isValidUUID)
-		require.EqualValues(t, 0, job.JobID)
-		requireTimeCirca(t, time.Now(), job.CreatedAt, 200*time.Millisecond)
-		requireTimeCirca(t, time.Now(), job.ExpireAt, 200*time.Millisecond)
-		require.JSONEq(t, fmt.Sprintf(`{"int-value":%d,"string-value":%q}`, i, destination), string(job.EventPayload))
-		require.Len(t, job.LastJobStatus.JobState, 0)
-		require.JSONEq(t, fmt.Sprintf(`{
+		assert.True(t, misc.IsValidUUID(job.UUID.String()))
+		assert.EqualValues(t, 0, job.JobID)
+		assertTimeCirca(t, time.Now(), job.CreatedAt, timeCircaTolerance)
+		assertTimeCirca(t, time.Now(), job.ExpireAt, timeCircaTolerance)
+		assert.JSONEq(t, fmt.Sprintf(`{"int-value":%d,"string-value":%q}`, i, destination), string(job.EventPayload))
+		assert.Len(t, job.LastJobStatus.JobState, 0)
+		assert.JSONEq(t, fmt.Sprintf(`{
 			"source_id": "source-from-transformer",
 			"source_name": "%s",
 			"destination_id": "destination-from-transformer",
@@ -217,7 +215,7 @@ func TestUTMirroring(t *testing.T) {
 		}).Return(nil)
 		callStoreBatchRouter := c.mockBatchRouterJobsDB.EXPECT().StoreInTx(gomock.Any(), gomock.Any(), gomock.Any()).Times(1).
 			Do(func(ctx context.Context, tx jobsdb.StoreSafeTx, jobs []*jobsdb.JobT) {
-				require.Len(t, jobs, 2)
+				assert.Len(t, jobs, 2)
 				for i, job := range jobs {
 					assertStoreJob(t, job, i, "value-enabled-destination-b")
 				}
@@ -237,20 +235,21 @@ func TestUTMirroring(t *testing.T) {
 		).Times(1).After(callStoreBatchRouter).
 			Do(func(ctx context.Context, txn jobsdb.UpdateSafeTx, statuses []*jobsdb.JobStatusT) {
 				for i := range unprocessedJobsList {
-					require.Equal(t, statuses[i].JobID, unprocessedJobsList[i].JobID)
-					require.Equal(t, statuses[i].JobState, jobsdb.Succeeded.State)
-					requireTimeCirca(t, time.Now(), statuses[i].RetryTime, 200*time.Millisecond)
-					requireTimeCirca(t, time.Now(), statuses[i].ExecTime, 200*time.Millisecond)
+					assert.Equal(t, unprocessedJobsList[i].JobID, statuses[i].JobID)
+					assert.Equal(t, jobsdb.Succeeded.State, statuses[i].JobState)
+					assertTimeCirca(t, time.Now(), statuses[i].RetryTime, timeCircaTolerance)
+					assertTimeCirca(t, time.Now(), statuses[i].ExecTime, timeCircaTolerance)
 				}
 			})
 	}
 
 	handlePendingGatewayJobs := func(t testing.TB, processor *Handle, c *testContext, opts ...func(*Handle)) {
 		Setup(processor, c, false, false, t)
+		t.Cleanup(processor.Shutdown)
 		for _, opt := range opts {
 			opt(processor)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 		require.NoError(t, processor.config.asyncInit.WaitContext(ctx))
 		t.Log("Processor setup and init done")
@@ -277,7 +276,7 @@ func TestUTMirroring(t *testing.T) {
 		})
 		mockTransformerClients.WithDynamicDestinationTransform(func(ctx context.Context, clientEvents []types.TransformerEvent) types.Response {
 			return assertDestinationTransform(
-				messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB], t,
+				t, messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB],
 			)(ctx, clientEvents, 1)
 		})
 
@@ -355,7 +354,7 @@ func TestUTMirroring(t *testing.T) {
 		mockTransformerClients.WithDynamicUserMirrorTransform(userTransformation)
 		mockTransformerClients.WithDynamicDestinationTransform(func(ctx context.Context, clientEvents []types.TransformerEvent) types.Response {
 			return assertDestinationTransform(
-				messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB], t,
+				t, messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB],
 			)(ctx, clientEvents, 1)
 		})
 
@@ -416,7 +415,7 @@ func TestUTMirroring(t *testing.T) {
 		)
 		mockTransformerClients.WithDynamicDestinationTransform(func(ctx context.Context, clientEvents []types.TransformerEvent) types.Response {
 			return assertDestinationTransform(
-				messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB], t,
+				t, messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB],
 			)(ctx, clientEvents, 1)
 		})
 
@@ -494,7 +493,7 @@ func TestUTMirroring(t *testing.T) {
 		})
 		mockTransformerClients.WithDynamicDestinationTransform(func(ctx context.Context, clientEvents []types.TransformerEvent) types.Response {
 			return assertDestinationTransform(
-				messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB], t,
+				t, messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB],
 			)(ctx, clientEvents, 1)
 		})
 
@@ -547,6 +546,90 @@ func TestUTMirroring(t *testing.T) {
 		require.JSONEq(t, string(expectedClientEvents), clientEventsFile.Content)
 	})
 
+	// The mirror can answer with failures rather than events: those feed the failed/filtered
+	// split on the mirroring stats, and the comparison then has no Events to name in its log
+	// line and falls back to the first FailedEvent.
+	t.Run("mirror returns only failed and filtered events", func(t *testing.T) {
+		mockTransformerClients := transformer.NewSimpleClients()
+		_, processor, tc := prepareProcessor(t, mockTransformerClients, 100, false)
+
+		setupMocksExpectations(t, tc, processor)
+
+		mockTransformerClients.WithDynamicUserTransform(func(ctx context.Context, clientEvents []types.TransformerEvent) types.Response {
+			copiedEvents := copyClientEvents(t, clientEvents)
+			outputEvents := make([]types.TransformerResponse, 0)
+			for _, event := range copiedEvents {
+				event.Message["user-transform"] = "value"
+				outputEvents = append(outputEvents, types.TransformerResponse{
+					Output:     event.Message,
+					StatusCode: 200,
+					Metadata: types.Metadata{
+						SourceID:        SourceIDEnabledOnlyUT,
+						SourceName:      sourceIDToName[SourceIDEnabledOnlyUT],
+						DestinationID:   DestinationIDEnabledB,
+						DestinationType: "MINIO",
+					},
+				})
+			}
+			return types.Response{Events: outputEvents}
+		})
+		mockTransformerClients.WithDynamicUserMirrorTransform(func(ctx context.Context, clientEvents []types.TransformerEvent) types.Response {
+			meta := types.Metadata{
+				MessageID:       "message-from-mirror",
+				WorkspaceID:     sampleWorkspaceID,
+				SourceID:        SourceIDEnabledOnlyUT,
+				SourceName:      sourceIDToName[SourceIDEnabledOnlyUT],
+				DestinationID:   DestinationIDEnabledB,
+				DestinationType: "MINIO",
+			}
+			return types.Response{
+				FailedEvents: []types.TransformerResponse{
+					{StatusCode: reportingtypes.FilterEventCode, Metadata: meta},
+					{StatusCode: reportingtypes.FilterEventCode, Metadata: meta},
+					{StatusCode: 400, Error: "mirror failure", Metadata: meta},
+				},
+			}
+		})
+		mockTransformerClients.WithDynamicDestinationTransform(func(ctx context.Context, clientEvents []types.TransformerEvent) types.Response {
+			return assertDestinationTransform(
+				t, messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB],
+			)(ctx, clientEvents, 1)
+		})
+
+		memStats, err := memstats.New()
+		require.NoError(t, err)
+		handlePendingGatewayJobs(t, processor, tc, func(h *Handle) {
+			h.statsFactory = memStats
+		})
+
+		// mirroring=true separates the mirror's own stage counts from the primary transformer's.
+		mirrorStageCount := func(errTag string) float64 {
+			for _, m := range memStats.GetByName("proc_transform_stage_out_count") {
+				if m.Tags["mirroring"] == "true" && m.Tags["error"] == errTag {
+					return m.Value
+				}
+			}
+			return -1
+		}
+
+		// Counts are deliberately unequal: a swapped filtered/failed grouping would still
+		// satisfy 1-and-1, but cannot satisfy 2-and-1.
+		require.Eventually(t, func() bool {
+			return mirrorStageCount("filtered") == 2
+		}, 10*time.Second, 10*time.Millisecond, "Expected two filtered events on the mirroring stats")
+		require.Equal(t, float64(1), mirrorStageCount("true"), "Expected one failed event on the mirroring stats")
+		require.Equal(t, float64(0), mirrorStageCount("false"), "Mirror returned no successful events")
+
+		require.Eventually(t, func() bool {
+			metric := memStats.Get("processor_ut_mirroring_responses_count", stats.Tags{
+				"equal":            "false",
+				"partition":        "",
+				"transformationId": "",
+			})
+			return metric != nil && metric.LastValue() == 1
+		}, 10*time.Second, 10*time.Millisecond, "Expected different response from UserMirrorTransform")
+	})
+
 	t.Run("fire and forget", func(t *testing.T) {
 		mockTransformerClients := transformer.NewSimpleClients()
 		minioContainer, processor, tc := prepareProcessor(t, mockTransformerClients, 0, true)
@@ -581,7 +664,7 @@ func TestUTMirroring(t *testing.T) {
 		mockTransformerClients.WithDynamicUserMirrorTransform(userTransformation(true))
 		mockTransformerClients.WithDynamicDestinationTransform(func(ctx context.Context, clientEvents []types.TransformerEvent) types.Response {
 			return assertDestinationTransform(
-				messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB], t,
+				t, messages, SourceIDEnabledOnlyUT, DestinationIDEnabledB, transformExpectations[DestinationIDEnabledB],
 			)(ctx, clientEvents, 1)
 		})
 
@@ -622,7 +705,7 @@ func TestUTMirroring(t *testing.T) {
 	})
 }
 
-func TestIsUserTransformMirroringEnabled_PythonVersionFiltering(t *testing.T) {
+func TestIsUserTransformMirroringEnabled_JavaScriptOnly(t *testing.T) {
 	makeEventList := func(language, versionID string) []types.TransformerEvent {
 		return []types.TransformerEvent{
 			{
@@ -636,121 +719,103 @@ func TestIsUserTransformMirroringEnabled_PythonVersionFiltering(t *testing.T) {
 	}
 
 	tests := []struct {
-		name               string
-		eventList          []types.TransformerEvent
-		versionEnabled     bool
-		versionIDs         map[string]struct{}
-		fireAndForget      bool
-		sanitySampling     float64
-		userTransformURL   string
-		pythonTransformURL string
-		expectEnabled      bool
-		expectSanityCh     bool // true if we expect a non-nil sanity channel
+		name             string
+		eventList        []types.TransformerEvent
+		fireAndForget    bool
+		sanitySampling   float64
+		userTransformURL string
+		expectEnabled    bool
+		expectSanityCh   bool
 	}{
 		{
-			name:               "python transform with version filtering enabled and version allowed",
-			eventList:          makeEventList("pythonFaaS", "v1"),
-			versionEnabled:     true,
-			versionIDs:         map[string]struct{}{"v1": {}},
-			sanitySampling:     100,
-			pythonTransformURL: "http://python-mirror:9090",
-			expectEnabled:      true,
-			expectSanityCh:     true,
-		},
-		{
-			name:               "python transform with version filtering enabled and version not allowed",
-			eventList:          makeEventList("pythonFaaS", "v2"),
-			versionEnabled:     true,
-			versionIDs:         map[string]struct{}{"v1": {}},
-			sanitySampling:     100,
-			pythonTransformURL: "http://python-mirror:9090",
-			expectEnabled:      false,
-		},
-		{
-			name:               "python transform with version filtering disabled",
-			eventList:          makeEventList("pythonFaaS", "v2"),
-			versionEnabled:     false,
-			sanitySampling:     100,
-			pythonTransformURL: "http://python-mirror:9090",
-			expectEnabled:      true,
-			expectSanityCh:     true,
-		},
-		{
-			name:             "non-python transform with version filtering enabled",
+			name:             "javascript with sanity sampling mirrors",
 			eventList:        makeEventList("javascript", "v1"),
-			versionEnabled:   true,
-			versionIDs:       map[string]struct{}{"v99": {}},
 			sanitySampling:   100,
 			userTransformURL: "http://js-mirror:9090",
 			expectEnabled:    true,
 			expectSanityCh:   true,
 		},
 		{
-			name:               "python transform with fire and forget and version allowed",
-			eventList:          makeEventList("pythonFaaS", "v1"),
-			versionEnabled:     true,
-			versionIDs:         map[string]struct{}{"v1": {}},
-			fireAndForget:      true,
-			pythonTransformURL: "http://python-mirror:9090",
-			expectEnabled:      true,
-			expectSanityCh:     false,
+			name:             "javascript with fire and forget mirrors",
+			eventList:        makeEventList("javascript", "v1"),
+			fireAndForget:    true,
+			userTransformURL: "http://js-mirror:9090",
+			expectEnabled:    true,
+			expectSanityCh:   false,
 		},
 		{
-			name:               "python transform with fire and forget and version not allowed",
-			eventList:          makeEventList("pythonFaaS", "v2"),
-			versionEnabled:     true,
-			versionIDs:         map[string]struct{}{"v1": {}},
-			fireAndForget:      true,
-			pythonTransformURL: "http://python-mirror:9090",
-			expectEnabled:      false,
+			name:             "javascript without a mirror url does not mirror",
+			eventList:        makeEventList("javascript", "v1"),
+			sanitySampling:   100,
+			userTransformURL: "",
+			expectEnabled:    false,
 		},
 		{
-			name:             "empty event list",
-			eventList:        []types.TransformerEvent{},
-			versionEnabled:   true,
-			versionIDs:       map[string]struct{}{"v1": {}},
+			name:             "empty language is treated as javascript and mirrors",
+			eventList:        makeEventList("", "v1"),
 			sanitySampling:   100,
 			userTransformURL: "http://js-mirror:9090",
 			expectEnabled:    true,
 			expectSanityCh:   true,
 		},
 		{
-			name: "event with no transformations",
-			eventList: []types.TransformerEvent{
-				{Destination: backendconfig.DestinationT{}},
-			},
-			versionEnabled:   true,
-			versionIDs:       map[string]struct{}{"v1": {}},
-			sanitySampling:   100,
-			userTransformURL: "http://js-mirror:9090",
-			expectEnabled:    true,
-			expectSanityCh:   true,
-		},
-		{
-			name:             "python transform skips when python mirror URL not configured",
+			name:             "python never mirrors even with sanity sampling",
 			eventList:        makeEventList("pythonFaaS", "v1"),
-			versionEnabled:   false,
 			sanitySampling:   100,
 			userTransformURL: "http://js-mirror:9090",
-			// pythonTransformURL not set
-			expectEnabled: false,
+			expectEnabled:    false,
 		},
 		{
-			name:               "javascript transform skips when JS mirror URL not configured",
-			eventList:          makeEventList("javascript", "v1"),
-			versionEnabled:     true,
-			versionIDs:         map[string]struct{}{"v99": {}},
-			sanitySampling:     100,
-			pythonTransformURL: "http://python-mirror:9090",
-			// userTransformURL not set
-			expectEnabled: false,
+			name:             "python never mirrors even with fire and forget",
+			eventList:        makeEventList("pythonFaaS", "v1"),
+			fireAndForget:    true,
+			userTransformURL: "http://js-mirror:9090",
+			expectEnabled:    false,
 		},
 		{
-			name:           "both mirror URLs not configured",
-			eventList:      makeEventList("javascript", "v1"),
-			sanitySampling: 100,
-			// neither URL set
-			expectEnabled: false,
+			name:             "pythonwithlibs never mirrors",
+			eventList:        makeEventList("pythonwithlibs", "v1"),
+			sanitySampling:   100,
+			userTransformURL: "http://js-mirror:9090",
+			expectEnabled:    false,
+		},
+		{
+			// The production default: neither knob set, so mirroring stays off
+			// before any language or URL check is reached.
+			name:             "mirroring off by default does not mirror",
+			eventList:        makeEventList("javascript", "v1"),
+			sanitySampling:   0,
+			fireAndForget:    false,
+			userTransformURL: "http://js-mirror:9090",
+			expectEnabled:    false,
+		},
+		{
+			// Sanity checks and fire&forget are mutually exclusive; enabling both
+			// is a misconfiguration and disables mirroring rather than picking one.
+			name:             "sanity sampling and fire and forget together disable mirroring",
+			eventList:        makeEventList("javascript", "v1"),
+			sanitySampling:   100,
+			fireAndForget:    true,
+			userTransformURL: "http://js-mirror:9090",
+			expectEnabled:    false,
+		},
+		{
+			// GetTransformationInfo defaults the language to javascript for both
+			// degenerate shapes, so neither is mistaken for python.
+			name:             "empty event list is treated as javascript and mirrors",
+			eventList:        []types.TransformerEvent{},
+			sanitySampling:   100,
+			userTransformURL: "http://js-mirror:9090",
+			expectEnabled:    true,
+			expectSanityCh:   true,
+		},
+		{
+			name:             "destination with no transformations is treated as javascript and mirrors",
+			eventList:        []types.TransformerEvent{{Destination: backendconfig.DestinationT{}}},
+			sanitySampling:   100,
+			userTransformURL: "http://js-mirror:9090",
+			expectEnabled:    true,
+			expectSanityCh:   true,
 		},
 	}
 
@@ -764,18 +829,12 @@ func TestIsUserTransformMirroringEnabled_PythonVersionFiltering(t *testing.T) {
 			proc.config.userTransformationMirroringSanitySampling = config.SingleValueLoader(tc.sanitySampling)
 			proc.config.userTransformationMirroringFireAndForget = config.SingleValueLoader(tc.fireAndForget)
 			proc.config.userTransformMirrorURL = tc.userTransformURL
-			proc.config.pythonTransformMirrorURL = tc.pythonTransformURL
-			proc.config.pythonTransformConfig = transformerutils.PythonTransformConfig{
-				Enabled:    tc.versionEnabled,
-				VersionIDs: tc.versionIDs,
-			}
 			proc.config.userTransformationMirroringBlockedIDs = config.SingleValueLoader[[]string](nil)
-			proc.mirrorFilteredCache = cachettl.New[string, bool](cachettl.WithNoRefreshTTL)
-			proc.stats.utMirroringFilteredResponses = func(partition, transformationID string) stats.Measurement {
-				return statsStore.NewTaggedStat("processor_ut_mirroring_filtered_count", stats.CountType, stats.Tags{"partition": partition, "transformationId": transformationID})
-			}
 			proc.stats.utMirroringBlockedByTransformationID = func(partition, transformationID string) stats.Measurement {
-				return statsStore.NewTaggedStat("processor_ut_mirroring_blocked_transformation", stats.CountType, stats.Tags{"partition": partition, "transformationId": transformationID})
+				return statsStore.NewTaggedStat("processor_ut_mirroring_blocked_transformation", stats.CountType, stats.Tags{
+					"partition":        partition,
+					"transformationId": transformationID,
+				})
 			}
 
 			enabled, sanityCh := proc.isUserTransformMirroringEnabled(tc.eventList, "")
@@ -787,6 +846,38 @@ func TestIsUserTransformMirroringEnabled_PythonVersionFiltering(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIsUserTransformMirroringEnabled_SamplingRejects covers the branch where mirroring is
+// configured but the sampling draw declines this batch. shouldSample is random, so the
+// assertion is that a very low percentage refuses at least once over many calls rather than
+// that any single call refuses.
+func TestIsUserTransformMirroringEnabled_SamplingRejects(t *testing.T) {
+	statsStore, err := memstats.New()
+	require.NoError(t, err)
+
+	proc := &Handle{conf: config.New(), statsFactory: statsStore, logger: logger.NOP}
+	proc.config.userTransformationMirroringSanitySampling = config.SingleValueLoader(0.01)
+	proc.config.userTransformationMirroringFireAndForget = config.SingleValueLoader(false)
+	proc.config.userTransformMirrorURL = "http://js-mirror:9090"
+	proc.config.userTransformationMirroringBlockedIDs = config.SingleValueLoader[[]string](nil)
+
+	eventList := []types.TransformerEvent{
+		{
+			Destination: backendconfig.DestinationT{
+				Transformations: []backendconfig.TransformationT{{Language: "javascript", VersionID: "v1"}},
+			},
+		},
+	}
+
+	var refused int
+	for range 200 {
+		if enabled, sanityCh := proc.isUserTransformMirroringEnabled(eventList, ""); !enabled {
+			require.Nil(t, sanityCh, "a refused batch must not hand back a sanity channel")
+			refused++
+		}
+	}
+	require.NotZero(t, refused, "0.01%% sampling should refuse at least one of 200 batches")
 }
 
 func TestShouldSample(t *testing.T) {
@@ -820,8 +911,12 @@ func TestShouldSample(t *testing.T) {
 	}
 }
 
-func requireTimeCirca(t require.TestingT, expected, actual time.Time, difference time.Duration) {
-	require.InDelta(t, float64(expected.UnixMilli()), float64(actual.UnixMilli()), float64(difference))
+// timeCircaTolerance only checks that a timestamp is current; CI runners under -race can be slow.
+const timeCircaTolerance = 10 * time.Second
+
+// assertTimeCirca uses assert because it also runs inside mock callbacks invoked from processor goroutines.
+func assertTimeCirca(t assert.TestingT, expected, actual time.Time, difference time.Duration) {
+	assert.WithinDuration(t, expected, actual, difference)
 }
 
 func copyClientEvents(t *testing.T, clientEvents []types.TransformerEvent) []types.TransformerEvent {
@@ -881,11 +976,20 @@ func TestUTMirroringBlockedTransformationIDs(t *testing.T) {
 		},
 		{
 			name:             "multiple blocked IDs matches correctly",
-			eventList:        makeEventList("pythonFaaS", "v2", "tr-second"),
+			eventList:        makeEventList("javascript", "v2", "tr-second"),
 			blockedIDs:       []string{"tr-first", "tr-second", "tr-third"},
 			expectEnabled:    false,
 			expectMetricHit:  true,
 			expectedMetricID: "tr-second",
+		},
+		{
+			// The python check short-circuits ahead of the blocklist, so a blocked
+			// python transformation is refused without being counted as blocked-by-ID.
+			name:            "python in blocklist is refused without recording the blocked metric",
+			eventList:       makeEventList("pythonFaaS", "v2", "tr-second"),
+			blockedIDs:      []string{"tr-first", "tr-second", "tr-third"},
+			expectEnabled:   false,
+			expectMetricHit: false,
 		},
 	}
 
@@ -899,18 +1003,8 @@ func TestUTMirroringBlockedTransformationIDs(t *testing.T) {
 			proc.config.userTransformationMirroringSanitySampling = config.SingleValueLoader(100.0)
 			proc.config.userTransformationMirroringFireAndForget = config.SingleValueLoader(false)
 			proc.config.userTransformMirrorURL = "http://js-mirror:9090"
-			proc.config.pythonTransformMirrorURL = "http://python-mirror:9090"
-			proc.config.pythonTransformConfig = transformerutils.PythonTransformConfig{Enabled: false}
 			proc.config.userTransformationMirroringBlockedIDs = config.SingleValueLoader(tc.blockedIDs)
 
-			proc.mirrorFilteredCache = cachettl.New[string, bool](cachettl.WithNoRefreshTTL)
-
-			proc.stats.utMirroringFilteredResponses = func(partition, transformationID string) stats.Measurement {
-				return statsStore.NewTaggedStat("processor_ut_mirroring_filtered_count", stats.CountType, stats.Tags{
-					"partition":        partition,
-					"transformationId": transformationID,
-				})
-			}
 			proc.stats.utMirroringBlockedByTransformationID = func(partition, transformationID string) stats.Measurement {
 				return statsStore.NewTaggedStat("processor_ut_mirroring_blocked_transformation", stats.CountType, stats.Tags{
 					"partition":        partition,

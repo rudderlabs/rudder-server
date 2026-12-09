@@ -11,6 +11,17 @@ asynchronously queues for drop, the old datasets.
 Dataset job-id ranges are tracked in memory with dataSetRangeT. Reads use those
 ranges, the dataset list, and no-result/distinct-value caches to avoid unnecessary
 queries.
+
+Pending-events gauges come from two decorators. NewPendingEventsJobsDB tracks a
+jobsdb whose only writer is the current process, with in-memory increments and
+decrements on top of a baseline count. NewPendingEventsTracker serves a reader whose
+jobs are stored by other processes: it counts the jobs of sealed datasets once, then
+subtracts their terminal statuses as they commit, and polls the last dataset for the
+rest. A count and the subtractions that race with it are reconciled through the
+count's postgres snapshot and the transaction id of each status write.
+
+NewReadCursor decorates a handle with a watermark per pipeline: the job id below which none of the
+pipeline's jobs is pending. Reads skip the sealed datasets below the watermark persisted last.
 */
 
 package jobsdb
@@ -27,7 +38,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -148,8 +158,9 @@ type JobsDB interface {
 	// On single-consumer handles it behaves per-job. Used by partition migration.
 	GetPendingConsumerJobs(ctx context.Context, states []string, params GetQueryParams) (JobsResult, error)
 
-	// GetPileUpCounts returns statistics of incomplete jobs grouped by workspace ID,
-	// custom value, and destination ID.
+	// GetPileUpCounts returns statistics of the jobs that were incomplete as of cutoffTime, grouped
+	// by workspace ID, custom value, and destination ID. Jobs created after the cutoff, along with
+	// statuses recorded after it, are excluded from the counts.
 	GetPileUpCounts(ctx context.Context, cutoffTime time.Time, increaseFunc rmetrics.IncreasePendingEventsFunc) (err error)
 
 	// GetDistinctParameterValues returns the list of distinct parameter("source_id", "destination_id", "workspace_id") values inside the jobs tables filtering for the passed customVal
@@ -220,6 +231,7 @@ type JobStatusT struct {
 	WorkspaceId   string          `json:"WorkspaceId"` // not stored in DB
 	PartitionID   string          `json:"-"`           // not stored in DB
 	CustomVal     string          `json:"-"`           // not stored in DB
+	DrainReason   string          `json:"-"`           // not stored in DB; set on drained statuses for metrics
 }
 
 type ConnectionID struct {
@@ -348,8 +360,11 @@ type Handle struct {
 
 	// skipSetupDBSetup is useful for testing as we mock the database client
 	// TriggerAddNewDS, TriggerCompaction is useful for triggering addNewDS to run from tests.
-	TriggerAddNewDS   func() <-chan time.Time
-	compactionPaused  atomic.Bool
+	TriggerAddNewDS func() <-chan time.Time
+	// compactionLock guards the datasets against compaction: compaction takes it exclusively and
+	// skips the round if it is already taken, while operations that need the datasets to stay put
+	// for their whole duration, e.g. [Handle.GetPileUpCounts], take it for reading.
+	compactionLock    *lock.Locker
 	TriggerCompaction func() <-chan time.Time
 	TriggerRefreshDS  func() <-chan time.Time
 
@@ -381,10 +396,12 @@ type Handle struct {
 		maxWriters                     int
 		maxOpenConnections             int
 		analyzeThreshold               config.ValueLoader[int]
+		statusJobIDNDistinct           config.ValueLoader[float64]
 		MaxDSSize                      config.ValueLoader[int]
 		numPartitions                  int // if zero or negative, no partitioning
 		partitionFunction              func(job *JobT) string
-		multiConsumer                  bool // if true, enables per-consumer indexes, views, and query paths
+		multiConsumer                  bool  // if true, enables per-consumer indexes, views, and query paths
+		defaultSkipStatusCompaction    *bool // overrides the multiConsumer-based default when set
 		warnOnStatusMissingPartitionID config.ValueLoader[bool]
 		staleDSListMaxRetries          config.ValueLoader[int]
 		dbTablesVersion                int // version of the database tables schema (0 means latest)

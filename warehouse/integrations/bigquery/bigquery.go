@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +34,9 @@ import (
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
+// ErrIncompatibleCredentials marks credentials that are not a service account key.
+var ErrIncompatibleCredentials = errors.New("incompatible credentials")
+
 type BigQuery struct {
 	db        *middleware.Client
 	namespace string
@@ -41,6 +46,10 @@ type BigQuery struct {
 	conf      *config.Config
 	logger    logger.Logger
 	now       func() time.Time
+
+	// authOpts are built once by connect and reused, so workload identity federation does not
+	// exchange credentials again for every job statistics call.
+	authOpts []option.ClientOption
 
 	config struct {
 		setUsersLoadPartitionFirstEventFilter bool
@@ -230,7 +239,7 @@ func (bq *BigQuery) createTableView(ctx context.Context, tableName string, colum
 	}
 
 	viewName := tableName + "_view"
-	query := fmt.Sprintf("CREATE OR REPLACE VIEW `%s`.`%s` AS %s;", bq.namespace, viewName, deduplicationQuery)
+	query := fmt.Sprintf("CREATE OR REPLACE VIEW %s AS %s;", warehouseutils.BigQueryQuoteTablePath(bq.namespace, viewName), deduplicationQuery)
 
 	bq.logger.Infon("Creating view", logger.NewStringField("view", viewName), logger.NewStringField("query", query))
 	job, err := bq.db.Query(query).Run(ctx)
@@ -255,7 +264,7 @@ func (bq *BigQuery) deduplicationQuery(tableName string, columnMap model.TableSc
 
 	var viewOrderByStmt string
 	if _, ok := columnMap["loaded_at"]; ok {
-		viewOrderByStmt = " ORDER BY loaded_at DESC "
+		viewOrderByStmt = " ORDER BY " + warehouseutils.BigQueryQuoteIdentifier("loaded_at") + " DESC "
 	}
 
 	var (
@@ -285,7 +294,7 @@ func (bq *BigQuery) deduplicationQuery(tableName string, columnMap model.TableSc
 					logger.NewStringField("partitionColumn", partitionColumn),
 				)
 				granularity = string(bqPartitionType)
-				partitionFilter = `TIMESTAMP_TRUNC(` + partitionColumn + `, ` + granularity + `, 'UTC')`
+				partitionFilter = `TIMESTAMP_TRUNC(` + warehouseutils.BigQueryQuoteIdentifier(partitionColumn) + `, ` + granularity + `, 'UTC')`
 			} else {
 				bq.logger.Warnn("Deduplication query: Partition column not found in schema",
 					logger.NewStringField("partitionColumn", partitionColumn),
@@ -299,8 +308,8 @@ func (bq *BigQuery) deduplicationQuery(tableName string, columnMap model.TableSc
 	// assuming it has field named id upon which dedup is done in view
 	// the following view takes the last two months into consideration i.e. 60 * 60 * 24 * 60 * 1000000
 	viewQuery := `SELECT * EXCEPT (__row_number) FROM (
-			SELECT *, ROW_NUMBER() OVER (PARTITION BY ` + partitionKey + viewOrderByStmt + `) AS __row_number
-			FROM ` + "`" + bq.projectID + "." + bq.namespace + "." + tableName + "`" + `
+			SELECT *, ROW_NUMBER() OVER (PARTITION BY ` + warehouseutils.QuoteCommaSeparatedIdentifiers(partitionKey, warehouseutils.BigQueryQuoteIdentifier) + viewOrderByStmt + `) AS __row_number
+			FROM ` + warehouseutils.BigQueryQuoteTablePath(bq.projectID, bq.namespace, tableName) + `
 			WHERE
 				` + partitionFilter + ` BETWEEN TIMESTAMP_TRUNC(
 					TIMESTAMP_MICROS(UNIX_MICROS(CURRENT_TIMESTAMP()) - 60 * 60 * 24 * 60 * 1000000),
@@ -324,8 +333,7 @@ func (bq *BigQuery) schemaExists(ctx context.Context, _, _ string) (exists bool,
 	ds := bq.db.Dataset(bq.namespace)
 	_, err = ds.Metadata(ctx)
 	if err != nil {
-		var e *googleapi.Error
-		if errors.As(err, &e) && e.Code == 404 {
+		if e, ok := errors.AsType[*googleapi.Error](err); ok && e.Code == 404 {
 			bq.logger.Debugn("Dataset not found",
 				logger.NewStringField(logfield.ProjectID, bq.projectID),
 				obskit.Namespace(bq.namespace),
@@ -369,8 +377,7 @@ func (bq *BigQuery) CreateSchema(ctx context.Context) (err error) {
 	log.Infon("Creating schema")
 	err = ds.Create(ctx, meta)
 	if err != nil {
-		var e *googleapi.Error
-		if errors.As(err, &e) && e.Code == 409 {
+		if e, ok := errors.AsType[*googleapi.Error](err); ok && e.Code == 409 {
 			log.Warnn("Create schema failed as schema already exists")
 			return nil
 		}
@@ -380,8 +387,7 @@ func (bq *BigQuery) CreateSchema(ctx context.Context) (err error) {
 
 func checkAndIgnoreAlreadyExistError(err error) bool {
 	if err != nil {
-		var e *googleapi.Error
-		if errors.As(err, &e) {
+		if e, ok := errors.AsType[*googleapi.Error](err); ok {
 			// 409 is returned when we try to create a table that already exists
 			// 400 is returned for all kinds of invalid input - so we need to check the error message too
 			if e.Code == 409 || (e.Code == 400 && strings.Contains(e.Message, "already exists in schema")) {
@@ -395,7 +401,7 @@ func checkAndIgnoreAlreadyExistError(err error) bool {
 
 func (bq *BigQuery) DeleteBy(ctx context.Context, tableNames []string, params warehouseutils.DeleteByParams) error {
 	for _, tb := range tableNames {
-		tableName := fmt.Sprintf("`%s`.`%s`", bq.namespace, tb)
+		tableName := warehouseutils.BigQueryQuoteTablePath(bq.namespace, tb)
 		sqlStatement := fmt.Sprintf(`
 			DELETE FROM
 				%[1]s
@@ -592,14 +598,7 @@ func (bq *BigQuery) jobStatistics(
 	ctx context.Context,
 	job *bigquery.Job,
 ) (*bqservice.JobStatistics, error) {
-	credBytes := []byte(bq.warehouse.GetStringDestinationConfig(bq.conf, model.CredentialsSetting))
-	if err := googleutil.CompatibleServiceAccountJSON(credBytes); err != nil {
-		return nil, fmt.Errorf("incompatible credentials: %w", err)
-	}
-	serv, err := bqservice.NewService(
-		ctx,
-		option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes),
-	)
+	serv, err := bqservice.NewService(ctx, bq.authOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating service: %w", err)
 	}
@@ -611,8 +610,7 @@ func (bq *BigQuery) jobStatistics(
 	bqJob, err := bqJobGetCall.Context(ctx).Location(job.Location()).Fields("statistics").Do()
 	if err != nil {
 		// In case of rate limit error, return empty statistics
-		var e *googleapi.Error
-		if errors.As(err, &e) && e.Code == 429 {
+		if e, ok := errors.AsType[*googleapi.Error](err); ok && e.Code == 429 {
 			return &bqservice.JobStatistics{}, nil
 		}
 		return nil, fmt.Errorf("getting job: %w", err)
@@ -657,20 +655,6 @@ func (bq *BigQuery) LoadUserTables(ctx context.Context) (errorMap map[string]err
 		return errorMap
 	}
 
-	firstValueSQL := func(column string) string {
-		return fmt.Sprintf("FIRST_VALUE(`%[1]s` IGNORE NULLS) OVER (PARTITION BY id ORDER BY received_at DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS `%[1]s`", column)
-	}
-
-	userColMap := bq.uploader.GetTableSchemaInWarehouse(warehouseutils.UsersTable)
-	var userColNames, firstValProps []string
-	for colName := range userColMap {
-		if colName == "id" {
-			continue
-		}
-		userColNames = append(userColNames, fmt.Sprintf("`%s`", colName))
-		firstValProps = append(firstValProps, firstValueSQL(colName))
-	}
-
 	deduplicationQuery, err := bq.deduplicationQuery(
 		warehouseutils.UsersTable,
 		bq.uploader.GetTableSchemaInUpload(warehouseutils.UsersTable),
@@ -681,21 +665,10 @@ func (bq *BigQuery) LoadUserTables(ctx context.Context) (errorMap map[string]err
 		return errorMap
 	}
 
-	sqlStatement := fmt.Sprintf(`SELECT DISTINCT * FROM (
-			SELECT id, %[1]s FROM (
-				(
-					SELECT id, %[2]s FROM (%[3]s) WHERE (
-						id in (SELECT id FROM %[4]s)
-					)
-				) UNION ALL (
-					SELECT id, %[2]s FROM %[4]s
-				)
-			)
-		)`,
-		strings.Join(firstValProps, ","),
-		strings.Join(userColNames, ","),
+	sqlStatement := bq.usersMergeQuery(
+		bq.uploader.GetTableSchemaInWarehouse(warehouseutils.UsersTable),
 		deduplicationQuery,
-		fmt.Sprintf("`%s`.`%s`", bq.namespace, stagingUsersTableName),
+		stagingUsersTableName,
 	)
 
 	log.Infon("Loading data")
@@ -728,6 +701,43 @@ func (bq *BigQuery) LoadUserTables(ctx context.Context) (errorMap map[string]err
 		return errorMap
 	}
 	return errorMap
+}
+
+// usersMergeQuery builds the query which merges the users staging table into the deduplicated users table.
+func (bq *BigQuery) usersMergeQuery(userColMap model.TableSchema, deduplicationQuery, stagingUsersTableName string) string {
+	quotedID := warehouseutils.BigQueryQuoteIdentifier("id")
+
+	userColNames := make([]string, 0, len(userColMap))
+	firstValProps := make([]string, 0, len(userColMap))
+	for _, colName := range slices.Sorted(maps.Keys(userColMap)) {
+		if colName == "id" {
+			continue
+		}
+		quotedColumn := warehouseutils.BigQueryQuoteIdentifier(colName)
+		userColNames = append(userColNames, quotedColumn)
+		firstValProps = append(firstValProps, fmt.Sprintf(
+			"FIRST_VALUE(%[1]s IGNORE NULLS) OVER (PARTITION BY %[2]s ORDER BY %[3]s DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS %[1]s",
+			quotedColumn, quotedID, warehouseutils.BigQueryQuoteIdentifier("received_at"),
+		))
+	}
+
+	return fmt.Sprintf(`SELECT DISTINCT * FROM (
+			SELECT %[5]s, %[1]s FROM (
+				(
+					SELECT %[5]s, %[2]s FROM (%[3]s) WHERE (
+						%[5]s in (SELECT %[5]s FROM %[4]s)
+					)
+				) UNION ALL (
+					SELECT %[5]s, %[2]s FROM %[4]s
+				)
+			)
+		)`,
+		strings.Join(firstValProps, ","),
+		strings.Join(userColNames, ","),
+		deduplicationQuery,
+		warehouseutils.BigQueryQuoteTablePath(bq.namespace, stagingUsersTableName),
+		quotedID,
+	)
 }
 
 func (bq *BigQuery) createAndLoadStagingUsersTable(ctx context.Context, stagingTable string) error {
@@ -765,6 +775,42 @@ func (bq *BigQuery) createAndLoadStagingUsersTable(ctx context.Context, stagingT
 	return nil
 }
 
+// authOptions builds the option.ClientOption(s) needed to authenticate a BigQuery API client.
+//
+// With authMethod "workloadIdentityFederation", no credentials are used: RudderStack's federation role is assumed with the
+// workspace ID as the session name and exchanged through the customer's workload identity pool. The
+// customer's target service account is impersonated when set; otherwise the federated token is used directly.
+//
+// Otherwise (authMethod "serviceAccountKey" or absent) `credentials` must be a service account key. If it is empty (or "{}") and workload
+// identity is enabled for this deployment (googleutil.ShouldSkipCredentialsInit), no explicit
+// credentials are passed and the client falls through to Application Default Credentials.
+func (bq *BigQuery) authOptions(ctx context.Context, credentials string) ([]option.ClientOption, error) {
+	if bq.warehouse.GetStringDestinationConfig(bq.conf, model.AuthMethodSetting) == googleutil.AuthMethodWorkloadIdentityFederation {
+		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(bq.conf)
+		ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
+			ProjectNumber:        bq.warehouse.GetStringDestinationConfig(bq.conf, model.WorkloadIdentityProjectNumberSetting),
+			PoolID:               bq.warehouse.GetStringDestinationConfig(bq.conf, model.WorkloadIdentityPoolIDSetting),
+			ProviderID:           bq.warehouse.GetStringDestinationConfig(bq.conf, model.WorkloadIdentityProviderIDSetting),
+			TargetServiceAccount: bq.warehouse.GetStringDestinationConfig(bq.conf, model.WorkloadIdentityTargetServiceAccountSetting),
+			WorkspaceID:          bq.warehouse.WorkspaceID,
+			RoleARN:              roleARN,
+			Region:               region,
+		}, []string{bigquery.Scope})
+		if err != nil {
+			return nil, err
+		}
+		return []option.ClientOption{option.WithTokenSource(ts)}, nil
+	}
+	if googleutil.ShouldSkipCredentialsInit(credentials) {
+		return nil, nil
+	}
+	credBytes := []byte(credentials)
+	if err := googleutil.CompatibleServiceAccountJSON(credBytes); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrIncompatibleCredentials, err)
+	}
+	return []option.ClientOption{option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes)}, nil
+}
+
 func (bq *BigQuery) connect(ctx context.Context) (*middleware.Client, error) {
 	var (
 		projectID   = bq.projectID
@@ -773,19 +819,16 @@ func (bq *BigQuery) connect(ctx context.Context) (*middleware.Client, error) {
 
 	bq.logger.Infon("Connecting to BigQuery", logger.NewStringField(projectID, projectID))
 
-	var opts []option.ClientOption
-	if !googleutil.ShouldSkipCredentialsInit(credentials) {
-		credBytes := []byte(credentials)
-		if err := googleutil.CompatibleServiceAccountJSON(credBytes); err != nil {
-			return nil, fmt.Errorf("incompatible credentials: %w", err)
-		}
-		opts = append(opts, option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes))
+	opts, err := bq.authOptions(ctx, credentials)
+	if err != nil {
+		return nil, err
 	}
 
 	bqClient, err := bigquery.NewClient(ctx, projectID, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating bigquery client: %w", err)
 	}
+	bq.authOpts = opts
 
 	middlewareClient := middleware.New(
 		bqClient,
@@ -810,13 +853,16 @@ func (bq *BigQuery) dropDanglingStagingTables(ctx context.Context) error {
 		FROM
 		  %[1]s.INFORMATION_SCHEMA.TABLES
 		WHERE
-		  table_schema = '%[1]s'
-		  AND table_name LIKE '%[2]s';
+		  table_schema = @schema
+		  AND table_name LIKE @prefix;
 	`,
-		bq.namespace,
-		fmt.Sprintf(`%s%%`, warehouseutils.StagingTablePrefix(provider)),
+		warehouseutils.BigQueryQuoteIdentifier(bq.namespace),
 	)
 	query := bq.db.Query(sqlStatement)
+	query.Parameters = []bigquery.QueryParameter{
+		{Name: "schema", Value: bq.namespace},
+		{Name: "prefix", Value: fmt.Sprintf(`%s%%`, warehouseutils.StagingTablePrefix(provider))},
+	}
 	it, err := bq.db.Read(ctx, query)
 	if err != nil {
 		return fmt.Errorf("reading dangling staging tables in dataset %v: %w", bq.namespace, err)
@@ -967,21 +1013,22 @@ func (bq *BigQuery) FetchSchema(ctx context.Context) (model.Schema, error) {
 		WHERE
 		  (t.table_type != 'VIEW')
 		  AND
-		  (t.table_name NOT LIKE '%s')
+		  (t.table_name NOT LIKE @prefix)
 		  AND (
 			c.column_name != '_PARTITIONTIME'
 			OR c.column_name IS NULL
 		  );
 	`,
-		bq.namespace,
-		fmt.Sprintf(`%s%%`, warehouseutils.StagingTablePrefix(provider)),
+		warehouseutils.BigQueryQuoteIdentifier(bq.namespace),
 	)
 	query := bq.db.Query(sqlStatement)
+	query.Parameters = []bigquery.QueryParameter{
+		{Name: "prefix", Value: fmt.Sprintf(`%s%%`, warehouseutils.StagingTablePrefix(provider))},
+	}
 
 	it, err := bq.db.Read(ctx, query)
 	if err != nil {
-		var e *googleapi.Error
-		if errors.As(err, &e) && e.Code == 404 {
+		if e, ok := errors.AsType[*googleapi.Error](err); ok && e.Code == 404 {
 			// if dataset resource is not found, return empty schema
 			return schema, nil
 		}
@@ -1058,8 +1105,7 @@ func (bq *BigQuery) tableExists(ctx context.Context, tableName string) (exists b
 	if err == nil {
 		return true, nil
 	}
-	var e *googleapi.Error
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*googleapi.Error](err); ok {
 		if e.Code == 404 {
 			return false, nil
 		}
@@ -1119,7 +1165,7 @@ func (bq *BigQuery) DownloadIdentityRules(ctx context.Context, gzWriter *misc.GZ
 		} else if hasAnonymousID {
 			toSelectFields = `anonymous_id, null as user_id`
 		} else if hasUserID {
-			toSelectFields = `null as anonymous_id", user_id`
+			toSelectFields = `null as anonymous_id, user_id`
 		} else {
 			bq.logger.Infon("anonymous_id, user_id columns not present",
 				logger.NewStringField(logfield.TableName, tableName),
@@ -1130,7 +1176,7 @@ func (bq *BigQuery) DownloadIdentityRules(ctx context.Context, gzWriter *misc.GZ
 		batchSize := int64(10000)
 		var offset int64
 		for {
-			sqlStatement := fmt.Sprintf(`SELECT DISTINCT %[1]s FROM %[2]s.%[3]s LIMIT %[4]d OFFSET %[5]d`, toSelectFields, bq.namespace, tableName, batchSize, offset)
+			sqlStatement := fmt.Sprintf(`SELECT DISTINCT %[1]s FROM %[2]s LIMIT %[3]d OFFSET %[4]d`, toSelectFields, warehouseutils.BigQueryQuoteTablePath(bq.namespace, tableName), batchSize, offset)
 			bq.logger.Infon("Downloading distinct combinations of anonymous_id, user_id",
 				logger.NewStringField(logfield.Query, sqlStatement),
 				logger.NewIntField(logfield.TotalRows, totalRows),

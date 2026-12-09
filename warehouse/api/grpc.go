@@ -36,6 +36,8 @@ import (
 	proto "github.com/rudderlabs/rudder-server/proto/warehouse"
 	"github.com/rudderlabs/rudder-server/utils/filemanagerutil"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types/deployment"
 	"github.com/rudderlabs/rudder-server/warehouse/bcm"
@@ -134,6 +136,10 @@ func NewGRPCServer(
 	if err != nil {
 		return nil, fmt.Errorf("connection token: %w", err)
 	}
+	identityToken, err := deployment.IdentityToken(tokenType)
+	if err != nil {
+		return nil, fmt.Errorf("identity token: %w", err)
+	}
 
 	g.config.defaultLatencyAggregationType, err = model.GetLatencyAggregationType(conf.GetStringVar("p90", "Warehouse.grpc.defaultLatencyAggregationType"))
 	if err != nil {
@@ -152,6 +158,7 @@ func NewGRPCServer(
 			ConnectionToken: connectionToken,
 			InstanceID:      g.config.instanceID,
 			TokenType:       tokenType,
+			IdentityToken:   identityToken,
 			Labels:          labels,
 		},
 		RetryInterval: 0,
@@ -391,53 +398,59 @@ func (g *GRPC) TriggerWHUploads(ctx context.Context, request *proto.WHUploadsReq
 		return &proto.TriggerWhUploadsResponse{},
 			status.Errorf(codes.Code(code.Code_UNAUTHENTICATED), "no sources found for workspace: %v", request.WorkspaceId)
 	}
-
-	var (
-		pendingUploadCount       int64
-		pendingStagingFilesCount int64
-		err                      error
-	)
-
-	filters := []repo.FilterBy{
-		{Key: "destination_id", Value: request.DestinationId},
-		{Key: "status", Value: model.ExportedData, NotEquals: true},
-		{Key: "status", Value: model.Aborted, NotEquals: true},
-	}
-	pendingUploadCount, err = g.uploadRepo.Count(ctx, filters...)
-	if err != nil {
+	if request.SourceId != "" && !slices.Contains(sourceIDs, request.SourceId) {
 		return &proto.TriggerWhUploadsResponse{},
-			status.Errorf(codes.Code(code.Code_INTERNAL), "unable to get pending uploads count: %v", err)
+			status.Error(codes.Code(code.Code_UNAUTHENTICATED), "unauthorized request")
 	}
 
-	if pendingUploadCount == 0 {
-		pendingStagingFilesCount, err = g.stagingRepo.CountPendingForDestination(ctx, request.DestinationId)
-		if err != nil {
-			return &proto.TriggerWhUploadsResponse{},
-				status.Errorf(codes.Code(code.Code_INTERNAL), "unable to get pending staging files count: %v", err)
+	var wh []model.Warehouse
+	for _, warehouse := range g.bcManager.WarehousesByDestID(request.DestinationId) {
+		if slices.Contains(sourceIDs, warehouse.Source.ID) && (request.SourceId == "" || request.SourceId == warehouse.Source.ID) {
+			wh = append(wh, warehouse)
 		}
 	}
-
-	// TODO: Remove http status code and use grpc status code. Since it requires compatibility on the cp router side, leaving it as it is for now.
-	if pendingUploadCount+pendingStagingFilesCount == 0 {
+	if len(wh) == 0 {
 		return &proto.TriggerWhUploadsResponse{
 			StatusCode: http.StatusOK,
 			Message:    noPendingEvents,
 		}, nil
 	}
 
-	var wh []model.Warehouse
-	if request.SourceId != "" {
-		wh = g.bcManager.WarehousesBySourceID(request.SourceId)
-	} else {
-		wh = g.bcManager.WarehousesByDestID(request.DestinationId)
-	}
-	if len(wh) == 0 {
-		return &proto.TriggerWhUploadsResponse{},
-			status.Errorf(codes.Code(code.Code_UNAUTHENTICATED), "no warehouse found for sourceID: %s, destinationID: %s", request.SourceId, request.DestinationId)
+	var toTrigger []string
+	for _, warehouse := range wh {
+		filters := []repo.FilterBy{
+			{Key: "source_id", Value: warehouse.Source.ID},
+			{Key: "destination_id", Value: warehouse.Destination.ID},
+			{Key: "status", Value: model.ExportedData, NotEquals: true},
+			{Key: "status", Value: model.Aborted, NotEquals: true},
+		}
+		pendingUploadCount, err := g.uploadRepo.Count(ctx, filters...)
+		if err != nil {
+			return &proto.TriggerWhUploadsResponse{},
+				status.Errorf(codes.Code(code.Code_INTERNAL), "unable to get pending uploads count: %v", err)
+		}
+		if pendingUploadCount == 0 {
+			pendingStagingFilesCount, err := g.stagingRepo.CountPendingForConnection(ctx, warehouse.Source.ID, warehouse.Destination.ID)
+			if err != nil {
+				return &proto.TriggerWhUploadsResponse{},
+					status.Errorf(codes.Code(code.Code_INTERNAL), "unable to get pending staging files count: %v", err)
+			}
+			if pendingStagingFilesCount == 0 {
+				continue
+			}
+		}
+		toTrigger = append(toTrigger, warehouse.Identifier)
 	}
 
-	for _, warehouse := range wh {
-		g.triggerStore.Store(warehouse.Identifier, struct{}{})
+	if len(toTrigger) == 0 {
+		return &proto.TriggerWhUploadsResponse{
+			StatusCode: http.StatusOK,
+			Message:    noPendingEvents,
+		}, nil
+	}
+
+	for _, identifier := range toTrigger {
+		g.triggerStore.Store(identifier, struct{}{})
 	}
 
 	// TODO: Remove http status code and use grpc status code. Since it requires compatibility on the cp router side, leaving it as it is for now.
@@ -497,6 +510,13 @@ func (g *GRPC) TriggerWHUpload(ctx context.Context, request *proto.WHUploadReque
 	}, nil
 }
 
+func retrySourceIDs(authorized []string, requested string) []string {
+	if requested != "" {
+		return []string{requested}
+	}
+	return authorized
+}
+
 func (g *GRPC) RetryWHUploads(ctx context.Context, req *proto.RetryWHUploadsRequest) (response *proto.RetryWHUploadsResponse, err error) {
 	g.logger.Infon("Retrying warehouse syncs",
 		logger.NewStringField(lf.WorkspaceID, req.WorkspaceId),
@@ -531,7 +551,7 @@ func (g *GRPC) RetryWHUploads(ctx context.Context, req *proto.RetryWHUploadsRequ
 	// 2. Or provide the List of Upload id's that needs to be re-triggered.
 	retryCount, err := g.uploadRepo.Retry(ctx, model.RetryOptions{
 		WorkspaceID:     req.WorkspaceId,
-		SourceIDs:       sourceIDs,
+		SourceIDs:       retrySourceIDs(sourceIDs, req.SourceId),
 		DestinationID:   req.DestinationId,
 		DestinationType: req.DestinationType,
 		ForceRetry:      req.ForceRetry,
@@ -582,7 +602,7 @@ func (g *GRPC) CountWHUploadsToRetry(ctx context.Context, req *proto.RetryWHUplo
 
 	retryCount, err := g.uploadRepo.RetryCount(ctx, model.RetryOptions{
 		WorkspaceID:     req.WorkspaceId,
-		SourceIDs:       sourceIDs,
+		SourceIDs:       retrySourceIDs(sourceIDs, req.SourceId),
 		DestinationID:   req.DestinationId,
 		DestinationType: req.DestinationType,
 		ForceRetry:      req.ForceRetry,
@@ -719,9 +739,14 @@ func (g *GRPC) ValidateObjectStorageDestination(ctx context.Context, request *pr
 			status.Errorf(codes.Code(code.Code_INVALID_ARGUMENT), "invalid argument err: \n%s", err.Error())
 	}
 
+	if err := testconfig.CheckObjectStorage(g.conf, stats.Default, testconfig.Dest{Type: request.Type}, request.Type, validateRequest.Config); err != nil {
+		return &proto.ValidateObjectStorageResponse{},
+			status.Errorf(codes.Code(code.Code_INVALID_ARGUMENT), "invalid argument err: \n%s", err.Error())
+	}
+
 	err = g.validateObjectStorage(ctx, validateRequest)
 	if err != nil {
-		if errors.As(err, &invalidDestinationCredErr{}) {
+		if _, ok := errors.AsType[invalidDestinationCredErr](err); ok {
 			return &proto.ValidateObjectStorageResponse{
 				Error: err.Error(),
 			}, nil
@@ -748,10 +773,12 @@ func checkMapForValidKey(configMap map[string]any, key string) bool {
 }
 
 func (g *GRPC) validateObjectStorage(ctx context.Context, request validateObjectStorageRequest) error {
+	dialer := privateip.NewFileManagerDialer(g.conf, request.Type)
 	settings := &filemanager.Settings{
 		Provider: request.Type,
 		Config:   request.Config,
 		Conf:     g.conf,
+		Dialer:   dialer,
 	}
 
 	overrideWithEnv(ctx, settings)

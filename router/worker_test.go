@@ -5,17 +5,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
+	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	"github.com/rudderlabs/rudder-go-kit/stats/memstats"
@@ -23,6 +25,7 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/enterprise/reporting"
+	"github.com/rudderlabs/rudder-server/jobsdb"
 	mocksRouter "github.com/rudderlabs/rudder-server/mocks/router"
 	mocksTransformer "github.com/rudderlabs/rudder-server/mocks/router/transformer"
 	"github.com/rudderlabs/rudder-server/processor/integrations"
@@ -30,11 +33,13 @@ import (
 	"github.com/rudderlabs/rudder-server/router/throttler"
 	"github.com/rudderlabs/rudder-server/router/transformer"
 	"github.com/rudderlabs/rudder-server/router/types"
+	routerutils "github.com/rudderlabs/rudder-server/router/utils"
 	destinationdebugger "github.com/rudderlabs/rudder-server/services/debugger/destination"
 	"github.com/rudderlabs/rudder-server/services/rsources"
 	transformerFeaturesService "github.com/rudderlabs/rudder-server/services/transformer"
 	"github.com/rudderlabs/rudder-server/services/transientsource"
 	"github.com/rudderlabs/rudder-server/utils/cache"
+	utilTypes "github.com/rudderlabs/rudder-server/utils/types"
 )
 
 // createTestWorker creates a worker instance for testing with properly initialized StatsCache instances
@@ -42,9 +47,12 @@ func createTestWorker(destType string, transformProxy bool, stat stats.Stats) *w
 	return &worker{
 		rt: &Handle{
 			destType: destType,
+			// the noop service declares nothing, so Router.<DEST>.transformerProxy decides
+			transformerFeaturesService: transformerFeaturesService.NewNoOpService(),
 			reloadableConfig: &reloadableConfig{
 				transformerProxy: config.SingleValueLoader(transformProxy),
 			},
+			telemetry: &Diagnostic{},
 		},
 		deliveryLatencyStatsCache: cache.NewStatsCache(func(labels deliveryMetricLabels) stats.Measurement {
 			return stat.NewTaggedStat("transformer_outgoing_request_latency", stats.TimerType, labels.ToStatTags())
@@ -53,6 +61,260 @@ func createTestWorker(destType string, transformProxy bool, stat stats.Stats) *w
 			return stat.NewTaggedStat("transformer_outgoing_request_count", stats.CountType, labels.ToStatTags())
 		}),
 	}
+}
+
+func TestDeliveryCompressionMetrics(t *testing.T) {
+	const (
+		destType      = "TEST_DEST"
+		workspaceID   = "workspace-1"
+		destinationID = "destination-1"
+	)
+	for _, tc := range []struct {
+		name         string
+		proxy        bool
+		endpointPath string
+		body         map[string]any
+		payloadSize  int
+		compressed   bool
+	}{
+		{"native gzip", false, "/gzip", map[string]any{"GZIP": map[string]any{"payload": "repeated repeated repeated repeated"}}, len("repeated repeated repeated repeated"), true},
+		{"native plain", false, "/plain", map[string]any{"JSON_ARRAY": map[string]any{"batch": "plain"}}, 0, false},
+		{"proxy gzip", true, "/proxy", map[string]any{"GZIP": map[string]any{"payload": "gzip"}}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := replaceDefaultStatsWithMemStats(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+			defer server.Close()
+			message, err := jsonrs.Marshal([]integrations.PostParametersT{{
+				Type: "REST", RequestMethod: http.MethodPost, URL: server.URL, EndpointPath: tc.endpointPath, Body: tc.body,
+			}})
+			require.NoError(t, err)
+
+			w := createTestWorker(destType, tc.proxy, stats.NOP)
+			w.ctx = t.Context()
+			w.logger = logger.NOP
+			w.rt.logger = logger.NOP
+			w.rt.netHandle = &netHandle{httpClient: http.DefaultClient, logger: logger.NOP}
+			w.rt.limiter.process = kitsync.NewLimiter(t.Context(), &sync.WaitGroup{}, "process", math.MaxInt, stats.NOP)
+			w.rt.limiter.stats.process = partition.NewStats()
+			w.rt.processJobsCountStat = stats.NOP.NewTaggedStat("process_jobs", stats.CountType, nil)
+			w.rt.processJobsHistogramStat = stats.NOP.NewTaggedStat("process_jobs_histogram", stats.HistogramType, nil)
+			w.rt.processRequestsCountStat = stats.NOP.NewTaggedStat("process_requests", stats.CountType, nil)
+			w.rt.processRequestsHistogramStat = stats.NOP.NewTaggedStat("process_requests_histogram", stats.HistogramType, nil)
+			w.rt.debugger = destinationdebugger.NewNoOpService()
+			w.rt.responseQ = make(chan workerJobStatus, 1)
+			w.rt.netClientTimeout = time.Second
+			w.rt.transformerTimeout = time.Second
+			w.rt.deliveryThrottlerTimeout = config.SingleValueLoader(time.Second)
+			w.rt.throttlerFactory = throttler.NewNoOpThrottlerFactory()
+			w.routerDeliveryLatencyStat = stats.NOP.NewTaggedStat("router_delivery_latency", stats.TimerType, nil)
+			w.rt.reportJobsdbPayload = config.SingleValueLoader(true)
+			w.rt.saveDestinationResponseOverride = config.SingleValueLoader(false)
+			w.rt.reloadableConfig.disableEventDeliveryUploadMasking = config.SingleValueLoader(true)
+			w.rt.reloadableConfig.skipRtAbortAlertForDelivery = config.SingleValueLoader(false)
+			w.rt.reloadableConfig.skipRtAbortAlertForTransformation = config.SingleValueLoader(false)
+			w.rt.reloadableConfig.minRetryBackoff = config.SingleValueLoader(time.Second)
+			w.rt.reloadableConfig.maxRetryBackoff = config.SingleValueLoader(time.Second)
+			w.deliveryTimeStat = stats.NOP.NewTaggedStat("delivery_time", stats.TimerType, nil)
+			w.routerProxyStat = stats.NOP.NewTaggedStat("router_proxy_latency", stats.TimerType, nil)
+			if tc.proxy {
+				mockTransformer := mocksTransformer.NewMockTransformer(gomock.NewController(t))
+				mockTransformer.EXPECT().ProxyRequest(gomock.Any(), gomock.Any()).Return(transformer.ProxyRequestResponse{
+					ProxyRequestStatusCode: http.StatusOK,
+					RespStatusCodes:        map[int64]int{1: http.StatusOK},
+					RespBodys:              map[int64]string{1: "ok"},
+				})
+				w.rt.transformer = mockTransformer
+			}
+
+			job := types.DestinationJobT{
+				Message:          message,
+				Destination:      backendconfig.DestinationT{ID: destinationID, WorkspaceID: workspaceID, DestinationDefinition: backendconfig.DestinationDefinitionT{Name: destType}},
+				JobMetadataArray: []types.JobMetadataT{{JobID: 1, WorkspaceID: workspaceID, DestinationID: destinationID, TransformAt: "router", JobT: &jobsdb.JobT{WorkspaceId: workspaceID, Parameters: routerutils.EmptyPayload}}},
+			}
+			w.process([]types.DestinationJobT{job})
+
+			payloadTags := stats.Tags{"destType": destType, "workspaceID": workspaceID, "destinationID": destinationID}
+			require.Equal(t, float64(len(message)), store.Get("router_delivery_payload_size_bytes", payloadTags).LastValue())
+			compressionTags := stats.Tags{"destType": destType, "workspaceID": workspaceID, "endpointPath": tc.endpointPath}
+			for _, metric := range []string{
+				"router_delivery_uncompressed_payload_size_bytes",
+				"router_delivery_compressed_payload_size_bytes",
+				"router_delivery_compression_duration_seconds",
+			} {
+				if tc.compressed {
+					require.NotNil(t, store.Get(metric, compressionTags), metric)
+				} else {
+					require.Nil(t, store.Get(metric, compressionTags), metric)
+				}
+			}
+			if tc.compressed {
+				require.Equal(t, float64(tc.payloadSize), store.Get("router_delivery_uncompressed_payload_size_bytes", compressionTags).LastValue())
+				require.Positive(t, store.Get("router_delivery_compressed_payload_size_bytes", compressionTags).LastValue())
+				require.Positive(t, store.Get("router_delivery_compression_duration_seconds", compressionTags).LastValue())
+			}
+		})
+	}
+}
+
+func TestGateDeliveredWithWarning(t *testing.T) {
+	const (
+		gateDestType    = "BRAZE"
+		downgradeMetric = "router_status_downgraded_count"
+		workspaceID     = "workspace-id"
+	)
+	downgradeTags := stats.Tags{
+		"destType": gateDestType,
+		"from":     strconv.Itoa(utilTypes.DeliveredWithWarningCode),
+		"to":       strconv.Itoa(utilTypes.SuccessEventCode),
+	}
+
+	newGateWorker := func(t *testing.T, destDefSupports bool) (*worker, *memstats.Store) {
+		t.Helper()
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		rt := &Handle{
+			destType: gateDestType,
+			statusDowngradedStat: func(from, to int) stats.Counter {
+				return statsStore.NewTaggedStat(downgradeMetric, stats.CountType, stats.Tags{
+					"destType": gateDestType,
+					"from":     strconv.Itoa(from),
+					"to":       strconv.Itoa(to),
+				})
+			},
+		}
+		rt.supportsDeliveredWithWarnings.Store(destDefSupports)
+		return &worker{rt: rt, logger: logger.NOP}, statsStore
+	}
+
+	downgrades := func(statsStore *memstats.Store) float64 {
+		if m := statsStore.Get(downgradeMetric, downgradeTags); m != nil {
+			return m.LastValue()
+		}
+		return 0
+	}
+
+	jobsOf := func(metadata ...types.JobMetadataT) types.DestinationJobT {
+		return types.DestinationJobT{JobMetadataArray: metadata}
+	}
+	jobMeta := func(jobID int64) types.JobMetadataT {
+		return types.JobMetadataT{JobID: jobID, WorkspaceID: workspaceID}
+	}
+
+	t.Run("destination definition support keeps 296", func(t *testing.T) {
+		w, statsStore := newGateWorker(t, true)
+		codes := map[int64]int{1: utilTypes.DeliveredWithWarningCode}
+		w.gateDeliveredWithWarning(jobsOf(jobMeta(1)), codes)
+		require.Equal(t, utilTypes.DeliveredWithWarningCode, codes[1])
+		require.Zero(t, downgrades(statsStore))
+	})
+
+	t.Run("destination definition disabled downgrades 296 to 200", func(t *testing.T) {
+		w, statsStore := newGateWorker(t, false)
+		codes := map[int64]int{1: utilTypes.DeliveredWithWarningCode}
+		w.gateDeliveredWithWarning(jobsOf(jobMeta(1)), codes)
+		require.Equal(t, http.StatusOK, codes[1])
+		require.EqualValues(t, 1, downgrades(statsStore))
+	})
+
+	t.Run("only 296 is rewritten in a mixed-code batch", func(t *testing.T) {
+		w, statsStore := newGateWorker(t, false)
+		codes := map[int64]int{
+			1: http.StatusOK,
+			2: utilTypes.DeliveredWithWarningCode,
+			3: http.StatusBadRequest,
+			4: http.StatusInternalServerError,
+		}
+		w.gateDeliveredWithWarning(jobsOf(jobMeta(1), jobMeta(2), jobMeta(3), jobMeta(4)), codes)
+		require.Equal(t, map[int64]int{
+			1: http.StatusOK,
+			2: http.StatusOK,
+			3: http.StatusBadRequest,
+			4: http.StatusInternalServerError,
+		}, codes)
+		require.EqualValues(t, 1, downgrades(statsStore))
+	})
+
+	t.Run("duplicate job metadata downgrades once", func(t *testing.T) {
+		w, statsStore := newGateWorker(t, false)
+		codes := map[int64]int{1: utilTypes.DeliveredWithWarningCode}
+		w.gateDeliveredWithWarning(jobsOf(jobMeta(1), jobMeta(1)), codes)
+		require.Equal(t, http.StatusOK, codes[1])
+		require.EqualValues(t, 1, downgrades(statsStore))
+	})
+}
+
+func TestPrepareRouterJobResponsesPreservesDeliveredWithWarning(t *testing.T) {
+	w := &worker{rt: &Handle{saveDestinationResponseOverride: config.SingleValueLoader(true)}}
+	w.rt.supportsDeliveredWithWarnings.Store(true)
+	destinationJob := types.DestinationJobT{JobMetadataArray: []types.JobMetadataT{{JobID: 1, WorkspaceID: "workspace-id"}}}
+	responses := w.prepareRouterJobResponses(
+		destinationJob,
+		map[int64]int{1: utilTypes.DeliveredWithWarningCode},
+		map[int64]string{1: "warning body"},
+		"",
+	)
+
+	require.Len(t, responses, 1)
+	require.Equal(t, utilTypes.DeliveredWithWarningCode, responses[0].respStatusCode)
+	require.Equal(t, "warning body", responses[0].respBody)
+}
+
+// TestPostStatusOnResponseQStoreDeliveredWithWarningPayload verifies that, on the success path,
+// only a Delivered-with-Warning (296) status reports the transformed delivery body instead of the
+// router input payload, gated by the storeDeliveredWithWarningPayload flag.
+func TestPostStatusOnResponseQStoreDeliveredWithWarningPayload(t *testing.T) {
+	const (
+		destType     = "BRAZE"
+		inputPayload = `{"input":"event"}`
+		deliveryBody = `{"delivery":"transformed batch body"}`
+	)
+
+	newTestWorker := func(storePayload bool) *worker {
+		return &worker{
+			logger: logger.NOP,
+			rt: &Handle{
+				destType:                         destType,
+				responseQ:                        make(chan workerJobStatus, 1),
+				reportJobsdbPayload:              config.SingleValueLoader(true),
+				storeDeliveredWithWarningPayload: config.SingleValueLoader(storePayload),
+			},
+		}
+	}
+
+	report := func(w *worker, statusCode int, message string) workerJobStatus {
+		destinationJob := &types.DestinationJobT{Message: json.RawMessage(message)}
+		metadata := &types.JobMetadataT{JobT: &jobsdb.JobT{EventPayload: json.RawMessage(inputPayload)}}
+		status := &jobsdb.JobStatusT{ErrorResponse: json.RawMessage(`{}`)}
+		w.postStatusOnResponseQ(statusCode, destinationJob, "application/json", metadata, status, "")
+		return <-w.rt.responseQ
+	}
+
+	t.Run("296 reports the transformed delivery body and marks payloadStage=delivery", func(t *testing.T) {
+		got := report(newTestWorker(true), utilTypes.DeliveredWithWarningCode, deliveryBody)
+		require.JSONEq(t, deliveryBody, string(got.payload))
+		require.Equal(t, jobsdb.Succeeded.State, got.status.JobState)
+		require.Contains(t, string(got.status.ErrorResponse), `"payloadStage":"delivery"`)
+	})
+
+	t.Run("200 keeps the router input payload with no delivery marker", func(t *testing.T) {
+		got := report(newTestWorker(true), utilTypes.SuccessEventCode, deliveryBody)
+		require.JSONEq(t, inputPayload, string(got.payload))
+		require.Equal(t, jobsdb.Succeeded.State, got.status.JobState)
+		require.NotContains(t, string(got.status.ErrorResponse), "payloadStage")
+	})
+
+	t.Run("296 with storeDeliveredWithWarningPayload off falls back to the input payload", func(t *testing.T) {
+		got := report(newTestWorker(false), utilTypes.DeliveredWithWarningCode, deliveryBody)
+		require.JSONEq(t, inputPayload, string(got.payload))
+		require.NotContains(t, string(got.status.ErrorResponse), "payloadStage")
+	})
+
+	t.Run("filter event code stays Filtered with the input payload", func(t *testing.T) {
+		got := report(newTestWorker(true), utilTypes.FilterEventCode, deliveryBody)
+		require.JSONEq(t, inputPayload, string(got.payload))
+		require.Equal(t, jobsdb.Filtered.State, got.status.JobState)
+	})
 }
 
 func TestConsolidateRespBodys(t *testing.T) {
@@ -177,26 +439,12 @@ func TestAnyNonTerminalCode(t *testing.T) {
 	}
 }
 
-var _ = Describe("Proxy Request", func() {
+func TestWorkerProxyRequest(t *testing.T) {
 	initRouter()
 
-	var c *testContext
-	var conf *config.Config
-
-	BeforeEach(func() {
-		conf = config.New()
-		config.Reset()
-		c = &testContext{}
-		c.Setup()
-	})
-
-	AfterEach(func() {
-		config.Reset()
-		c.Finish()
-	})
-
-	Context("proxyRequest", func() {
-		It("should return responses transformer.ProxyRequest returned for every job on transformer.ProxyRequest's 200", func() {
+	t.Run("proxyRequest", func(t *testing.T) {
+		t.Run("should return responses transformer.ProxyRequest returned for every job on transformer.ProxyRequest's 200", func(t *testing.T) {
+			c := newRouterFixture(t)
 			mockNetHandle := mocksRouter.NewMockNetHandle(c.mockCtrl)
 			mockTransformer := mocksTransformer.NewMockTransformer(c.mockCtrl)
 			router := &Handle{
@@ -208,14 +456,14 @@ var _ = Describe("Proxy Request", func() {
 			mockTransformer.EXPECT().ProxyRequest(gomock.Any(), gomock.Any()).
 				Times(1).
 				DoAndReturn(func(ctx context.Context, proxyReqParams *transformer.ProxyRequestParams) transformer.ProxyRequestResponse {
-					Expect(len(proxyReqParams.ResponseData.Metadata)).To(Equal(2))
-					Expect(proxyReqParams.ResponseData.Metadata[0].JobID).To(Equal(int64(1)))
-					Expect(proxyReqParams.ResponseData.Metadata[1].JobID).To(Equal(int64(2)))
-					Expect(proxyReqParams.ResponseData.DestinationConfig).To(Equal(map[string]any{
+					require.Len(t, proxyReqParams.ResponseData.Metadata, 2)
+					require.Equal(t, int64(1), proxyReqParams.ResponseData.Metadata[0].JobID)
+					require.Equal(t, int64(2), proxyReqParams.ResponseData.Metadata[1].JobID)
+					require.Equal(t, map[string]any{
 						"x": map[string]any{
 							"y": "z",
 						},
-					}))
+					}, proxyReqParams.ResponseData.DestinationConfig)
 
 					return transformer.ProxyRequestResponse{
 						ProxyRequestStatusCode:   200,
@@ -235,15 +483,17 @@ var _ = Describe("Proxy Request", func() {
 			router.Setup(
 				gaDestinationDefinition,
 				logger.NOP,
-				conf,
+				c.conf,
 				c.mockBackendConfig,
 				c.mockRouterJobsDB,
 				transientsource.NewEmptyService(),
 				rsources.NewNoOpService(),
+				rsources.NewStaticSyncSettingDelegate("", nil),
 				transformerFeaturesService.NewNoOpService(),
 				destinationdebugger.NewNoOpService(),
 				throttler.NewNoOpThrottlerFactory(),
 			)
+			stopRouter(t, router)
 			router.transformer = mockTransformer
 
 			<-router.backendConfigInitialized
@@ -292,13 +542,14 @@ var _ = Describe("Proxy Request", func() {
 				2: "ok2",
 			}
 
-			resp := worker.proxyRequest(context.TODO(), destinationJob, postParameters)
+			resp := worker.proxyRequest(t.Context(), destinationJob, postParameters)
 			respCodes, respBodys, contentType := resp.RespStatusCodes, resp.RespBodys, resp.RespContentType
-			require.Equal(GinkgoT(), expectedRespCodes, respCodes)
-			require.Equal(GinkgoT(), expectedRespBodys, respBodys)
-			require.Equal(GinkgoT(), "application/json", contentType)
+			require.Equal(t, expectedRespCodes, respCodes)
+			require.Equal(t, expectedRespBodys, respBodys)
+			require.Equal(t, "application/json", contentType)
 		})
-		It("should return responses transformer.ProxyRequest returned for every job on transformer.ProxyRequest's non 200 and authType is not OAuth", func() {
+		t.Run("should return responses transformer.ProxyRequest returned for every job on transformer.ProxyRequest's non 200 and authType is not OAuth", func(t *testing.T) {
+			c := newRouterFixture(t)
 			mockNetHandle := mocksRouter.NewMockNetHandle(c.mockCtrl)
 			mockTransformer := mocksTransformer.NewMockTransformer(c.mockCtrl)
 			router := &Handle{
@@ -310,14 +561,14 @@ var _ = Describe("Proxy Request", func() {
 			mockTransformer.EXPECT().ProxyRequest(gomock.Any(), gomock.Any()).
 				Times(1).
 				DoAndReturn(func(ctx context.Context, proxyReqParams *transformer.ProxyRequestParams) transformer.ProxyRequestResponse {
-					Expect(len(proxyReqParams.ResponseData.Metadata)).To(Equal(2))
-					Expect(proxyReqParams.ResponseData.Metadata[0].JobID).To(Equal(int64(1)))
-					Expect(proxyReqParams.ResponseData.Metadata[1].JobID).To(Equal(int64(2)))
-					Expect(proxyReqParams.ResponseData.DestinationConfig).To(Equal(map[string]any{
+					require.Len(t, proxyReqParams.ResponseData.Metadata, 2)
+					require.Equal(t, int64(1), proxyReqParams.ResponseData.Metadata[0].JobID)
+					require.Equal(t, int64(2), proxyReqParams.ResponseData.Metadata[1].JobID)
+					require.Equal(t, map[string]any{
 						"x": map[string]any{
 							"y": "z",
 						},
-					}))
+					}, proxyReqParams.ResponseData.DestinationConfig)
 
 					return transformer.ProxyRequestResponse{
 						ProxyRequestStatusCode:   400,
@@ -337,15 +588,17 @@ var _ = Describe("Proxy Request", func() {
 			router.Setup(
 				gaDestinationDefinition,
 				logger.NOP,
-				conf,
+				c.conf,
 				c.mockBackendConfig,
 				c.mockRouterJobsDB,
 				transientsource.NewEmptyService(),
 				rsources.NewNoOpService(),
+				rsources.NewStaticSyncSettingDelegate("", nil),
 				transformerFeaturesService.NewNoOpService(),
 				destinationdebugger.NewNoOpService(),
 				throttler.NewNoOpThrottlerFactory(),
 			)
+			stopRouter(t, router)
 			router.transformer = mockTransformer
 
 			<-router.backendConfigInitialized
@@ -401,14 +654,14 @@ var _ = Describe("Proxy Request", func() {
 				2: "err2",
 			}
 
-			resp := worker.proxyRequest(context.TODO(), destinationJob, postParameters)
+			resp := worker.proxyRequest(t.Context(), destinationJob, postParameters)
 			respCodes, respBodys, contentType := resp.RespStatusCodes, resp.RespBodys, resp.RespContentType
-			require.Equal(GinkgoT(), expectedRespCodes, respCodes)
-			require.Equal(GinkgoT(), expectedRespBodys, respBodys)
-			require.Equal(GinkgoT(), "application/json", contentType)
+			require.Equal(t, expectedRespCodes, respCodes)
+			require.Equal(t, expectedRespBodys, respBodys)
+			require.Equal(t, "application/json", contentType)
 		})
 	})
-})
+}
 
 func TestTransformForDestination(t *testing.T) {
 	initRouter()

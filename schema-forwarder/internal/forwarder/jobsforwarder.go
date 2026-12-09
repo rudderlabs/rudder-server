@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	pulsarType "github.com/apache/pulsar-client-go/pulsar"
@@ -34,16 +33,18 @@ import (
 type JobsForwarder struct {
 	BaseForwarder
 
-	transformer    transformer.Transformer // transformer used to transform jobs to destination schema
-	sampler        *sampler[string]        // sampler used to decide how often payloads should be sampled
-	pulsarClient   *pulsar.Client          // pulsar client used to create producers
-	pulsarProducer pulsar.ProducerAdapter  // pulsar producer used to forward jobs to pulsar
+	transformer    transformer.Transformer    // transformer used to transform jobs to destination schema
+	sampler        *sampler[string]           // sampler used to decide how often payloads should be sampled
+	pulsarClient   *pulsar.Client             // pulsar client used to create producers
+	pulsarProducer pulsar.ProducerAdapter     // pulsar producer used to forward jobs to pulsar
+	compression    pulsarType.CompressionType // producer compression, from SchemaForwarder.compressionType
 
 	topic                string                              // topic to which jobs are forwarded
 	maxSampleSize        config.ValueLoader[int64]           // max payload size for the samples to include in the schema messages
 	initialRetryInterval config.ValueLoader[time.Duration]   // initial retry interval for the backoff mechanism
 	maxRetryInterval     config.ValueLoader[time.Duration]   // max retry interval for the backoff mechanism
 	maxRetryElapsedTime  config.ValueLoader[time.Duration]   // max retry elapsed time for the backoff mechanism
+	callbackTimeout      config.ValueLoader[time.Duration]   // max time to wait for the producer callbacks of a forwarding attempt after flushing; matches pulsar's default SendTimeout, within which pulsar calls back for every pending message
 	conf                 *config.Config                      // config used to resolve hierarchical settings at runtime
 	fullOrderKeyCache    map[string]*config.Reloadable[bool] // sourceID -> reloadable "full order key" setting, resolved hierarchically; only accessed by the single forwarder goroutine
 }
@@ -59,6 +60,7 @@ func NewJobsForwarder(terminalErrFn func(error), schemaDB jobsdb.JobsDB, client 
 	forwarder.pulsarClient = client
 
 	forwarder.topic = config.GetStringVar("event-schema", "SchemaForwarder.pulsarTopic")
+	forwarder.compression = forwarder.compressionType()
 	forwarder.setupReloadableVars()
 
 	return &forwarder
@@ -68,6 +70,7 @@ func (jf *JobsForwarder) setupReloadableVars() {
 	jf.initialRetryInterval = config.GetReloadableDurationVar(10, time.Second, "SchemaForwarder.initialRetryInterval")
 	jf.maxRetryInterval = config.GetReloadableDurationVar(60, time.Second, "SchemaForwarder.maxRetryInterval")
 	jf.maxRetryElapsedTime = config.GetReloadableDurationVar(60, time.Minute, "SchemaForwarder.maxRetryElapsedTime")
+	jf.callbackTimeout = config.GetReloadableDurationVar(30, time.Second, "SchemaForwarder.callbackTimeout")
 	jf.maxSampleSize = config.GetReloadableInt64Var(10*bytesize.KB, 1, "SchemaForwarder.maxSampleSize")
 	jf.fullOrderKeyCache = make(map[string]*config.Reloadable[bool])
 }
@@ -77,12 +80,40 @@ func (jf *JobsForwarder) Start() error {
 	producer, err := jf.pulsarClient.NewProducer(pulsarType.ProducerOptions{
 		Topic:              jf.topic,
 		BatcherBuilderType: pulsarType.KeyBasedBatchBuilder,
+		CompressionType:    jf.compression,
 	})
 	if err != nil {
 		return err
 	}
 	jf.pulsarProducer = producer
+	jf.start()
+	return nil
+}
 
+// compressionTypes are the accepted values of SchemaForwarder.compressionType.
+// Only snappy is offered: the key based batch builder creates a new compression provider for every key on every flush,
+// and snappy is the only codec that does not allocate large encoder state for it (lz4 ~0.5 MB, zlib ~1 MB, zstd MBs).
+var compressionTypes = map[string]pulsarType.CompressionType{
+	"none":   pulsarType.NoCompression,
+	"snappy": pulsarType.SNAPPY,
+}
+
+// compressionType returns the producer compression from SchemaForwarder.compressionType (default none).
+// An unknown value falls back to no compression, so that a config typo does not stop the server.
+func (jf *JobsForwarder) compressionType() pulsarType.CompressionType {
+	name := strings.ToLower(strings.TrimSpace(jf.conf.GetStringVar("none", "SchemaForwarder.compressionType")))
+	ct, ok := compressionTypes[name]
+	if !ok {
+		jf.log.Errorn("unknown schema forwarder compression type, using none",
+			logger.NewStringField("compressionType", name))
+		name, ct = "none", pulsarType.NoCompression
+	}
+	jf.log.Infon("schema forwarder compression", logger.NewStringField("compressionType", name))
+	return ct
+}
+
+// start starts forwarding jobs using the configured pulsar producer
+func (jf *JobsForwarder) start() {
 	jf.transformer.Start()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -105,7 +136,6 @@ func (jf *JobsForwarder) Start() error {
 					jf.terminalErrFn(err) // we are signaling to shut down the app
 					return err
 				}
-				var mu sync.Mutex // protects statuses and toRetry
 				var statuses []*jobsdb.JobStatusT
 				schemaBatcher := batcher.NewEventSchemaMessageBatcher(jf.transformer)
 				for _, job := range jobs {
@@ -141,54 +171,64 @@ func (jf *JobsForwarder) Start() error {
 
 				// try to forward messageBatches to pulsar. Succeeded jobs are removed from messageBatches
 				tryForward := func() error {
-					if ctx.Err() != nil { // we are shutting down
-						return nil //nolint:nilerr
+					if err := ctx.Err(); err != nil { // we are shutting down
+						return err
 					}
 					toForward := append([]*batcher.EventSchemaMessageBatch{}, messageBatches...)
+					resultsCh := make(chan lo.Tuple2[*batcher.EventSchemaMessageBatch, error], len(toForward)) // buffered so that callbacks never block, even after the attempt stops reading
 					for _, batch := range toForward {
 						msg := batch.Message
 						orderKey := jf.orderKey(batch)
 						jf.pulsarProducer.SendMessageAsync(ctx, orderKey, orderKey, msg.MustMarshal(),
 							func(_ pulsarType.MessageID, _ *pulsarType.ProducerMessage, err error) {
-								if err == nil { // mark job as succeeded and remove from toRetry
-									mu.Lock()
-									defer mu.Unlock()
-
-									_, idx, _ := lo.FindIndexOf(messageBatches, func(item *batcher.EventSchemaMessageBatch) bool {
-										return item.Index == batch.Index
-									})
-									messageBatches = slices.Delete(messageBatches, idx, idx+1)
-									for _, job := range batch.Jobs {
-										statuses = append(statuses, &jobsdb.JobStatusT{
-											JobID:         job.JobID,
-											JobState:      jobsdb.Succeeded.State,
-											AttemptNum:    job.LastJobStatus.AttemptNum + 1,
-											ExecTime:      time.Now(),
-											RetryTime:     time.Now(),
-											ErrorCode:     "200",
-											ErrorResponse: []byte(`{}`),
-											Parameters:    []byte(`{}`),
-											JobParameters: job.Parameters,
-											WorkspaceId:   job.WorkspaceId,
-											PartitionID:   job.PartitionID,
-											CustomVal:     job.CustomVal,
-										})
-									}
-
-									jf.stat.NewTaggedStat("schema_forwarder_processed_jobs", stats.CountType, stats.Tags{"state": "succeeded"}).Count(len(batch.Jobs))
-								} else {
-									jf.stat.NewTaggedStat("schema_forwarder_processed_jobs", stats.CountType, stats.Tags{"state": "failed"}).Count(len(batch.Jobs))
-									jf.log.Errorn("failed to forward jobs",
-										logger.NewIntField("noOfJobs", int64(len(batch.Jobs))),
-										obskit.Error(err))
-								}
+								resultsCh <- lo.T2(batch, err)
 							})
 					}
-					if err := jf.pulsarProducer.Flush(); err != nil {
-						return fmt.Errorf("failed to flush pulsar producer: %w", err)
+					flushErr := jf.pulsarProducer.Flush()
+
+					// Flush can return before all callbacks have run, and pulsar never calls back for messages
+					// still batched when it closes the producer
+					callbackTimeout := jf.callbackTimeout.Load()
+					waitCtx, cancel := context.WithTimeout(ctx, callbackTimeout)
+					defer cancel()
+					results, _, _, _ := lo.BufferWithContext(waitCtx, resultsCh, len(toForward))
+					for _, result := range results {
+						batch, err := result.Unpack()
+						if err != nil {
+							jf.stat.NewTaggedStat("schema_forwarder_processed_jobs", stats.CountType, stats.Tags{"state": "failed"}).Count(len(batch.Jobs))
+							jf.log.Errorn("failed to forward jobs",
+								logger.NewIntField("noOfJobs", int64(len(batch.Jobs))),
+								obskit.Error(err))
+							continue
+						}
+						messageBatches = slices.DeleteFunc(messageBatches, func(item *batcher.EventSchemaMessageBatch) bool {
+							return item.Index == batch.Index
+						})
+						for _, job := range batch.Jobs {
+							statuses = append(statuses, &jobsdb.JobStatusT{
+								JobID:         job.JobID,
+								JobState:      jobsdb.Succeeded.State,
+								AttemptNum:    job.LastJobStatus.AttemptNum + 1,
+								ExecTime:      time.Now(),
+								RetryTime:     time.Now(),
+								ErrorCode:     "200",
+								ErrorResponse: []byte(`{}`),
+								Parameters:    []byte(`{}`),
+								JobParameters: job.Parameters,
+								WorkspaceId:   job.WorkspaceId,
+								PartitionID:   job.PartitionID,
+								CustomVal:     job.CustomVal,
+							})
+						}
+						jf.stat.NewTaggedStat("schema_forwarder_processed_jobs", stats.CountType, stats.Tags{"state": "succeeded"}).Count(len(batch.Jobs))
 					}
 					if len(messageBatches) > 0 {
-						return fmt.Errorf("failed to forward %d jobs", len(messageBatches))
+						err := fmt.Errorf("%d of %d batches not forwarded, %d without a producer callback within %s",
+							len(messageBatches), len(toForward), len(toForward)-len(results), callbackTimeout)
+						if flushErr != nil {
+							return fmt.Errorf("%w: flushing pulsar producer: %w", err, flushErr)
+						}
+						return err
 					}
 					return nil
 				}
@@ -201,7 +241,15 @@ func (jf *JobsForwarder) Start() error {
 					tryForward,
 					backoff.WithBackOff(bo),
 					backoff.WithMaxElapsedTime(jf.maxRetryElapsedTime.Load()),
+					backoff.WithNotify(func(err error, next time.Duration) {
+						jf.log.Warnn("retrying to forward schema batches",
+							logger.NewDurationField("retryIn", next),
+							obskit.Error(err))
+					}),
 				); err != nil {
+					if ctx.Err() != nil { // we are shutting down
+						return nil //nolint:nilerr
+					}
 					errorResponse, _ := jsonrs.Marshal(map[string]string{"error": err.Error()})
 					var abortedCount int
 					for _, schemaBatch := range messageBatches { // mark all messageBatches left over as aborted
@@ -224,6 +272,9 @@ func (jf *JobsForwarder) Start() error {
 						}
 					}
 					jf.stat.NewTaggedStat("schema_forwarder_jobs", stats.CountType, stats.Tags{"state": "abort"}).Count(abortedCount)
+					jf.log.Errorn("aborting jobs after retrying to forward them",
+						logger.NewIntField("noOfJobs", int64(abortedCount)),
+						obskit.Error(err))
 				}
 				if err := jf.MarkJobStatuses(ctx, statuses); err != nil {
 					if ctx.Err() != nil { // we are shutting down
@@ -237,7 +288,6 @@ func (jf *JobsForwarder) Start() error {
 			}
 		}
 	}))
-	return nil
 }
 
 // Stop stops the forwarder

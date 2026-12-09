@@ -28,7 +28,7 @@ var (
 	rudderIsolatedTables                     = sliceToMap([]string{"users", "identifies"})
 	sourceCategoriesToUseRecordID            = sliceToMap([]string{"cloud", "singer-protocol"})
 	identityEnabledWarehouses                = sliceToMap([]string{whutils.SNOWFLAKE, whutils.BQ})
-	destinationSupportJSONPathAsPartOfConfig = sliceToMap([]string{whutils.POSTGRES, whutils.RS, whutils.SNOWFLAKE, whutils.SnowpipeStreaming, whutils.BQ, whutils.BQStreamAllEvents})
+	destinationSupportJSONPathAsPartOfConfig = sliceToMap([]string{whutils.POSTGRES, whutils.RS, whutils.SNOWFLAKE, whutils.SnowpipeStreaming, whutils.BQ, whutils.BQStreamAllEvents, whutils.CLICKHOUSE, whutils.GCSDatalake})
 
 	supportedJSONPathPrefixes     = []string{"track.", "identify.", "page.", "screen.", "alias.", "group.", "extract."}
 	fullEventColumnTypeByDestType = map[string]string{
@@ -40,11 +40,13 @@ var (
 		whutils.POSTGRES:          model.JSONDataType,
 		whutils.MSSQL:             model.JSONDataType,
 		whutils.AzureSynapse:      model.JSONDataType,
+		whutils.MicrosoftFabric:   model.JSONDataType,
 		whutils.CLICKHOUSE:        model.StringDataType,
 		whutils.S3Datalake:        model.StringDataType,
 		whutils.DELTALAKE:         model.StringDataType,
 		whutils.GCSDatalake:       model.StringDataType,
 		whutils.AzureDatalake:     model.StringDataType,
+		whutils.MAXCOMPUTE:        model.StringDataType,
 	}
 
 	reDateTime = regexp.MustCompile(
@@ -203,8 +205,7 @@ func parseTimestamp(input string) (time.Time, error) {
 	if err == nil {
 		return t, nil
 	}
-	var pe *time.ParseError
-	ok := errors.As(err, &pe)
+	pe, ok := errors.AsType[*time.ParseError](err)
 	if !ok {
 		return time.Time{}, err
 	}

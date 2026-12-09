@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/gateway/response"
+	transformerclient "github.com/rudderlabs/rudder-server/internal/transformer-client"
 	transformerutils "github.com/rudderlabs/rudder-server/processor/internal/transformer"
 	"github.com/rudderlabs/rudder-server/processor/internal/transformer/user_transformer"
 	"github.com/rudderlabs/rudder-server/processor/types"
@@ -312,6 +314,57 @@ func TestUserTransformer(t *testing.T) {
 						}
 					}
 				}
+			})
+
+			t.Run("should flip replay source and destination IDs for the transformation and flip them back in the response", func(t *testing.T) {
+				ft := &fakeTransformer{
+					t: t,
+				}
+
+				srv := httptest.NewServer(ft)
+				defer srv.Close()
+
+				conf.Set("USER_TRANSFORM_URL", srv.URL)
+				conf.Set("Processor.userTransformBatchSize", 10)
+				tr := user_transformer.New(conf, logger.NOP, stats.NOP, user_transformer.WithClient(srv.Client()))
+
+				destinationConfig := backendconfigtest.NewDestinationBuilder("WEBHOOK").
+					WithUserTransformation(rand.String(10), rand.String(10)).Build()
+
+				events := []types.TransformerEvent{
+					{
+						Metadata: types.Metadata{
+							MessageID:             "messageID-1",
+							SourceID:              "replay-source-id",
+							OriginalSourceID:      "original-source-id",
+							DestinationID:         "replay-destination-id",
+							OriginalDestinationID: "original-destination-id",
+						},
+						Message: map[string]any{
+							"src-key-1":       "messageID-1",
+							"forceStatusCode": http.StatusOK,
+						},
+						Destination: destinationConfig,
+					},
+				}
+
+				rsp := tr.Transform(context.TODO(), events)
+
+				// the transformation must see the original IDs
+				require.Len(t, ft.requests, 1)
+				require.Len(t, ft.requests[0], 1)
+				sentMetadata := ft.requests[0][0].Metadata
+				require.Equal(t, "original-source-id", sentMetadata.SourceID)
+				require.Equal(t, "replay-source-id", sentMetadata.OriginalSourceID)
+				require.Equal(t, "original-destination-id", sentMetadata.DestinationID)
+				require.Equal(t, "replay-destination-id", sentMetadata.OriginalDestinationID)
+
+				// the response must carry the replay IDs again
+				require.Len(t, rsp.Events, 1)
+				require.Equal(t, "replay-source-id", rsp.Events[0].Metadata.SourceID)
+				require.Equal(t, "original-source-id", rsp.Events[0].Metadata.OriginalSourceID)
+				require.Equal(t, "replay-destination-id", rsp.Events[0].Metadata.DestinationID)
+				require.Equal(t, "original-destination-id", rsp.Events[0].Metadata.OriginalDestinationID)
 			})
 
 			t.Run("timeout", func(t *testing.T) {
@@ -749,75 +802,22 @@ func TestUserTransformer(t *testing.T) {
 					}}
 				}
 
-				t.Run("python transformation routes to python URL when configured", func(t *testing.T) {
-					var jsHits, pythonHits atomic.Int32
-
+				t.Run("python transformation panics when per-workspace PyT is disabled", func(t *testing.T) {
 					jsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						jsHits.Add(1)
-						t.Error("request should not hit JS transformer")
+						t.Error("python must never be routed to the JS transformer")
 					}))
 					defer jsSrv.Close()
 
-					pythonSrv := httptest.NewServer(&endpointTransformer{
-						supportedPaths: []string{"/customTransform"},
-						t:              t,
-					})
-					defer pythonSrv.Close()
-
 					c := config.New()
 					c.Set("Processor.maxRetry", 1)
 					c.Set("USER_TRANSFORM_URL", jsSrv.URL)
-					c.Set("PYTHON_TRANSFORM_URL", pythonSrv.URL)
 
 					tr := user_transformer.New(c, logger.NOP, stats.Default)
-					rsp := tr.Transform(context.TODO(), makeEvents("pythonfaas"))
-
-					require.Equal(t, expectedResponse, rsp)
-					require.Equal(t, int32(0), jsHits.Load(), "JS transformer should not be hit")
-
-					pythonHits.Add(1)
-					require.Equal(t, int32(1), pythonHits.Load(), "Python transformer should be hit")
-				})
-
-				t.Run("pythonwithlibs transformation routes to python URL", func(t *testing.T) {
-					jsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit JS transformer")
-					}))
-					defer jsSrv.Close()
-
-					pythonSrv := httptest.NewServer(&endpointTransformer{
-						supportedPaths: []string{"/customTransform"},
-						t:              t,
-					})
-					defer pythonSrv.Close()
-
-					c := config.New()
-					c.Set("Processor.maxRetry", 1)
-					c.Set("USER_TRANSFORM_URL", jsSrv.URL)
-					c.Set("PYTHON_TRANSFORM_URL", pythonSrv.URL)
-
-					tr := user_transformer.New(c, logger.NOP, stats.Default)
-					rsp := tr.Transform(context.TODO(), makeEvents("pythonwithlibs"))
-
-					require.Equal(t, expectedResponse, rsp)
-				})
-
-				t.Run("python transformation falls back to JS URL when python URL not configured", func(t *testing.T) {
-					jsSrv := httptest.NewServer(&endpointTransformer{
-						supportedPaths: []string{"/customTransform"},
-						t:              t,
-					})
-					defer jsSrv.Close()
-
-					c := config.New()
-					c.Set("Processor.maxRetry", 1)
-					c.Set("USER_TRANSFORM_URL", jsSrv.URL)
-					// PYTHON_TRANSFORM_URL not set
-
-					tr := user_transformer.New(c, logger.NOP, stats.Default)
-					rsp := tr.Transform(context.TODO(), makeEvents("pythonfaas"))
-
-					require.Equal(t, expectedResponse, rsp)
+					require.PanicsWithValue(
+						t,
+						"python transformation but per-workspace PyT is disabled",
+						func() { tr.Transform(context.TODO(), makeEvents("pythonfaas")) },
+					)
 				})
 
 				t.Run("javascript transformation routes to JS URL", func(t *testing.T) {
@@ -827,15 +827,9 @@ func TestUserTransformer(t *testing.T) {
 					})
 					defer jsSrv.Close()
 
-					pythonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit Python transformer")
-					}))
-					defer pythonSrv.Close()
-
 					c := config.New()
 					c.Set("Processor.maxRetry", 1)
 					c.Set("USER_TRANSFORM_URL", jsSrv.URL)
-					c.Set("PYTHON_TRANSFORM_URL", pythonSrv.URL)
 
 					tr := user_transformer.New(c, logger.NOP, stats.Default)
 					rsp := tr.Transform(context.TODO(), makeEvents("javascript"))
@@ -850,15 +844,9 @@ func TestUserTransformer(t *testing.T) {
 					})
 					defer jsSrv.Close()
 
-					pythonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit Python transformer")
-					}))
-					defer pythonSrv.Close()
-
 					c := config.New()
 					c.Set("Processor.maxRetry", 1)
 					c.Set("USER_TRANSFORM_URL", jsSrv.URL)
-					c.Set("PYTHON_TRANSFORM_URL", pythonSrv.URL)
 
 					tr := user_transformer.New(c, logger.NOP, stats.Default)
 					rsp := tr.Transform(context.TODO(), makeEvents(""))
@@ -867,7 +855,7 @@ func TestUserTransformer(t *testing.T) {
 				})
 			})
 
-			t.Run("python mirroring routing", func(t *testing.T) {
+			t.Run("mirroring routing", func(t *testing.T) {
 				msgID := "messageID-0"
 				expectedResponse := types.Response{
 					Events: []types.TransformerResponse{
@@ -914,52 +902,6 @@ func TestUserTransformer(t *testing.T) {
 					}}
 				}
 
-				t.Run("python mirroring routes to python mirror URL when configured", func(t *testing.T) {
-					jsMirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit JS mirror transformer")
-					}))
-					defer jsMirrorSrv.Close()
-
-					pythonMirrorSrv := httptest.NewServer(&endpointTransformer{
-						supportedPaths: []string{"/customTransform"},
-						t:              t,
-					})
-					defer pythonMirrorSrv.Close()
-
-					c := config.New()
-					c.Set("Processor.maxRetry", 1)
-					c.Set("USER_TRANSFORM_MIRROR_URL", jsMirrorSrv.URL)
-					c.Set("PYTHON_TRANSFORM_MIRROR_URL", pythonMirrorSrv.URL)
-
-					tr := user_transformer.New(c, logger.NOP, stats.Default, user_transformer.ForMirroring())
-					rsp := tr.Transform(context.TODO(), makeEvents("pythonfaas"))
-
-					require.Equal(t, expectedResponse, rsp)
-				})
-
-				t.Run("pythonwithlibs mirroring routes to python mirror URL", func(t *testing.T) {
-					jsMirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit JS mirror transformer")
-					}))
-					defer jsMirrorSrv.Close()
-
-					pythonMirrorSrv := httptest.NewServer(&endpointTransformer{
-						supportedPaths: []string{"/customTransform"},
-						t:              t,
-					})
-					defer pythonMirrorSrv.Close()
-
-					c := config.New()
-					c.Set("Processor.maxRetry", 1)
-					c.Set("USER_TRANSFORM_MIRROR_URL", jsMirrorSrv.URL)
-					c.Set("PYTHON_TRANSFORM_MIRROR_URL", pythonMirrorSrv.URL)
-
-					tr := user_transformer.New(c, logger.NOP, stats.Default, user_transformer.ForMirroring())
-					rsp := tr.Transform(context.TODO(), makeEvents("pythonwithlibs"))
-
-					require.Equal(t, expectedResponse, rsp)
-				})
-
 				t.Run("javascript mirroring routes to JS mirror URL when configured", func(t *testing.T) {
 					jsMirrorSrv := httptest.NewServer(&endpointTransformer{
 						supportedPaths: []string{"/customTransform"},
@@ -967,197 +909,12 @@ func TestUserTransformer(t *testing.T) {
 					})
 					defer jsMirrorSrv.Close()
 
-					pythonMirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit Python mirror transformer")
-					}))
-					defer pythonMirrorSrv.Close()
-
 					c := config.New()
 					c.Set("Processor.maxRetry", 1)
 					c.Set("USER_TRANSFORM_MIRROR_URL", jsMirrorSrv.URL)
-					c.Set("PYTHON_TRANSFORM_MIRROR_URL", pythonMirrorSrv.URL)
 
 					tr := user_transformer.New(c, logger.NOP, stats.Default, user_transformer.ForMirroring())
 					rsp := tr.Transform(context.TODO(), makeEvents("javascript"))
-
-					require.Equal(t, expectedResponse, rsp)
-				})
-			})
-
-			t.Run("python version ID filtering", func(t *testing.T) {
-				msgID := "messageID-0"
-				expectedResponse := types.Response{
-					Events: []types.TransformerResponse{
-						{
-							Output: map[string]any{
-								"src-key-1": msgID,
-							},
-							Metadata: types.Metadata{
-								MessageID: msgID,
-							},
-							StatusCode: http.StatusOK,
-						},
-					},
-				}
-
-				makeEventsWithVersion := func(language, versionID string) []types.TransformerEvent {
-					return []types.TransformerEvent{{
-						Metadata: types.Metadata{
-							MessageID: msgID,
-						},
-						Message: map[string]any{
-							"src-key-1": msgID,
-						},
-						Destination: backendconfig.DestinationT{
-							DestinationDefinition: backendconfig.DestinationDefinitionT{
-								Name: "test-destination",
-							},
-							Transformations: []backendconfig.TransformationT{
-								{
-									ID:        "test-transformation",
-									VersionID: versionID,
-									Language:  language,
-								},
-							},
-						},
-						Credentials: []types.Credential{
-							{
-								ID:       "test-credential",
-								Key:      "test-key",
-								Value:    "test-value",
-								IsSecret: false,
-							},
-						},
-					}}
-				}
-
-				t.Run("empty version list falls back to JS transformer", func(t *testing.T) {
-					jsSrv := httptest.NewServer(&endpointTransformer{
-						supportedPaths: []string{"/customTransform"},
-						t:              t,
-					})
-					defer jsSrv.Close()
-
-					pythonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit Python transformer")
-					}))
-					defer pythonSrv.Close()
-
-					c := config.New()
-					c.Set("Processor.maxRetry", 1)
-					c.Set("USER_TRANSFORM_URL", jsSrv.URL)
-					c.Set("PYTHON_TRANSFORM_URL", pythonSrv.URL)
-					c.Set("PYTHON_TRANSFORM_VERSION_IDS_ENABLE", true)
-					// PYTHON_TRANSFORM_VERSION_IDS not set (empty)
-
-					tr := user_transformer.New(c, logger.NOP, stats.Default)
-					rsp := tr.Transform(context.TODO(), makeEventsWithVersion("pythonfaas", "any-version-id"))
-
-					require.Equal(t, expectedResponse, rsp)
-				})
-
-				t.Run("version in allowlist routes to python transformer", func(t *testing.T) {
-					jsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit JS transformer")
-					}))
-					defer jsSrv.Close()
-
-					pythonSrv := httptest.NewServer(&endpointTransformer{
-						supportedPaths: []string{"/customTransform"},
-						t:              t,
-					})
-					defer pythonSrv.Close()
-
-					c := config.New()
-					c.Set("Processor.maxRetry", 1)
-					c.Set("USER_TRANSFORM_URL", jsSrv.URL)
-					c.Set("PYTHON_TRANSFORM_URL", pythonSrv.URL)
-					c.Set("PYTHON_TRANSFORM_VERSION_IDS_ENABLE", true)
-					c.Set("PYTHON_TRANSFORM_VERSION_IDS", "allowed-version-1,allowed-version-2")
-
-					tr := user_transformer.New(c, logger.NOP, stats.Default)
-					rsp := tr.Transform(context.TODO(), makeEventsWithVersion("pythonfaas", "allowed-version-1"))
-
-					require.Equal(t, expectedResponse, rsp)
-				})
-
-				t.Run("version not in allowlist falls back to JS transformer", func(t *testing.T) {
-					jsSrv := httptest.NewServer(&endpointTransformer{
-						supportedPaths: []string{"/customTransform"},
-						t:              t,
-					})
-					defer jsSrv.Close()
-
-					pythonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit Python transformer")
-					}))
-					defer pythonSrv.Close()
-
-					c := config.New()
-					c.Set("Processor.maxRetry", 1)
-					c.Set("USER_TRANSFORM_URL", jsSrv.URL)
-					c.Set("PYTHON_TRANSFORM_URL", pythonSrv.URL)
-					c.Set("PYTHON_TRANSFORM_VERSION_IDS_ENABLE", true)
-					c.Set("PYTHON_TRANSFORM_VERSION_IDS", "allowed-version-1,allowed-version-2")
-
-					tr := user_transformer.New(c, logger.NOP, stats.Default)
-					rsp := tr.Transform(context.TODO(), makeEventsWithVersion("pythonfaas", "not-allowed-version"))
-
-					require.Equal(t, expectedResponse, rsp)
-				})
-
-				t.Run("mirroring with version in allowlist routes to python mirror", func(t *testing.T) {
-					jsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit JS transformer")
-					}))
-					defer jsSrv.Close()
-
-					pythonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit Python transformer")
-					}))
-					defer pythonSrv.Close()
-
-					pythonMirrorSrv := httptest.NewServer(&endpointTransformer{
-						supportedPaths: []string{"/customTransform"},
-						t:              t,
-					})
-					defer pythonMirrorSrv.Close()
-
-					c := config.New()
-					c.Set("Processor.maxRetry", 1)
-					c.Set("USER_TRANSFORM_URL", jsSrv.URL)
-					c.Set("PYTHON_TRANSFORM_URL", pythonSrv.URL)
-					c.Set("PYTHON_TRANSFORM_MIRROR_URL", pythonMirrorSrv.URL)
-					c.Set("PYTHON_TRANSFORM_VERSION_IDS_ENABLE", true)
-					c.Set("PYTHON_TRANSFORM_VERSION_IDS", "allowed-version-1")
-
-					tr := user_transformer.New(c, logger.NOP, stats.Default, user_transformer.ForMirroring())
-					rsp := tr.Transform(context.TODO(), makeEventsWithVersion("pythonfaas", "allowed-version-1"))
-
-					require.Equal(t, expectedResponse, rsp)
-				})
-
-				t.Run("filtering disabled allows all python transformations", func(t *testing.T) {
-					jsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						t.Error("request should not hit JS transformer")
-					}))
-					defer jsSrv.Close()
-
-					pythonSrv := httptest.NewServer(&endpointTransformer{
-						supportedPaths: []string{"/customTransform"},
-						t:              t,
-					})
-					defer pythonSrv.Close()
-
-					c := config.New()
-					c.Set("Processor.maxRetry", 1)
-					c.Set("USER_TRANSFORM_URL", jsSrv.URL)
-					c.Set("PYTHON_TRANSFORM_URL", pythonSrv.URL)
-					// PYTHON_TRANSFORM_VERSION_IDS_ENABLE defaults to false
-					c.Set("PYTHON_TRANSFORM_VERSION_IDS", "some-other-version")
-
-					tr := user_transformer.New(c, logger.NOP, stats.Default)
-					rsp := tr.Transform(context.TODO(), makeEventsWithVersion("pythonfaas", "any-version-id"))
 
 					require.Equal(t, expectedResponse, rsp)
 				})
@@ -1205,8 +962,11 @@ func TestUserTransformer(t *testing.T) {
 						c := config.New()
 						c.Set("Processor.maxRetry", 1)
 						c.Set("USER_TRANSFORM_URL", srv.URL)
-						c.Set("PYTHON_TRANSFORM_URL", srv.URL)
 						c.Set("Processor.userTransformBatchSize", 10)
+						// Python has no JS fallback, so it needs a per-workspace target;
+						// point it at the same server to keep this about the label.
+						c.Set("Processor.UserTransformer.perWorkspacePyTEnabled", true)
+						c.Set("Processor.UserTransformer.perWorkspacePyTURLTemplate", srv.URL)
 
 						tr := user_transformer.New(c, logger.NOP, statsStore, user_transformer.WithClient(srv.Client()))
 
@@ -1418,31 +1178,33 @@ func TestTransformerEvent_ToUserTransformerEvent(t *testing.T) {
 	}
 }
 
-// TestUserTransformURLRouting verifies the URL-resolution branches added by
-// the per-workspace PyT routing feature. Each case spins up real httptest
-// servers for the JS, legacy-Python, mirror-Python, and per-workspace endpoints
-// and asserts which one is hit by Transform.
+// TestUserTransformURLRouting verifies the URL-resolution branches of the
+// per-workspace PyT routing feature. Each case spins up real httptest servers
+// for the JS and per-workspace endpoints and asserts which one Transform hits,
+// or that it panics rather than routing Python somewhere that cannot run it.
 func TestUserTransformURLRouting(t *testing.T) {
 	const (
 		workspaceID = "ws-A1"
 		messageID   = "messageID-0"
-		allowedV    = "v-allowed"
-		blockedV    = "v-blocked"
+		versionID   = "v-1"
 	)
 
 	type recordingSrv struct {
-		srv   *httptest.Server
-		hits  *atomic.Int32
-		paths *atomic.Value // last hit path
+		srv         *httptest.Server
+		hits        *atomic.Int32
+		paths       *atomic.Value // last hit path
+		workspaceID *atomic.Value // last hit's transformerclient.HeaderWorkspaceID
 	}
 
 	newRecordingSrv := func(t *testing.T) recordingSrv {
 		var hits atomic.Int32
-		var path atomic.Value
+		var path, workspaceIDHeader atomic.Value
 		path.Store("")
+		workspaceIDHeader.Store("")
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			path.Store(r.URL.Path)
+			workspaceIDHeader.Store(r.Header.Get(transformerclient.HeaderWorkspaceID))
 
 			var reqBody []types.TransformerEvent
 			require.NoError(t, jsonrs.NewDecoder(r.Body).Decode(&reqBody))
@@ -1459,7 +1221,7 @@ func TestUserTransformURLRouting(t *testing.T) {
 			require.NoError(t, jsonrs.NewEncoder(w).Encode(responses))
 		}))
 		t.Cleanup(srv.Close)
-		return recordingSrv{srv: srv, hits: &hits, paths: &path}
+		return recordingSrv{srv: srv, hits: &hits, paths: &path, workspaceID: &workspaceIDHeader}
 	}
 
 	makeEvents := func(language, versionID, wsID string) []types.TransformerEvent {
@@ -1494,7 +1256,7 @@ func TestUserTransformURLRouting(t *testing.T) {
 
 	type fixture struct {
 		conf            *config.Config
-		js, py, pyMir   recordingSrv
+		js              recordingSrv
 		perWS           recordingSrv
 		perWSExpectPath string
 	}
@@ -1502,23 +1264,15 @@ func TestUserTransformURLRouting(t *testing.T) {
 	newFixture := func(t *testing.T) *fixture {
 		f := &fixture{
 			js:    newRecordingSrv(t),
-			py:    newRecordingSrv(t),
-			pyMir: newRecordingSrv(t),
 			perWS: newRecordingSrv(t),
 		}
 		f.perWSExpectPath = "/pyt-" + strings.ToLower(workspaceID) + "/customTransform"
 		f.conf = config.New()
 		f.conf.Set("Processor.UserTransformer.maxRetry", 1)
 		f.conf.Set("USER_TRANSFORM_URL", f.js.srv.URL)
-		f.conf.Set("PYTHON_TRANSFORM_URL", f.py.srv.URL)
-		f.conf.Set("USER_TRANSFORM_MIRROR_URL", f.js.srv.URL)
-		f.conf.Set("PYTHON_TRANSFORM_MIRROR_URL", f.pyMir.srv.URL)
 		// Pin the per-workspace template to the recording server so the request
 		// resolves; embed {workspaceID} in the path so we can assert it.
 		f.conf.Set("Processor.UserTransformer.perWorkspacePyTURLTemplate", f.perWS.srv.URL+"/pyt-{workspaceID}")
-		// Enable version allowlist with one allowed version.
-		f.conf.Set("PYTHON_TRANSFORM_VERSION_IDS_ENABLE", true)
-		f.conf.Set("PYTHON_TRANSFORM_VERSION_IDS", allowedV)
 		return f
 	}
 
@@ -1529,7 +1283,7 @@ func TestUserTransformURLRouting(t *testing.T) {
 			require.Equal(t, expectPath, hit.paths.Load().(string))
 		}
 		for name, s := range map[string]*recordingSrv{
-			"js": &f.js, "py": &f.py, "pyMir": &f.pyMir, "perWS": &f.perWS,
+			"js": &f.js, "perWS": &f.perWS,
 		} {
 			if s == hit {
 				continue
@@ -1538,65 +1292,53 @@ func TestUserTransformURLRouting(t *testing.T) {
 		}
 	}
 
+	assertNoHits := func(t *testing.T, f *fixture) {
+		t.Helper()
+		for name, s := range map[string]*recordingSrv{"js": &f.js, "perWS": &f.perWS} {
+			require.Equal(t, int32(0), s.hits.Load(), "server %s should not be hit", name)
+		}
+	}
+
 	t.Run("JS — flag off → JS URL", func(t *testing.T) {
 		f := newFixture(t)
 		tr := user_transformer.New(f.conf, logger.NOP, stats.NOP)
-		rsp := tr.Transform(context.Background(), makeEvents("javascript", allowedV, workspaceID))
+		rsp := tr.Transform(context.Background(), makeEvents("javascript", versionID, workspaceID))
 		require.Equal(t, expectedResponseFor(workspaceID), rsp)
 		assertOnly(t, f, &f.js, "/customTransform")
+		require.Empty(t, f.js.workspaceID.Load(), "rudder-transformer serves every workspace: no workspace header")
 	})
 
 	t.Run("JS — flag on → JS URL (unaffected)", func(t *testing.T) {
 		f := newFixture(t)
 		f.conf.Set("Processor.UserTransformer.perWorkspacePyTEnabled", true)
 		tr := user_transformer.New(f.conf, logger.NOP, stats.NOP)
-		rsp := tr.Transform(context.Background(), makeEvents("javascript", allowedV, workspaceID))
+		rsp := tr.Transform(context.Background(), makeEvents("javascript", versionID, workspaceID))
 		require.Equal(t, expectedResponseFor(workspaceID), rsp)
 		assertOnly(t, f, &f.js, "/customTransform")
+		require.Empty(t, f.js.workspaceID.Load(), "rudder-transformer serves every workspace: no workspace header")
 	})
 
-	t.Run("Python — flag off → global Python URL", func(t *testing.T) {
+	t.Run("Python — flag off → panics rather than falling back to JS", func(t *testing.T) {
 		f := newFixture(t)
 		tr := user_transformer.New(f.conf, logger.NOP, stats.NOP)
-		rsp := tr.Transform(context.Background(), makeEvents("pythonfaas", allowedV, workspaceID))
-		require.Equal(t, expectedResponseFor(workspaceID), rsp)
-		assertOnly(t, f, &f.py, "/customTransform")
+		require.PanicsWithValue(
+			t,
+			"python transformation but per-workspace PyT is disabled",
+			func() {
+				tr.Transform(context.Background(), makeEvents("pythonfaas", versionID, workspaceID))
+			},
+		)
+		assertNoHits(t, f)
 	})
 
-	t.Run("Python — flag on, version allowed → per-workspace URL", func(t *testing.T) {
+	t.Run("Python — flag on → per-workspace URL", func(t *testing.T) {
 		f := newFixture(t)
 		f.conf.Set("Processor.UserTransformer.perWorkspacePyTEnabled", true)
 		tr := user_transformer.New(f.conf, logger.NOP, stats.NOP)
-		rsp := tr.Transform(context.Background(), makeEvents("pythonfaas", allowedV, workspaceID))
+		rsp := tr.Transform(context.Background(), makeEvents("pythonfaas", versionID, workspaceID))
 		require.Equal(t, expectedResponseFor(workspaceID), rsp)
 		assertOnly(t, f, &f.perWS, f.perWSExpectPath)
-	})
-
-	t.Run("Python — flag on, version disallowed → still routes to per-workspace URL (allowlist doesn't apply in per-ws mode)", func(t *testing.T) {
-		f := newFixture(t)
-		f.conf.Set("Processor.UserTransformer.perWorkspacePyTEnabled", true)
-		tr := user_transformer.New(f.conf, logger.NOP, stats.NOP)
-		rsp := tr.Transform(context.Background(), makeEvents("pythonfaas", blockedV, workspaceID))
-		require.Equal(t, expectedResponseFor(workspaceID), rsp)
-		assertOnly(t, f, &f.perWS, f.perWSExpectPath)
-	})
-
-	t.Run("Python — flag off, version disallowed → JS URL fallback (legacy allowlist still applies)", func(t *testing.T) {
-		f := newFixture(t)
-		// per-ws flag off, legacy path active; disallowed version → JS fallback.
-		tr := user_transformer.New(f.conf, logger.NOP, stats.NOP)
-		rsp := tr.Transform(context.Background(), makeEvents("pythonfaas", blockedV, workspaceID))
-		require.Equal(t, expectedResponseFor(workspaceID), rsp)
-		assertOnly(t, f, &f.js, "/customTransform")
-	})
-
-	t.Run("Python — flag on, mirroring → mirror Python URL", func(t *testing.T) {
-		f := newFixture(t)
-		f.conf.Set("Processor.UserTransformer.perWorkspacePyTEnabled", true)
-		tr := user_transformer.New(f.conf, logger.NOP, stats.NOP, user_transformer.ForMirroring())
-		rsp := tr.Transform(context.Background(), makeEvents("pythonfaas", allowedV, workspaceID))
-		require.Equal(t, expectedResponseFor(workspaceID), rsp)
-		assertOnly(t, f, &f.pyMir, "/customTransform")
+		require.Equal(t, workspaceID, f.perWS.workspaceID.Load(), "the traffic pod checks the batch's workspace")
 	})
 
 	t.Run("Python — flag on, empty workspaceID → panics (invariant violation)", func(t *testing.T) {
@@ -1607,9 +1349,64 @@ func TestUserTransformURLRouting(t *testing.T) {
 			t,
 			"per-workspace PyT enabled but workspaceID is empty",
 			func() {
-				tr.Transform(context.Background(), makeEvents("pythonfaas", allowedV, ""))
+				tr.Transform(context.Background(), makeEvents("pythonfaas", versionID, ""))
 			},
 		)
+	})
+
+	const pythonTransformationsEnabledKey = "Processor.UserTransformer.pythonTransformationsEnabled"
+
+	t.Run("Python — transformations disabled → aborted, no request, any routing flag", func(t *testing.T) {
+		for _, perWS := range []bool{false, true} {
+			f := newFixture(t)
+			f.conf.Set(pythonTransformationsEnabledKey, false)
+			f.conf.Set("Processor.UserTransformer.perWorkspacePyTEnabled", perWS)
+			tr := user_transformer.New(f.conf, logger.NOP, stats.NOP)
+			events := makeEvents("pythonfaas", versionID, workspaceID)
+			rsp := tr.Transform(context.Background(), events)
+			require.Empty(t, rsp.Events)
+			require.Equal(t, []types.TransformerResponse{{
+				Metadata:   events[0].Metadata,
+				StatusCode: http.StatusBadRequest,
+				Error:      user_transformer.ErrPythonTransformationsNotSupported.Error(),
+			}}, rsp.FailedEvents)
+			assertNoHits(t, f)
+		}
+	})
+
+	t.Run("Python — transformations disabled → logs ids and event count, no payload", func(t *testing.T) {
+		f := newFixture(t)
+		f.conf.Set(pythonTransformationsEnabledKey, false)
+		ctrl := gomock.NewController(t)
+		log := mock_logger.NewMockLogger(ctrl)
+		log.EXPECT().Child(gomock.Any()).Return(log).AnyTimes()
+		var fields []logger.Field
+		log.EXPECT().Errorn(
+			gomock.Regex("^Aborting python transformation"), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
+		).Do(func(_ string, f ...logger.Field) { fields = f }).Times(1)
+
+		tr := user_transformer.New(f.conf, log, stats.NOP)
+		tr.Transform(context.Background(), makeEvents("pythonfaas", versionID, workspaceID))
+
+		got := make(map[string]any, len(fields))
+		for _, field := range fields {
+			got[field.Name()] = field.Value()
+		}
+		require.Equal(t, map[string]any{
+			"workspaceId":      workspaceID,
+			"transformationId": "test-transformation",
+			"destinationId":    "",
+			"events":           int64(1),
+		}, got)
+	})
+
+	t.Run("JS — transformations disabled → JS URL (unaffected)", func(t *testing.T) {
+		f := newFixture(t)
+		f.conf.Set(pythonTransformationsEnabledKey, false)
+		tr := user_transformer.New(f.conf, logger.NOP, stats.NOP)
+		rsp := tr.Transform(context.Background(), makeEvents("javascript", versionID, workspaceID))
+		require.Equal(t, expectedResponseFor(workspaceID), rsp)
+		assertOnly(t, f, &f.js, "/customTransform")
 	})
 }
 
@@ -1623,6 +1420,9 @@ type fakeColdStartTransport struct {
 	// a transport-level error (ECONNREFUSED / DNS / ...).
 	failStatus int
 	failErr    error
+	// failHeaders are set on the failing response, so tests can drive the
+	// transformer's retryable-error contract (X-Rudder-Should-Retry).
+	failHeaders map[string]string
 	// failures: number of failing calls before switching to successBody. Use
 	// math.MaxInt for "always fail".
 	failures int
@@ -1639,9 +1439,13 @@ func (f *fakeColdStartTransport) Do(_ *http.Request) (*http.Response, error) {
 	n := int(f.calls.Add(1))
 	if n <= f.failures {
 		if f.failStatus > 0 {
+			failHdr := hdr.Clone()
+			for k, v := range f.failHeaders {
+				failHdr.Set(k, v)
+			}
 			return &http.Response{
 				StatusCode: f.failStatus,
-				Header:     hdr,
+				Header:     failHdr,
 				Body:       io.NopCloser(bytes.NewReader(nil)),
 			}, nil
 		}
@@ -1659,7 +1463,7 @@ func TestColdStartCounter(t *testing.T) {
 		coldStartMetric = "processor_user_transformer_cold_start_errors_total"
 		workspaceID     = "ws-A1"
 		messageID       = "messageID-0"
-		allowedV        = "v-allowed"
+		versionID       = "v-allowed"
 	)
 
 	connRefused := &net.OpError{
@@ -1703,8 +1507,6 @@ func TestColdStartCounter(t *testing.T) {
 		// Optional per-case overrides on top of the default fixture
 		// (perWorkspacePyTEnabled=true, endless retries=true, language=python,
 		// non-mirroring). Each toggles one of the cold-start gating predicates.
-		disableFlag    bool   // sets perWorkspacePyTEnabled=false
-		mirroring      bool   // applies the ForMirroring() opt
 		language       string // overrides "pythonfaas"
 		disableEndless bool   // sets perWorkspacePyTEndlessRetries=false
 
@@ -1793,24 +1595,9 @@ func TestColdStartCounter(t *testing.T) {
 		// gating predicates is false, even if the transport returns
 		// cold-start-looking errors. The transport warms after 2 failures so
 		// doPost recovers via its inner retry budget (3 inner attempts at
-		// maxRetry=2) — no panic, just a clean success. Empty-workspaceID is
-		// covered by TestUserTransformURLRouting's panic-on-invariant case.
-		{
-			name:             "guard: flag off → cold-start error not counted",
-			disableFlag:      true,
-			failErr:          connRefused,
-			failures:         2,
-			expectCounter:    0,
-			expectEventCount: 1,
-		},
-		{
-			name:             "guard: mirroring on → cold-start error not counted",
-			mirroring:        true,
-			failErr:          connRefused,
-			failures:         2,
-			expectCounter:    0,
-			expectEventCount: 1,
-		},
+		// maxRetry=2) — no panic, just a clean success. The flag-off and
+		// empty-workspaceID cases panic instead, and are covered by
+		// TestUserTransformURLRouting.
 		{
 			name:             "guard: JS language → cold-start error not counted",
 			language:         "javascript",
@@ -1857,12 +1644,9 @@ func TestColdStartCounter(t *testing.T) {
 			// transport itself warms up to end the loop.
 			c.Set("Processor.UserTransformer.cpDownEndlessRetries", false)
 			c.Set("USER_TRANSFORM_URL", "http://js-stub:9090")
-			c.Set("PYTHON_TRANSFORM_URL", "http://py-stub:9090")
-			c.Set("Processor.UserTransformer.perWorkspacePyTEnabled", !tc.disableFlag)
+			c.Set("Processor.UserTransformer.perWorkspacePyTEnabled", true)
 			c.Set("Processor.UserTransformer.perWorkspacePyTEndlessRetries", !tc.disableEndless)
 			c.Set("Processor.UserTransformer.perWorkspacePyTURLTemplate", "http://pyt-{workspaceID}:9090")
-			c.Set("PYTHON_TRANSFORM_VERSION_IDS_ENABLE", true)
-			c.Set("PYTHON_TRANSFORM_VERSION_IDS", allowedV)
 
 			transport := &fakeColdStartTransport{
 				failStatus:  tc.failStatus,
@@ -1870,11 +1654,7 @@ func TestColdStartCounter(t *testing.T) {
 				failures:    tc.failures,
 				successBody: successBody,
 			}
-			opts := []user_transformer.Opt{user_transformer.WithClient(transport)}
-			if tc.mirroring {
-				opts = append(opts, user_transformer.ForMirroring())
-			}
-			tr := user_transformer.New(c, logger.NOP, statsStore, opts...)
+			tr := user_transformer.New(c, logger.NOP, statsStore, user_transformer.WithClient(transport))
 
 			language := tc.language
 			if language == "" {
@@ -1890,7 +1670,7 @@ func TestColdStartCounter(t *testing.T) {
 					DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "test-destination"},
 					Transformations: []backendconfig.TransformationT{{
 						ID:        "transform-1",
-						VersionID: allowedV,
+						VersionID: versionID,
 						Language:  language,
 					}},
 				},
@@ -1931,11 +1711,12 @@ func TestColdStartCounter(t *testing.T) {
 
 func TestForwardTest(t *testing.T) {
 	t.Run("each endpoint method posts to baseURL+path and returns status/body", func(t *testing.T) {
-		var gotPath, gotContentType string
+		var gotPath, gotContentType, gotWorkspaceID string
 		var gotBody []byte
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotPath = r.URL.Path
 			gotContentType = r.Header.Get("Content-Type")
+			gotWorkspaceID = r.Header.Get(transformerclient.HeaderWorkspaceID)
 			gotBody, _ = io.ReadAll(r.Body)
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"ok":true}`))
@@ -1944,14 +1725,17 @@ func TestForwardTest(t *testing.T) {
 
 		client := user_transformer.New(config.New(), logger.NOP, stats.NOP)
 
+		// Sent as given, since pyt compares it case-insensitively, and only to the endpoints of test and traffic pods:
+		// the AST ops go to the shared pyt-ast pods.
 		cases := map[string]struct {
-			call     func(context.Context, string, string, []byte) (int, []byte, error)
-			wantPath string
+			call            func(context.Context, string, string, []byte) (int, []byte, error)
+			wantPath        string
+			wantWorkspaceID string
 		}{
-			"Test":        {client.Test, "/test"},
-			"TestRun":     {client.TestRun, "/testRun"},
-			"TestLibrary": {client.TestLibrary, "/test-library"},
-			"ExtractLibs": {client.ExtractLibs, "/extract-libs"},
+			"Test":        {client.Test, "/test", "WS-1"},
+			"TestRun":     {client.TestRun, "/testRun", "WS-1"},
+			"TestLibrary": {client.TestLibrary, "/test-library", ""},
+			"ExtractLibs": {client.ExtractLibs, "/extract-libs", ""},
 		}
 		for name, tc := range cases {
 			t.Run(name, func(t *testing.T) {
@@ -1961,40 +1745,57 @@ func TestForwardTest(t *testing.T) {
 				require.JSONEq(t, `{"ok":true}`, string(body))
 				require.Equal(t, tc.wantPath, gotPath)
 				require.Equal(t, "application/json", gotContentType)
+				require.Equal(t, tc.wantWorkspaceID, gotWorkspaceID)
 				require.JSONEq(t, `{"code":"x"}`, string(gotBody))
 			})
 		}
 	})
 
-	t.Run("retries a cold-start 503 with a small backoff then succeeds", func(t *testing.T) {
-		var attempts atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if attempts.Add(1) < 3 {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
+	for _, method := range []string{"Test", "TestRun"} {
+		t.Run(method+" retries a cold-start 503 with a small backoff then succeeds", func(t *testing.T) {
+			var (
+				attempts     atomic.Int32
+				mu           sync.Mutex
+				workspaceIDs []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				workspaceIDs = append(workspaceIDs, r.Header.Get(transformerclient.HeaderWorkspaceID))
+				mu.Unlock()
+				if attempts.Add(1) < 3 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`done`))
+			}))
+			defer srv.Close()
+
+			statsStore, err := memstats.New()
+			require.NoError(t, err)
+			client := user_transformer.New(config.New(), logger.NOP, statsStore,
+				user_transformer.WithMaxRetryBackoffInterval(config.NewMockValueLoader(5*time.Millisecond)))
+
+			call := client.Test
+			if method == "TestRun" {
+				call = client.TestRun
 			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`done`))
-		}))
-		defer srv.Close()
+			status, body, err := call(context.Background(), srv.URL, "ws-1", []byte(`{}`))
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, status)
+			require.Equal(t, "done", string(body))
+			require.EqualValues(t, 3, attempts.Load())
+			mu.Lock()
+			require.Equal(t, []string{"ws-1", "ws-1", "ws-1"}, workspaceIDs, "every attempt carries the workspace")
+			mu.Unlock()
 
-		statsStore, err := memstats.New()
-		require.NoError(t, err)
-		client := user_transformer.New(config.New(), logger.NOP, statsStore,
-			user_transformer.WithMaxRetryBackoffInterval(config.NewMockValueLoader(5*time.Millisecond)))
-
-		status, body, err := client.Test(context.Background(), srv.URL, "ws-1", []byte(`{}`))
-		require.NoError(t, err)
-		require.Equal(t, http.StatusOK, status)
-		require.Equal(t, "done", string(body))
-		require.EqualValues(t, 3, attempts.Load())
-
-		total := 0
-		for _, m := range statsStore.GetByName("processor_user_transformer_cold_start_errors_total") {
-			total += int(m.Value)
-		}
-		require.Equal(t, 2, total, "each cold-start retry should increment the counter")
-	})
+			total := 0
+			for _, m := range statsStore.GetByName("processor_user_transformer_cold_start_errors_total") {
+				total += int(m.Value)
+			}
+			require.Equal(t, 2, total, "each cold-start retry should increment the counter")
+		})
+	}
 
 	t.Run("retries other transport errors without counting them as cold starts", func(t *testing.T) {
 		var attempts atomic.Int32
@@ -2049,5 +1850,91 @@ func TestForwardTest(t *testing.T) {
 
 		_, _, err := client.Test(context.Background(), "", "ws-1", []byte(`{}`))
 		require.ErrorIs(t, err, user_transformer.ErrEmptyForwardBaseURL)
+	})
+}
+
+// TestRetryableResponseExhaustedPanics pins that a spent retry budget crashes the processor instead of quietly
+// failing the events.
+//
+// This looks like a bug and is not. In production the retryable transport retries forever
+// (retryRudderErrors maxRetry=-1, maxElapsedTime=0); maxRetry exists so the contract tests terminate.
+// A bounded budget in production is therefore a misconfiguration, and the two ways out of it are not equivalent:
+// panicking leaves the jobs in jobsdb to be retried after the restart, whereas returning a failed event aborts them
+// into proc-errors and loses customer data. Loud and recoverable beats quiet and lossy.
+//
+// If this test starts failing because someone made the exhausted path return a status instead of an error, that
+// change is dropping events — fix the misconfiguration, not this.
+func TestRetryableResponseExhaustedPanics(t *testing.T) {
+	const (
+		workspaceID = "ws-retryable"
+		messageID   = "msg-retryable"
+		versionID   = "v-retryable"
+	)
+
+	newClient := func(t *testing.T, headers map[string]string) (*user_transformer.Client, []types.TransformerEvent) {
+		t.Helper()
+		c := config.New()
+		c.Set("Processor.UserTransformer.perWorkspacePyTEnabled", true)
+		c.Set("Processor.UserTransformer.perWorkspacePyTURLTemplate", "http://pyt-{workspaceID}:9090")
+		// Bounded, so the outer cold-start loop terminates and the response reaches the caller.
+		c.Set("Processor.UserTransformer.perWorkspacePyTEndlessRetries", false)
+		c.Set("Processor.UserTransformer.maxRetry", 1)
+		c.Set("Processor.UserTransformer.maxRetryBackoffInterval", "1ms")
+
+		transport := &fakeColdStartTransport{
+			failStatus:  http.StatusServiceUnavailable,
+			failHeaders: headers,
+			failures:    math.MaxInt,
+		}
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+
+		events := []types.TransformerEvent{{
+			Metadata: types.Metadata{MessageID: messageID, WorkspaceID: workspaceID},
+			Message:  map[string]any{"src-key-1": messageID},
+			Destination: backendconfig.DestinationT{
+				DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "test-destination"},
+				Transformations: []backendconfig.TransformationT{{
+					ID: "transform-1", VersionID: versionID, Language: "pythonfaas",
+				}},
+			},
+		}}
+		return user_transformer.New(c, logger.NOP, statsStore, user_transformer.WithClient(transport)), events
+	}
+
+	// The panic happens inside a wg.Go goroutine, so it cannot be recovered by the caller and takes the process
+	// with it — which is the whole point, but also means require.Panics cannot observe it. Re-exec this test in a
+	// child process and assert that the child died instead.
+	const crashEnv = "USER_TRANSFORMER_CRASH_CHILD"
+
+	t.Run("503 with should-retry crashes rather than dropping the events", func(t *testing.T) {
+		if os.Getenv(crashEnv) == "1" {
+			tr, events := newClient(t, map[string]string{
+				transformerclient.HeaderShouldRetry: "true",
+				transformerclient.HeaderErrorReason: "geolocation_timeout",
+			})
+			_ = tr.Transform(context.Background(), events)
+			return // unreachable: the transform above must take the process down
+		}
+
+		cmd := exec.Command(os.Args[0], "-test.run="+t.Name()+"$", "-test.v")
+		cmd.Env = append(os.Environ(), crashEnv+"=1")
+		out, err := cmd.CombinedOutput()
+
+		require.Error(t, err, "child must die: the events have to survive in jobsdb via a crash, "+
+			"not be aborted into proc-errors\n%s", out)
+		require.Contains(t, string(out), "transformer returned status code: 503",
+			"child must die on the transformer error, not something incidental")
+	})
+
+	t.Run("bare 503 stays a cold start and never reaches the panic", func(t *testing.T) {
+		// No contract header: the infrastructure is answering, not pyt. This is the case
+		// [transformerclient.IsRetryableResponse] keeps out of the panic path, a bare 502 included.
+		tr, events := newClient(t, nil)
+		var rsp types.Response
+		require.NotPanics(t, func() { rsp = tr.Transform(context.Background(), events) })
+		require.Empty(t, rsp.Events)
+		require.Len(t, rsp.FailedEvents, 1)
+		require.Equal(t, transformerutils.StatusColdStartWindowFailure, rsp.FailedEvents[0].StatusCode)
 	})
 }

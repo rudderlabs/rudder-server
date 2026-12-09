@@ -8,10 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
+	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/bigquery"
 	"github.com/tidwall/gjson"
 	gbq "google.golang.org/api/bigquery/v2"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
@@ -22,6 +26,7 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 type Config struct {
@@ -87,17 +92,19 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*BQStr
 		return nil, createErr(err, "error in BQStream while unmarshalling destination config")
 	}
 	ctx := context.Background()
-	opts := []option.ClientOption{
-		option.WithScopes([]string{
-			gbq.BigqueryInsertdataScope,
-		}...),
-	}
+	destType := destination.DestinationDefinition.Name
+	scopes := []string{gbq.BigqueryInsertdataScope}
+	opts := []option.ClientOption{option.WithScopes(scopes...)}
 	if !googleutil.ShouldSkipCredentialsInit(destConf.Credentials) {
 		confCreds := []byte(destConf.Credentials)
 		if err = googleutil.CompatibleServiceAccountJSON(confCreds); err != nil {
 			return nil, createErr(err, "incompatible credentials")
 		}
-		opts = append(opts, option.WithAuthCredentialsJSON(option.ServiceAccount, confCreds))
+		creds, err := newCredentials(confCreds, destType, scopes)
+		if err != nil {
+			return nil, createErr(err, "error while creating credentials")
+		}
+		opts = append(opts, option.WithAuthCredentials(creds))
 	}
 	// Always supply our own HTTP client so the connection pool is tuned to the
 	// number of router workers (see baseTransport). When enabled, it also gzip-
@@ -105,7 +112,8 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*BQStr
 	// insertAll endpoint accepts gzipped bodies via Content-Encoding: gzip
 	// (see https://github.com/googleapis/google-cloud-go/issues/1919).
 	compress := config.GetBoolVar(false, "Router.BQSTREAM.enableCompression")
-	httpClient, err := newHTTPClient(ctx, compress, opts...)
+	dialer := privateip.NewDialer(config.Default, destType)
+	httpClient, err := newHTTPClient(ctx, dialer, compress, opts...)
 	if err != nil {
 		return nil, createErr(err, "error while creating http client")
 	}
@@ -115,6 +123,21 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*BQStr
 		return nil, err
 	}
 	return &BQStreamProducer{Client: &Client{bqClient: bqClient}, Opts: o}, nil
+}
+
+// newCredentials builds service account credentials whose token requests dial through the private IP guard.
+// Tokens are fetched from the key's token_uri, which comes from the destination config like any other
+// destination URL.
+func newCredentials(confCreds []byte, destType string, scopes []string) (*auth.Credentials, error) {
+	tokenTransport, err := privateip.NewTransport(config.Default, destType)
+	if err != nil {
+		return nil, err
+	}
+	return credentials.NewCredentialsFromJSON(credentials.ServiceAccount, confCreds, &credentials.DetectOptions{
+		Scopes: scopes,
+		// Same timeout as the auth library's default token client.
+		Client: &http.Client{Transport: tokenTransport, Timeout: 30 * time.Second},
+	})
 }
 
 func (producer *BQStreamProducer) Produce(jsonData json.RawMessage, _ any) (statusCode int, respStatus, responseMessage string) {
@@ -146,13 +169,27 @@ func (producer *BQStreamProducer) Produce(jsonData json.RawMessage, _ any) (stat
 	defer cancel()
 	err := client.Put(ctx, dsId, tblId, genericRecs)
 	if err != nil {
-		if ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
-			return http.StatusGatewayTimeout, "Failure", createErr(err, "timeout in data insertion").Error()
-		}
-		return http.StatusBadRequest, "Failure", createErr(err, "error in data insertion").Error()
+		statusCode, responseMessage = handleInsertError(err)
+		return statusCode, "Failure", responseMessage
 	}
 
 	return http.StatusOK, "Success", `[BQStream] Successful insertion of data`
+}
+
+func handleInsertError(err error) (statusCode int, responseMessage string) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout, createErr(err, "timeout in data insertion").Error()
+	}
+	if errors.Is(err, privateip.ErrDenied) {
+		return http.StatusForbidden, createErr(err, "error in data insertion").Error()
+	}
+	if _, ok := errors.AsType[bigquery.PutMultiError](err); ok {
+		return http.StatusBadRequest, createErr(err, "error in data insertion").Error()
+	}
+	if serviceErr, ok := errors.AsType[*googleapi.Error](err); ok {
+		return serviceErr.Code, createErr(err, "error in data insertion").Error()
+	}
+	return http.StatusInternalServerError, createErr(err, "error in data insertion").Error()
 }
 
 func (producer *BQStreamProducer) Close() error {

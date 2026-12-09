@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -41,6 +42,9 @@ type GetQueryParams struct {
 	// status matches stateFilters, with its Consumers field rewritten to exactly those matching consumers
 	// and no per-job status carried. Ignored on single-consumer handles.
 	allPendingConsumers bool
+	// skipBelowJobID skips the sealed datasets whose largest job id is below it, set by the read cursor (see
+	// [NewReadCursor]) to the persisted watermark of the read's pipeline: none of its jobs below it is pending.
+	skipBelowJobID int64
 
 	// query limits
 
@@ -83,17 +87,29 @@ var cacheParameterFilters = []string{"source_id", "destination_id"}
 
 const consumerParamName = "consumer" // the name of the consumer parameter, used for multi-consumer scoping of queries and cache entries
 
+// GetPileUpCounts counts the jobs that were pending as of cutoffTime, grouped by workspace ID,
+// custom value and destination ID, and reports them through increaseFunc.
+//
+// cutoffTime bounds both sides of the count: only jobs created before it are considered, and only
+// statuses recorded before it are taken into account when deciding whether a job is still pending.
+// Jobs stored - and statuses recorded - after the cutoff are the caller's responsibility to account
+// for separately, so that a job is never counted twice, nor missed, when writers are running
+// concurrently with this query.
 func (jd *Handle) GetPileUpCounts(ctx context.Context, cutoffTime time.Time, increaseFunc rmetrics.IncreasePendingEventsFunc) error {
-	// pause compaction to get a consistent view during pileup count
-	jd.compactionPaused.Store(true)
-	defer jd.compactionPaused.Store(false)
+	// Wait for an in-flight compaction to finish and keep the next ones out for the duration of the
+	// count, so that the dataset list acquired below stays valid throughout.
+	if !jd.compactionLock.RTryLockWithCtx(ctx) {
+		return fmt.Errorf("could not acquire the compaction read lock: %w", ctx.Err())
+	}
+	defer jd.compactionLock.RUnlock()
 	dsList, _, release, err := jd.acquireDSListForRead(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
 
-	// Single-consumer: one pending row per job, destination_id read from the job's parameters.
+	// Single-consumer: one pending row per job, destination_id read from the job's parameters,
+	// counting each job created before the cutoff whose latest pre-cutoff status is missing or non-terminal.
 	queryString := `WITH pending AS (
 	SELECT
 		j.workspace_id AS workspace_id,
@@ -103,7 +119,7 @@ func (jd *Handle) GetPileUpCounts(ctx context.Context, cutoffTime time.Time, inc
 		%[1]q j
 		LEFT JOIN (SELECT DISTINCT ON (job_id) job_id, job_state FROM %[2]q WHERE exec_time < $1 ORDER BY job_id ASC, id DESC) s ON j.job_id = s.job_id
 	WHERE
-		s.job_id is null OR s.job_state = ANY($2)
+		j.created_at < $1 AND (s.job_id is null OR s.job_state = ANY($2))
 )
 SELECT
 	workspace_id,
@@ -113,8 +129,8 @@ SELECT
 FROM pending GROUP BY workspace_id, custom_val, destination_id;`
 
 	// Multi-consumer: assuming for now that a consumer IS a destination, so fan out per consumer over the narrow consumers
-	// array (no payload), counting each (job, consumer) whose latest pre-cutoff status is missing or
-	// non-terminal. The per-consumer latest status uses the (job_id, consumer, id DESC) index.
+	// array (no payload), counting each (job, consumer) - the job created before the cutoff - whose
+	// latest pre-cutoff status is missing or non-terminal. The per-consumer latest status uses the (job_id, consumer, id DESC) index.
 	if jd.conf.multiConsumer {
 		queryString = `WITH pending AS (
 	SELECT
@@ -128,7 +144,7 @@ FROM pending GROUP BY workspace_id, custom_val, destination_id;`
 			SELECT job_state FROM %[2]q WHERE job_id = j.job_id AND consumer = c.consumer AND exec_time < $1 ORDER BY id DESC LIMIT 1
 		) s ON true
 	WHERE
-		s.job_state is null OR s.job_state = ANY($2)
+		j.created_at < $1 AND (s.job_state is null OR s.job_state = ANY($2))
 )
 SELECT
 	workspace_id,
@@ -784,7 +800,15 @@ func (jd *Handle) doGetJobs(ctx context.Context, params GetQueryParams, more Mor
 	if jd.conf.dsLimit != nil {
 		dsLimit = jd.conf.dsLimit.Load()
 	}
+	// The ranges are sorted and hold no entry for the last dataset, so the skippable datasets are the
+	// first ones of dsRangeList. A dataset without a range in between is queried, it holds no jobs.
+	skippable := sort.Search(len(dsRangeList), func(i int) bool { return dsRangeList[i].maxJobID >= params.skipBelowJobID })
+	skipped := 0
 	for idx, ds := range dsList {
+		if skipped < skippable && dsRangeList[skipped].ds.Index == ds.Index {
+			skipped++
+			continue
+		}
 		if params.afterJobID != nil {
 			if idx < len(dsRangeList) { // ranges are not stored for the last ds
 				// so the following condition cannot be applied the last ds
@@ -842,6 +866,7 @@ func (jd *Handle) doGetJobs(ctx context.Context, params GetQueryParams, more Mor
 	statTags["query"] = "get"
 	jd.stats.NewTaggedStat("jobsdb_tables_queried", stats.CountType, statTags).Count(dsQueryCount) // number of actual ds tables that we queried
 	jd.stats.NewTaggedStat("jobsdb_cache_hits", stats.CountType, statTags).Count(cacheHitCount)    // number of ds tables that we skipped querying due to noResultsCache
+	jd.stats.NewTaggedStat("jobsdb_cursor_skips", stats.CountType, statTags).Count(skipped)        // number of ds tables that we skipped due to the read cursor
 	if len(res.Jobs) == 0 {
 		jd.stats.NewTaggedStat("jobsdb_queried_no_jobs", stats.CountType, statTags).Increment() // number of times that we queried and got no jobs
 	}

@@ -45,7 +45,7 @@ type TransportArgs struct {
 }
 
 // OAuthTransport is a http.RoundTripper that adds the appropriate authorization information to oauth requests.
-// Also, it makes the calls to the actual endpoint and handles the response by refreshing the token if required or by updating the authStatus to "inactive".
+// Also, it makes the calls to the actual endpoint and handles the response by refreshing the token if required or by reporting an inactive auth status to the caller.
 type OAuthTransport struct {
 	oauthHandler v2.OAuthHandler
 	oauthexts.Augmenter
@@ -65,11 +65,18 @@ type roundTripState struct {
 	req         *http.Request
 }
 
+// httpResponseCreator builds a response this transport synthesizes on an error path, rather than one
+// received from the upstream service. It deliberately carries no apiVersion header: only the
+// transformer stamps that (ControllerUtility.deliveryPostProcess), so its absence marks a response that
+// did not come from the transformer. That covers more than this transport's own errors - an ingress or
+// reverse proxy in front of the transformer, or an unhandled transformer exception routed through the
+// global error handler rather than deliveryPostProcess, all lack it too - which is why the router keys
+// its infra-vs-breach classification on apiVersion presence rather than on this being a distinct marker.
 func httpResponseCreator(statusCode int, body []byte) *http.Response {
 	return &http.Response{
 		StatusCode: statusCode,
 		Body:       io.NopCloser(bytes.NewReader(body)),
-		Header:     http.Header{"apiVersion": []string{"2"}},
+		Header:     http.Header{},
 	}
 }
 
@@ -108,7 +115,30 @@ func (t *OAuthTransport) preRoundTrip(rts *roundTripState) *http.Response {
 	}
 	secret, scErr := t.oauthHandler.FetchToken(rts.tokenParams)
 	if scErr != nil {
-		return httpResponseCreator(scErr.StatusCode(), []byte(scErr.Error()))
+		// Propagate the token fetch failure through the interceptor envelope, so that
+		// callers which ignore the raw HTTP status code (e.g. router transformation, which
+		// otherwise collapses every non-200 to a retryable 500) can act on it. ErrorType
+		// carries the specific failure (e.g. common.RefTokenInvalidGrant) so callers decide
+		// on the error itself rather than inferring terminality from the status code.
+		// OriginalResponse preserves the raw error text for the callers that fall back to it.
+		message := scErr.Error()
+		var errorType string
+		if typeMessageError, ok := errors.AsType[*v2.TypeMessageError](scErr); ok { // use the message from the underlying TypeMessageError if possible
+			message = typeMessageError.Message
+			errorType = typeMessageError.Type
+		}
+		respBody, marshalErr := jsonrs.Marshal(v2.TransportResponse{
+			OriginalResponse: scErr.Error(),
+			InterceptorResponse: v2.OAuthInterceptorResponse{
+				StatusCode: scErr.StatusCode(),
+				Response:   message,
+				ErrorType:  errorType,
+			},
+		})
+		if marshalErr != nil { // should never happen, the payload is a plain struct of scalars
+			return httpResponseCreator(scErr.StatusCode(), []byte(scErr.Error()))
+		}
+		return httpResponseCreator(scErr.StatusCode(), respBody)
 	}
 	rts.req = rts.req.WithContext(cntx.CtxWithSecret(rts.req.Context(), secret))
 
@@ -186,8 +216,7 @@ func (t *OAuthTransport) postRoundTrip(rts *roundTripState) *http.Response {
 		if scErr != nil {
 			interceptorResp.StatusCode = scErr.StatusCode()
 			interceptorResp.Response = scErr.Error()
-			var typeMessageError *v2.TypeMessageError
-			if errors.As(scErr, &typeMessageError) { // use the message from the underlying TypeMessageError if possible
+			if typeMessageError, ok := errors.AsType[*v2.TypeMessageError](scErr); ok { // use the message from the underlying TypeMessageError if possible
 				interceptorResp.Response = typeMessageError.Message
 			}
 			applyInterceptorRespToHttpResp()
@@ -197,6 +226,7 @@ func (t *OAuthTransport) postRoundTrip(rts *roundTripState) *http.Response {
 		interceptorResp.StatusCode = http.StatusInternalServerError
 	case common.CategoryAuthStatusInactive:
 		interceptorResp.StatusCode = http.StatusBadRequest
+		t.oauthHandler.ReportAuthStatusInactive(rts.tokenParams)
 	}
 	applyInterceptorRespToHttpResp()
 	// when error is not nil, the response sent will be ignored(downstream)
@@ -266,6 +296,7 @@ func (t *OAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		WorkspaceID:   rts.destination.WorkspaceID,
 		DestType:      rts.destination.DestinationDefinition.Name,
 		DestinationID: rts.destination.ID,
+		SecretVersion: rts.destination.GetSecretVersion(t.flow),
 	}
 	rts.req = req
 	preRoundTripStartTime := time.Now()

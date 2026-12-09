@@ -53,6 +53,31 @@ const (
 	defaultRetryRudderErrorsMultiplier      = 2.0
 )
 
+// Headers of the transformer's wire contract.
+// A transformer that is up and answering signals a transient downstream failure with HTTP 503 plus HeaderShouldRetry
+// and HeaderErrorReason, so callers can retry the request instead of concluding that the transformer itself is
+// unavailable.
+// HeaderWorkspaceID is sent for traffic and test pods (not AST) to identify for which workspace a request is for.
+const (
+	// HeaderShouldRetry is "true" when the response is worth retrying.
+	HeaderShouldRetry = "X-Rudder-Should-Retry"
+	// HeaderErrorReason carries a short cause, used as a stat tag.
+	HeaderErrorReason = "X-Rudder-Error-Reason"
+	// HeaderWorkspaceID carries the workspace a request is forwarded for.
+	HeaderWorkspaceID = "X-Rudder-Workspace-Id"
+)
+
+// IsRetryableResponse reports whether resp is the transformer signalling a transient downstream failure that the
+// caller should retry, as opposed to the transformer being unreachable.
+//
+// This is the single definition of that signal. The retryable transport below decides what to retry with it, and
+// user_transformer's cold-start classifier decides what is *not* a cold start with it.
+func IsRetryableResponse(resp *http.Response) bool {
+	return resp != nil &&
+		resp.StatusCode == http.StatusServiceUnavailable &&
+		strings.EqualFold(resp.Header.Get(HeaderShouldRetry), "true")
+}
+
 type ClientConfig struct {
 	TransportConfig struct {
 		DisableKeepAlives   bool          //	true
@@ -68,7 +93,7 @@ type ClientConfig struct {
 	Recycle       bool          // false
 	RecycleTTL    time.Duration // 60s
 
-	// Configuration for retryable HTTP client in case of [X-Rudder-Should-Retry: true] HTTP 503 responses
+	// Configuration for the retryable HTTP client, for responses matching [IsRetryableResponse]
 	RetryRudderErrors struct {
 		Enabled         bool          // false
 		MaxRetry        int           // -1 - no limit
@@ -84,6 +109,16 @@ type Client interface {
 }
 
 func NewClient(name string, config *ClientConfig) Client {
+	client, _ := NewClosableClient(name, config)
+	return client
+}
+
+// NewClosableClient is [NewClient] for owners that discard clients while the process runs. The returned func releases
+// what the client holds: httplb's resolver and connection goroutines, otherwise its idle connections.
+//
+// No new request may start on the client once it is called: closing an httplb client waits for the requests already
+// in flight, but fails any that start afterwards.
+func NewClosableClient(name string, config *ClientConfig) (Client, func()) {
 	switch config.ClientType {
 	case "httplb":
 		return buildHTTPLBClient(name, config)
@@ -93,7 +128,7 @@ func NewClient(name string, config *ClientConfig) Client {
 }
 
 // buildStandardClient creates a standard HTTP client with configuration applied
-func buildStandardClient(name string, config *ClientConfig) Client {
+func buildStandardClient(name string, config *ClientConfig) (Client, func()) {
 	transport := buildConfiguredTransport(config)
 	client := &http.Client{
 		Transport: transport,
@@ -102,13 +137,13 @@ func buildStandardClient(name string, config *ClientConfig) Client {
 
 	retryableConfig := buildRetryableConfig(config)
 	if retryableConfig != nil {
-		return newRetryableHTTPClient(name, client, retryableConfig)
+		return newRetryableHTTPClient(name, client, retryableConfig), transport.CloseIdleConnections
 	}
-	return client
+	return client, transport.CloseIdleConnections
 }
 
 // buildHTTPLBClient creates an HTTP load balancer client
-func buildHTTPLBClient(name string, config *ClientConfig) Client {
+func buildHTTPLBClient(name string, config *ClientConfig) (Client, func()) {
 	transport := buildConfiguredTransport(config)
 
 	tr := &httplbtransport{
@@ -130,12 +165,13 @@ func buildHTTPLBClient(name string, config *ClientConfig) Client {
 	}
 
 	client := httplb.NewClient(options...)
+	closeClient := func() { _ = client.Close() }
 	retryableConfig := buildRetryableConfig(config)
 
 	if retryableConfig != nil {
-		return newRetryableHTTPClient(name, client, retryableConfig)
+		return newRetryableHTTPClient(name, client, retryableConfig), closeClient
 	}
-	return client
+	return client, closeClient
 }
 
 // buildConfiguredTransport creates a transport with configuration applied
@@ -225,9 +261,8 @@ func newRetryableHTTPClient(name string, baseClient Client, retryableConfig *ret
 			if err != nil {
 				return false, backoff.Permanent(err)
 			}
-			if resp.StatusCode == http.StatusServiceUnavailable &&
-				strings.ToLower(resp.Header.Get("X-Rudder-Should-Retry")) == "true" {
-				reason := resp.Header.Get("X-Rudder-Error-Reason")
+			if IsRetryableResponse(resp) {
+				reason := resp.Header.Get(HeaderErrorReason)
 				attemptTag := strconv.Itoa(attempt)
 				if attempt > 4 {
 					attemptTag = "5+"
@@ -241,7 +276,6 @@ func newRetryableHTTPClient(name string, baseClient Client, retryableConfig *ret
 					maps.Copy(tags, perpetualRetriesStatsTagsFromContext(resp.Request.Context()))
 				}
 				stats.Default.NewTaggedStat("transformer_client_perpetual_retry_count", stats.CountType, tags).Increment()
-				resp.Body.Close()
 				return true, fmt.Errorf("got retryable error response from transformer: %s", reason)
 			}
 			return false, nil

@@ -25,6 +25,7 @@ import (
 	"github.com/rudderlabs/compose-test/testcompose"
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/filemanager"
+	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	kithelper "github.com/rudderlabs/rudder-go-kit/testhelper"
 
@@ -42,15 +43,45 @@ import (
 	"github.com/rudderlabs/rudder-server/warehouse/validations"
 )
 
+const workloadIdentityTestKey = "BIGQUERY_WIF_INTEGRATION_TEST_CREDENTIALS"
+
+// workloadIdentityTestCredentials describes the CI federation setup: GCP pools whose AWS providers trust
+// AWSRoleARN, with access granted only to WorkspaceID. AWS credentials able to assume AWSRoleARN come from
+// the environment (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY).
+type workloadIdentityTestCredentials struct {
+	ProjectID     string `json:"projectID"`
+	Location      string `json:"location"`
+	BucketName    string `json:"bucketName"`
+	ProjectNumber string `json:"projectNumber"`
+	WorkspaceID   string `json:"workspaceID"`
+	AWSRoleARN    string `json:"awsRoleARN"`
+	// ServiceAccount is a pool whose principal may impersonate TargetServiceAccount.
+	ServiceAccount struct {
+		PoolID               string `json:"poolID"`
+		ProviderID           string `json:"providerID"`
+		TargetServiceAccount string `json:"targetServiceAccount"`
+	} `json:"serviceAccount"`
+	// FederatedIdentities is a pool whose principal is granted BigQuery and Cloud Storage roles directly.
+	FederatedIdentities struct {
+		PoolID     string `json:"poolID"`
+		ProviderID string `json:"providerID"`
+	} `json:"federatedIdentities"`
+}
+
 func TestIntegration(t *testing.T) {
 	if os.Getenv("SLOW") != "1" {
 		t.Skip("Skipping tests. Add 'SLOW=1' env var to run test.")
 	}
-	if _, exists := os.LookupEnv(bqhelper.TestKey); !exists {
-		if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
-			t.Fatalf("%s environment variable not set", bqhelper.TestKey)
+	for _, key := range []string{
+		bqhelper.TestKey,
+		workloadIdentityTestKey,
+	} {
+		if _, exists := os.LookupEnv(key); !exists {
+			if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
+				t.Fatalf("%s environment variable not set", key)
+			}
+			t.Skipf("Skipping %s as %s is not set", t.Name(), key)
 		}
-		t.Skipf("Skipping %s as %s is not set", t.Name(), bqhelper.TestKey)
 	}
 
 	misc.Init()
@@ -61,6 +92,9 @@ func TestIntegration(t *testing.T) {
 
 	credentials, err := bqhelper.GetBQTestCredentials()
 	require.NoError(t, err)
+
+	var wifCredentials workloadIdentityTestCredentials
+	require.NoError(t, jsonrs.Unmarshal([]byte(os.Getenv(workloadIdentityTestKey)), &wifCredentials))
 
 	t.Run("Event flow", func(t *testing.T) {
 		httpPort, err := kithelper.GetFreePort()
@@ -1285,6 +1319,100 @@ func TestIntegration(t *testing.T) {
 		})
 	})
 
+	t.Run("prevents SQL injection via malicious identifiers", func(t *testing.T) {
+		ctx := context.Background()
+		namespace := whth.RandSchema(destType)
+
+		db, err := bigquery.NewClient(ctx,
+			credentials.ProjectID,
+			option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(credentials.Credentials)),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		t.Cleanup(func() {
+			dropSchema(t, db, namespace)
+		})
+
+		warehouse := model.Warehouse{
+			Source: backendconfig.SourceT{
+				ID: "test_source_id",
+			},
+			Destination: backendconfig.DestinationT{
+				ID: "test_destination_id",
+				DestinationDefinition: backendconfig.DestinationDefinitionT{
+					Name: destType,
+				},
+				Config: map[string]any{
+					"project":     credentials.ProjectID,
+					"location":    credentials.Location,
+					"bucketName":  credentials.BucketName,
+					"credentials": credentials.Credentials,
+					"namespace":   namespace,
+				},
+			},
+			WorkspaceID: "test_workspace_id",
+			Namespace:   namespace,
+		}
+
+		// BigQuery rejects backticks, backslashes, double quotes, semicolons and
+		// parentheses in table and column names at the API level, so a live
+		// breakout payload cannot be created. Instead, use names that BigQuery
+		// accepts but that are only valid SQL when correctly quoted (spaces,
+		// dashes, and flexible column name characters such as ' = : # |), and
+		// verify every raw-SQL path (dedup view, DeleteBy, INFORMATION_SCHEMA
+		// lookups) handles them.
+		maliciousTable := "evil table-name drop"
+		maliciousColumn := "evil col-name' = 1 # drop"
+		addedColumn := "added col'|drop"
+		maliciousSchema := model.TableSchema{
+			"id":                          "string",
+			"received_at":                 "datetime",
+			"context_sources_job_run_id":  "string",
+			"context_sources_task_run_id": "string",
+			"context_source_id":           "string",
+			maliciousColumn:               "string",
+		}
+
+		conf := config.New()
+		conf.Set("Warehouse.bigquery.enableDeleteByJobs", true)
+
+		bq := whbigquery.New(conf, logger.NOP)
+		require.NoError(t, bq.Setup(ctx, warehouse, mockuploader.NewMockUploader(gomock.NewController(t))))
+
+		require.NoError(t, bq.CreateSchema(ctx))
+		// Victim (control) table created through the manager itself.
+		require.NoError(t, bq.CreateTable(ctx, "victim_secrets", model.TableSchema{"id": "string"}))
+		// CreateTable also creates the deduplication view through raw SQL.
+		require.NoError(t, bq.CreateTable(ctx, maliciousTable, maliciousSchema))
+		require.NoError(t, bq.CreateTable(ctx, maliciousTable, maliciousSchema), "Running twice should not error out")
+		require.Len(t, lo.Filter(listViews(t, ctx, db, namespace), func(item *bigquery.TableMetadata, index int) bool {
+			return item.Name == maliciousTable+"_view"
+		}), 1, "deduplication view must be created for the malicious table")
+		require.NoError(t, bq.AddColumns(ctx, maliciousTable, []whutils.ColumnInfo{{Name: addedColumn, Type: "string"}}))
+
+		// DeleteBy interpolates the table path into a raw DELETE statement.
+		require.NoError(t, bq.DeleteBy(ctx, []string{maliciousTable}, whutils.DeleteByParams{
+			SourceId:  "source_id",
+			JobRunId:  "job_run_id",
+			TaskRunId: "task_run_id",
+			StartTime: time.Now(),
+		}))
+
+		// FetchSchema round-trips the stored identifiers through INFORMATION_SCHEMA.
+		schema, err := bq.FetchSchema(ctx)
+		require.NoError(t, err)
+		require.Contains(t, schema, "victim_secrets", "victim table must survive")
+		require.Contains(t, schema, maliciousTable, "malicious table must be created verbatim")
+		require.Contains(t, schema[maliciousTable], maliciousColumn)
+		require.Contains(t, schema[maliciousTable], addedColumn)
+
+		require.NoError(t, bq.DropTable(ctx, maliciousTable))
+		schema, err = bq.FetchSchema(ctx)
+		require.NoError(t, err)
+		require.Contains(t, schema, "victim_secrets", "victim table must survive DropTable")
+		require.NotContains(t, schema, maliciousTable, "malicious table should have been dropped")
+	})
+
 	t.Run("Fetch schema", func(t *testing.T) {
 		ctx := context.Background()
 		namespace := whth.RandSchema(destType)
@@ -1543,6 +1671,124 @@ func TestIntegration(t *testing.T) {
 			require.False(t, isEmpty)
 		})
 	})
+
+	t.Run("Workload identity federation", func(t *testing.T) {
+		// the dedicated role path: CI has static AWS keys, which the pod IRSA fallback would reject
+		t.Setenv("RUDDER_GCP_FEDERATION_AWS_ROLE_ARN", wifCredentials.AWSRoleARN)
+
+		schema := model.TableSchema{
+			"test_bool":     "boolean",
+			"test_datetime": "datetime",
+			"test_float":    "float",
+			"test_int":      "int",
+			"test_string":   "string",
+			"id":            "string",
+			"received_at":   "datetime",
+		}
+
+		newWarehouse := func(workspaceID, poolID, providerID, targetServiceAccount, namespace string) model.Warehouse {
+			return model.Warehouse{
+				Source: backendconfig.SourceT{ID: "test_source_id"},
+				Destination: backendconfig.DestinationT{
+					ID:                    "test_destination_id",
+					DestinationDefinition: backendconfig.DestinationDefinitionT{Name: destType},
+					Config: map[string]any{
+						"project":                              wifCredentials.ProjectID,
+						"location":                             wifCredentials.Location,
+						"bucketName":                           wifCredentials.BucketName,
+						"namespace":                            namespace,
+						"authMethod":                           "workloadIdentityFederation",
+						"workloadIdentityProjectNumber":        wifCredentials.ProjectNumber,
+						"workloadIdentityPoolId":               poolID,
+						"workloadIdentityProviderId":           providerID,
+						"workloadIdentityTargetServiceAccount": targetServiceAccount,
+					},
+				},
+				WorkspaceID: workspaceID,
+				Namespace:   namespace,
+			}
+		}
+
+		// loadThroughFederation stages a load file and loads it into a new table, authenticating to both
+		// Cloud Storage and BigQuery only through workload identity federation.
+		loadThroughFederation := func(t *testing.T, warehouse model.Warehouse) {
+			t.Helper()
+			ctx := context.Background()
+			tableName := "workload_identity_test_table"
+
+			// staging upload through the GCS manager, with the workspace injected like the server does
+			fm, err := filemanager.New(&filemanager.Settings{
+				Provider: whutils.GCS,
+				Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
+					Provider:    whutils.GCS,
+					Config:      warehouse.Destination.Config,
+					WorkspaceID: warehouse.WorkspaceID,
+				}),
+				Conf: config.Default,
+			})
+			require.NoError(t, err)
+			uploadOutput := whth.UploadLoadFile(t, fm, "../testdata/load.json.gz", tableName)
+
+			loadFiles := []whutils.LoadFile{{Location: uploadOutput.Location}}
+			bq := whbigquery.New(config.New(), logger.NOP)
+			require.NoError(t, bq.Setup(ctx, warehouse, newMockUploader(t, loadFiles, tableName, schema, schema)))
+
+			db, err := whbigquery.New(config.New(), logger.NOP).Connect(ctx, warehouse)
+			require.NoError(t, err)
+			t.Cleanup(func() { dropSchema(t, db.BQ, warehouse.Namespace) })
+
+			require.NoError(t, bq.CreateSchema(ctx))
+			require.NoError(t, bq.CreateTable(ctx, tableName, schema))
+
+			// LoadTable also fetches job statistics, reusing the federated auth options
+			loadTableStat, err := bq.LoadTable(ctx, tableName)
+			require.NoError(t, err)
+			require.Equal(t, int64(14), loadTableStat.RowsInserted)
+
+			records := bqhelper.RetrieveRecordsFromWarehouse(t, db.BQ, fmt.Sprintf(`
+				SELECT id, received_at, test_bool, test_datetime, test_float, test_int, test_string
+				FROM %s.%s
+				WHERE _PARTITIONTIME BETWEEN TIMESTAMP('%s') AND TIMESTAMP('%s')
+				ORDER BY id;`,
+				warehouse.Namespace, tableName,
+				time.Now().Add(-24*time.Hour).Format("2006-01-02"),
+				time.Now().Add(+24*time.Hour).Format("2006-01-02"),
+			))
+			require.Equal(t, whth.SampleTestRecords(), records)
+		}
+
+		// deniedForAnotherWorkspace checks that the pool rejects a workspace it was not granted to.
+		deniedForAnotherWorkspace := func(t *testing.T, warehouse model.Warehouse) {
+			t.Helper()
+			ctx := context.Background()
+			bq := whbigquery.New(config.New(), logger.NOP)
+			// credentials are exchanged lazily, so the rejection surfaces on the first API call
+			require.NoError(t, bq.Setup(ctx, warehouse, newMockUploader(t, nil, "", nil, nil)))
+			require.Error(t, bq.CreateSchema(ctx))
+		}
+
+		t.Run("service account impersonation", func(t *testing.T) {
+			pool := wifCredentials.ServiceAccount
+
+			t.Run("loads data", func(t *testing.T) {
+				loadThroughFederation(t, newWarehouse(wifCredentials.WorkspaceID, pool.PoolID, pool.ProviderID, pool.TargetServiceAccount, whth.RandSchema(destType)))
+			})
+			t.Run("another workspace is denied", func(t *testing.T) {
+				deniedForAnotherWorkspace(t, newWarehouse("another-workspace", pool.PoolID, pool.ProviderID, pool.TargetServiceAccount, whth.RandSchema(destType)))
+			})
+		})
+
+		t.Run("federated identities", func(t *testing.T) {
+			pool := wifCredentials.FederatedIdentities
+
+			t.Run("loads data", func(t *testing.T) {
+				loadThroughFederation(t, newWarehouse(wifCredentials.WorkspaceID, pool.PoolID, pool.ProviderID, "", whth.RandSchema(destType)))
+			})
+			t.Run("another workspace is denied", func(t *testing.T) {
+				deniedForAnotherWorkspace(t, newWarehouse("another-workspace", pool.PoolID, pool.ProviderID, "", whth.RandSchema(destType)))
+			})
+		})
+	})
 }
 
 func listTables(t testing.TB, ctx context.Context, db *bigquery.Client, namespace string) []*bigquery.TableMetadata {
@@ -1574,8 +1820,7 @@ func list(t testing.TB, ctx context.Context, db *bigquery.Client, namespace stri
 		if err != nil {
 			// Table may have been dropped between listing and metadata fetch
 			// (e.g. staging tables cleaned up concurrently).
-			var e *googleapi.Error
-			if errors.As(err, &e) && e.Code == 404 {
+			if e, ok := errors.AsType[*googleapi.Error](err); ok && e.Code == 404 {
 				continue
 			}
 			require.NoError(t, err)

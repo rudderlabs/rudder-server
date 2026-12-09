@@ -148,10 +148,15 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 		return err
 	}
 
+	rsourcesSyncSettings, stopRsourcesSyncSettings, err := NewRsourcesSyncSettings(ctx, g, a.log.Child("rsources-sync-settings"), statsFactory)
+	if err != nil {
+		return err
+	}
+	defer stopRsourcesSyncSettings()
+
 	transformerFeaturesService := transformer.NewFeaturesService(ctx, config, transformer.FeaturesServiceOptions{
-		PollInterval:             config.GetDurationVar(10, time.Second, "Transformer.pollInterval"),
-		TransformerURL:           config.GetStringVar("http://localhost:9090", "DEST_TRANSFORM_URL"),
-		FeaturesRetryMaxAttempts: 10,
+		PollInterval:   config.GetDurationVar(10, time.Second, "Transformer.pollInterval"),
+		TransformerURL: config.GetStringVar("http://localhost:9090", "DEST_TRANSFORM_URL"),
 	})
 
 	var (
@@ -208,6 +213,7 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 	gwWOHandle := jobsdb.NewForWrite(
 		"gw",
 		jobsdb.WithClearDB(options.ClearDB),
+		jobsdb.WithDefaultSkipStatusCompaction(true), // no failed job statuses in gw jobsdb
 		jobsdb.WithStats(statsFactory),
 		jobsdb.WithDBHandle(jobsdbPool),
 		jobsdb.WithNumPartitions(partitionCount),
@@ -223,6 +229,7 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 
 	gwROHandle := jobsdb.NewForRead(
 		"gw",
+		jobsdb.WithDefaultSkipStatusCompaction(true), // no failed job statuses in gw jobsdb
 		jobsdb.WithDSLimit(a.config.gwDSLimit),
 		jobsdb.WithSkipMaintenanceErr(config.GetBoolVar(true, "Gateway.jobsDB.skipMaintenanceError")),
 		jobsdb.WithStats(statsFactory),
@@ -232,7 +239,11 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 		jobsdb.WithNumPartitions(partitionCount),
 	)
 	defer gwROHandle.Close()
-	var gwRODB jobsdb.JobsDB = gwROHandle
+	gwRODB, err := withGatewayPendingEventsTracker(config, gwROHandle)
+	if err != nil {
+		return err
+	}
+	gwRODB = withReadCursor(config, gwRODB, gwROHandle)
 
 	rtRWHandle := jobsdb.NewForReadWrite(
 		"rt",
@@ -246,7 +257,7 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 		jobsdb.WithNumPartitions(partitionCount),
 	)
 	defer rtRWHandle.Close()
-	rtRWDB := jobsdb.NewPendingEventsJobsDB(rtRWHandle, pendingEventsRegistry)
+	rtRWDB := jobsdb.NewPendingEventsJobsDB(withReadCursor(config, rtRWHandle, rtRWHandle), pendingEventsRegistry)
 
 	brtRWHandle := jobsdb.NewForReadWrite(
 		"batch_rt",
@@ -260,22 +271,25 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 		jobsdb.WithNumPartitions(partitionCount),
 	)
 	defer brtRWHandle.Close()
-	brtRWDB := jobsdb.NewPendingEventsJobsDB(brtRWHandle, pendingEventsRegistry)
+	brtRWDB := jobsdb.NewPendingEventsJobsDB(withReadCursor(config, brtRWHandle, brtRWHandle), pendingEventsRegistry)
 
-	eschRWDB := jobsdb.NewForReadWrite(
+	eschRWHandle := jobsdb.NewForReadWrite(
 		"esch",
 		jobsdb.WithClearDB(options.ClearDB),
+		jobsdb.WithDefaultSkipStatusCompaction(true), // no failed job statuses in esch jobsdb
 		jobsdb.WithDSLimit(a.config.eschDSLimit),
 		jobsdb.WithSkipMaintenanceErr(config.GetBoolVar(false, "Processor.jobsDB.skipMaintenanceError")),
 		jobsdb.WithStats(statsFactory),
 		jobsdb.WithDBHandle(jobsdbPool),
 		jobsdb.WithMaintenancePoolDB(maintenancePool),
 	)
-	defer eschRWDB.Close()
+	defer eschRWHandle.Close()
+	eschRWDB := withReadCursor(config, eschRWHandle, eschRWHandle)
 
-	arcRWDB := jobsdb.NewForReadWrite(
+	arcRWHandle := jobsdb.NewForReadWrite(
 		"arc",
 		jobsdb.WithClearDB(options.ClearDB),
+		jobsdb.WithDefaultSkipStatusCompaction(true), // no failed job statuses in arc jobsdb
 		jobsdb.WithDSLimit(a.config.arcDSLimit),
 		jobsdb.WithSkipMaintenanceErr(config.GetBoolVar(false, "Processor.jobsDB.skipMaintenanceError")),
 		jobsdb.WithStats(statsFactory),
@@ -283,13 +297,16 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 		jobsdb.WithDBHandle(jobsdbPool),
 		jobsdb.WithMaintenancePoolDB(maintenancePool),
 	)
-	defer arcRWDB.Close()
+	defer arcRWHandle.Close()
+	arcRWDB := withReadCursor(config, arcRWHandle, arcRWHandle)
 
 	var procRWDB jobsdb.JobsDB
 	if config.GetBoolVar(false, "Processor.DestinationIsolation.enabled") {
 		procRWHandle := jobsdb.NewForReadWrite(
 			"proc",
+			jobsdb.WithMultiConsumer(),
 			jobsdb.WithClearDB(options.ClearDB),
+			jobsdb.WithDefaultSkipStatusCompaction(true), // no failed job statuses in proc jobsdb
 			jobsdb.WithDSLimit(a.config.procDSLimit),
 			jobsdb.WithSkipMaintenanceErr(config.GetBoolVar(false, "Processor.jobsDB.skipMaintenanceError")),
 			jobsdb.WithStats(statsFactory),
@@ -299,7 +316,7 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 			jobsdb.WithNumPartitions(partitionCount),
 		)
 		defer procRWHandle.Close()
-		procRWDB = jobsdb.NewPendingEventsJobsDB(procRWHandle, pendingEventsRegistry)
+		procRWDB = jobsdb.NewPendingEventsJobsDB(withReadCursor(config, procRWHandle, procRWHandle), pendingEventsRegistry, jobsdb.WithConsumerAsDestinationID())
 	}
 
 	var schemaForwarder schema_forwarder.Forwarder
@@ -386,6 +403,7 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 		),
 		TransientSources:           transientSources,
 		RsourcesService:            rsourcesService,
+		RsourcesSyncSettings:       rsourcesSyncSettings,
 		TransformerFeaturesService: transformerFeaturesService,
 		ThrottlerFactory:           throttlerFactory,
 		Debugger:                   destinationHandle,
@@ -398,10 +416,11 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 			config.GetReloadableDurationVar(1, time.Second, "JobsDB.rt.parameterValuesCacheTtl", "JobsDB.parameterValuesCacheTtl"),
 			brtRWDB,
 		),
-		TransientSources: transientSources,
-		RsourcesService:  rsourcesService,
-		Debugger:         destinationHandle,
-		AdaptiveLimit:    adaptiveLimit,
+		TransientSources:     transientSources,
+		RsourcesService:      rsourcesService,
+		RsourcesSyncSettings: rsourcesSyncSettings,
+		Debugger:             destinationHandle,
+		AdaptiveLimit:        adaptiveLimit,
 	}
 	rt := routerManager.New(rtFactory, brtFactory, backendconfig.DefaultBackendConfig, logger.NewLogger())
 

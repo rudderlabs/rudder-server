@@ -1017,6 +1017,7 @@ func runRudderServer(
 	config.Set("DB.user", postgresContainer.User)
 	config.Set("DB.name", postgresContainer.Database)
 	config.Set("DB.password", postgresContainer.Password)
+	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.asyncWorker.enabled", os.Getenv("TEST_ASYNC_WORKER") == "true")
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.pingFrequency", "1s")                    // default 30s
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.uploadFreq", "1s")                       // default 30s
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.minIdleSleep", "1s")                     // default 2s
@@ -1029,11 +1030,12 @@ func runRudderServer(
 	config.Set("Processor.verifyWarehouseTransformations", false)
 	config.Set("BatchRouter.isolationMode", "none")
 	config.Set("Warehouse.mode", "off")
+	config.Set("JobsDB.gw.pendingEvents.enabled", true)
 	config.Set("DestinationDebugger.disableEventDeliveryStatusUploads", true)
 	config.Set("SourceDebugger.disableEventUploads", true)
 	config.Set("TransformationDebugger.disableTransformationStatusUploads", true)
 	config.Set("JobsDB.backup.enabled", false)
-	config.Set("JobsDB.migrateDSLoopSleepDuration", "60m")
+	config.Set("JobsDB.compactionLoopSleepDuration", "60m")
 	config.Set("archival.Enabled", false)
 	config.Set("Reporting.syncer.enabled", false)
 	config.Set("Gateway.webPort", strconv.Itoa(port))

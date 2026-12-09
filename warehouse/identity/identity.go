@@ -17,9 +17,12 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/filemanager"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/warehouse/encoding"
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
@@ -454,17 +457,25 @@ func (idr *Identity) writeTableToFile(tableName string, txn *sqlmiddleware.Tx, g
 func (idr *Identity) uploadFile(ctx context.Context, filePath string, txn *sqlmiddleware.Tx, tableName string, totalRecords int) (err error) {
 	outputFile, err := os.Open(filePath)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("opening load file %s: %w", filePath, err)
 	}
-	storageProvider := warehouseutils.ObjectStorageType(idr.warehouse.Destination.DestinationDefinition.Name, idr.warehouse.Destination.Config, idr.uploader.UseRudderStorage())
+	defer func() { _ = outputFile.Close() }()
+	useRudderStorage := idr.uploader.UseRudderStorage()
+	storageProvider := warehouseutils.ObjectStorageType(idr.warehouse.Destination.DestinationDefinition.Name, idr.warehouse.Destination.Config, useRudderStorage)
+	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, &idr.warehouse.Destination, storageProvider, useRudderStorage); err != nil {
+		return fmt.Errorf("creating file manager: %w", err)
+	}
+	dialer := privateip.NewFileManagerDialer(config.Default, storageProvider)
 	uploader, err := filemanager.New(&filemanager.Settings{
 		Provider: storageProvider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
 			Provider:         storageProvider,
 			Config:           idr.warehouse.Destination.Config,
-			UseRudderStorage: idr.uploader.UseRudderStorage(),
+			UseRudderStorage: useRudderStorage,
+			WorkspaceID:      idr.warehouse.WorkspaceID,
 		}),
-		Conf: config.Default,
+		Conf:   config.Default,
+		Dialer: dialer,
 	})
 	if err != nil {
 		pkgLogger.Errorn("IDR: Error in creating a file manager",

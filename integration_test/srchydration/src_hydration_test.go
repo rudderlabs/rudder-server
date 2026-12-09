@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -313,7 +314,7 @@ func prepareSrcHydrationFailedReports(t *testing.T, sourceID string, numEvents i
 			InstanceID:     "1",
 			SourceID:       sourceID,
 			DestinationID:  "",
-			InPU:           "destination_filter",
+			InPU:           "",
 			PU:             "source_hydration",
 			StatusCode:     500,
 			Status:         "aborted",
@@ -345,6 +346,21 @@ func prepareExpectedReports(t *testing.T, sourceId string, gwOnly bool, numEvent
 				SourceCategory: "webhook",
 				EventType:      "identify",
 			},
+			{
+				WorkspaceID:    workspaceID,
+				InstanceID:     "1",
+				SourceID:       sourceId,
+				DestinationID:  "",
+				InPU:           "",
+				PU:             "gw_ingested",
+				StatusCode:     200,
+				Status:         "succeeded",
+				Count:          int64(numEvents),
+				TerminalState:  false,
+				InitialState:   false,
+				SourceCategory: "webhook",
+				EventType:      "identify",
+			},
 		}
 	}
 	return []reportRow{
@@ -367,8 +383,38 @@ func prepareExpectedReports(t *testing.T, sourceId string, gwOnly bool, numEvent
 			WorkspaceID:    workspaceID,
 			InstanceID:     "1",
 			SourceID:       sourceId,
+			DestinationID:  "",
+			InPU:           "",
+			PU:             "gw_ingested",
+			StatusCode:     200,
+			Status:         "succeeded",
+			Count:          int64(numEvents),
+			TerminalState:  false,
+			InitialState:   false,
+			SourceCategory: "webhook",
+			EventType:      "identify",
+		},
+		{
+			WorkspaceID:    workspaceID,
+			InstanceID:     "1",
+			SourceID:       sourceId,
 			DestinationID:  "destination-1",
-			InPU:           "source_hydration",
+			InPU:           "",
+			PU:             "destination_enter",
+			StatusCode:     200,
+			Status:         "succeeded",
+			Count:          int64(numEvents),
+			TerminalState:  false,
+			InitialState:   false,
+			SourceCategory: "webhook",
+			EventType:      "identify",
+		},
+		{
+			WorkspaceID:    workspaceID,
+			InstanceID:     "1",
+			SourceID:       sourceId,
+			DestinationID:  "destination-1",
+			InPU:           "",
 			PU:             "event_filter",
 			StatusCode:     200,
 			Status:         "succeeded",
@@ -383,7 +429,7 @@ func prepareExpectedReports(t *testing.T, sourceId string, gwOnly bool, numEvent
 			InstanceID:     "1",
 			SourceID:       sourceId,
 			DestinationID:  "destination-1",
-			InPU:           "event_filter",
+			InPU:           "",
 			PU:             "dest_transformer",
 			StatusCode:     200,
 			Status:         "succeeded",
@@ -398,7 +444,7 @@ func prepareExpectedReports(t *testing.T, sourceId string, gwOnly bool, numEvent
 			InstanceID:     "1",
 			SourceID:       sourceId,
 			DestinationID:  "destination-1",
-			InPU:           "dest_transformer",
+			InPU:           "",
 			PU:             "router",
 			StatusCode:     200,
 			Status:         "succeeded",
@@ -413,16 +459,24 @@ func prepareExpectedReports(t *testing.T, sourceId string, gwOnly bool, numEvent
 
 func requireReports(t *testing.T, ctx context.Context, db *sql.DB, expectedReports []reportRow) {
 	t.Helper()
+	// multiple rows can be recorded for the same report key, so aggregate their counts.
+	// Order by the report key itself, not insertion order (MIN(id)): rows for different
+	// PUs of the same batch are appended to reportMetrics in an order that is not part of
+	// the reporting contract.
 	query := `
 					SELECT
 					  workspace_id, instance_id, source_id, destination_id,
-					  in_pu, pu, status_code, status, count,
+					  in_pu, pu, status_code, status, SUM(count),
 					  terminal_state, initial_state, source_category, event_type
 					FROM
 					  reports
-					ORDER BY
-					  source_id, id;
+					GROUP BY
+					  workspace_id, instance_id, source_id, destination_id,
+					  in_pu, pu, status_code, status,
+					  terminal_state, initial_state, source_category, event_type;
 				`
+	expectedReports = append([]reportRow(nil), expectedReports...)
+	slices.SortFunc(expectedReports, compareReportRows)
 	require.Eventuallyf(t, func() bool {
 		rows, err := db.QueryContext(ctx, query)
 		if err != nil {
@@ -449,9 +503,31 @@ func requireReports(t *testing.T, ctx context.Context, db *sql.DB, expectedRepor
 			actualReports = append(actualReports, r)
 		}
 		require.NoError(t, rows.Err())
+		slices.SortFunc(actualReports, compareReportRows)
 		require.Equal(t, expectedReports, actualReports)
 		return true
 	}, 1*time.Minute, 5*time.Second, "reporting data mismatch")
+}
+
+// compareReportRows orders rows by their report key so assertions don't depend on the
+// order rows were inserted into the reports table.
+func compareReportRows(a, b reportRow) int {
+	if c := strings.Compare(a.SourceID, b.SourceID); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.DestinationID, b.DestinationID); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.PU, b.PU); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.InPU, b.InPU); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.Status, b.Status); c != 0 {
+		return c
+	}
+	return a.StatusCode - b.StatusCode
 }
 
 func prepareBackendConfigServer(t *testing.T, webhookURL string, internalSecret json.RawMessage) *httptest.Server {
@@ -534,11 +610,12 @@ func runRudderServer(t testing.TB, ctx context.Context, cancel context.CancelFun
 	t.Setenv(configKeyToEnv("DB.name"), postgresContainer.Database)
 	t.Setenv(configKeyToEnv("DB.password"), postgresContainer.Password)
 	t.Setenv(configKeyToEnv("Warehouse.mode"), "off")
+	t.Setenv(configKeyToEnv("JobsDB.gw.pendingEvents.enabled"), "true")
 	t.Setenv(configKeyToEnv("DestinationDebugger.disableEventDeliveryStatusUploads"), "true")
 	t.Setenv(configKeyToEnv("SourceDebugger.disableEventUploads"), "true")
 	t.Setenv(configKeyToEnv("TransformationDebugger.disableTransformationStatusUploads"), "true")
 	t.Setenv(configKeyToEnv("JobsDB.backup.enabled"), "false")
-	t.Setenv(configKeyToEnv("JobsDB.migrateDSLoopSleepDuration"), "60m")
+	t.Setenv(configKeyToEnv("JobsDB.compactionLoopSleepDuration"), "60m")
 	t.Setenv(configKeyToEnv("archival.Enabled"), "false")
 	t.Setenv(configKeyToEnv("Reporting.syncer.enabled"), "false")
 	t.Setenv(configKeyToEnv("BatchRouter.pingFrequency"), "1s")
@@ -549,7 +626,6 @@ func runRudderServer(t testing.TB, ctx context.Context, cancel context.CancelFun
 	t.Setenv(configKeyToEnv("recovery.enabled"), "false")
 	t.Setenv(configKeyToEnv("Profiler.Enabled"), "false")
 	t.Setenv(configKeyToEnv("Gateway.enableSuppressUserFeature"), "false")
-	t.Setenv(configKeyToEnv("Processor.archiveInPreProcess"), "true")
 	t.Setenv(configKeyToEnv("Processor.SourceHydration.maxRetry"), "2")
 	t.Setenv(configKeyToEnv("enableStats"), "false")
 	if minioResource != nil {

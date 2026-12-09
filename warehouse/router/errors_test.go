@@ -72,6 +72,22 @@ func TestErrorHandler_MatchUploadJobErrorType(t *testing.T) {
 			},
 
 			{
+				"Microsoft Fabric service-principal bootstrap", warehouseutils.MicrosoftFabric, errors.New("{\"exporting_data_failed\":{\"attempt\":1,\"errors\":[\"spn_token_bootstrap: token request failed\"]}}"), model.PermissionError,
+			},
+			{
+				"Microsoft Fabric expired client secret", warehouseutils.MicrosoftFabric, errors.New("{\"fetching_remote_schema_failed\":{\"attempt\":1,\"errors\":[\"pinging Microsoft Fabric: ClientSecretCredential authentication failed: AADSTS7000222: The provided client secret keys are expired\"]}}"), model.PermissionError,
+			},
+			{
+				"Microsoft Fabric missing table", warehouseutils.MicrosoftFabric, errors.New("{\"exporting_data_failed\":{\"attempt\":1,\"errors\":[\"mssql: Invalid object name 'schema.missing'\"]}}"), model.ResourceNotFoundError,
+			},
+			{
+				"Microsoft Fabric Parquet type mismatch", warehouseutils.MicrosoftFabric, errors.New("{\"exporting_data_failed\":{\"attempt\":1,\"errors\":[\"Column 'rating' of type 'DECIMAL(28, 10)' is not compatible with external data type 'Parquet physical type: DOUBLE'\"]}}"), model.AlterColumnError,
+			},
+			{
+				"Microsoft Fabric deadlock", warehouseutils.MicrosoftFabric, errors.New("{\"exporting_data_failed\":{\"attempt\":1,\"errors\":[\"mssql: Transaction (Process ID 72) was deadlocked on lock resources with another process\"]}}"), model.ConcurrentQueriesError,
+			},
+
+			{
 				"Postgres no such host", warehouseutils.POSTGRES, errors.New("{\"fetching_remote_schema_failed\":{\"attempt\":2,\"errors\":[\"dial tcp: lookup *** on ***: no such host\"]}}"), model.ResourceNotFoundError,
 			},
 			{
@@ -177,6 +193,12 @@ func TestErrorHandler_MatchUploadJobErrorType(t *testing.T) {
 			},
 			{
 				"Snowflake operation failed because soft limit on objects ", warehouseutils.SNOWFLAKE, errors.New("{\"exporting_data_failed\":{\"attempt\":4,\"errors\":[\"load table: copy into table: 090084 (22000): Operation failed because soft limit on objects of type 'Column' per table was exceeded. Please reduce number of 'Column's or contact Snowflake support about raising the limit.\"]}}"), model.ColumnCountError,
+			},
+			{
+				"MaxCompute full-scan guard", warehouseutils.MAXCOMPUTE, errors.New("ODPS query failed: ODPS-0130071: full scan of all partitions is not allowed"), model.UncategorizedError,
+			},
+			{
+				"MaxCompute identifier length is not column count", warehouseutils.MAXCOMPUTE, errors.New("ODPS query failed: ODPS-0130071: identifier too long, max length is 128"), model.UncategorizedError,
 			},
 		}
 

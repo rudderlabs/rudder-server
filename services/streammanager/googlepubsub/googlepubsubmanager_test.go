@@ -2,7 +2,12 @@ package googlepubsub
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -13,10 +18,19 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	"github.com/rudderlabs/rudder-go-kit/config"
+	"github.com/rudderlabs/rudder-go-kit/googleutil"
+	"github.com/rudderlabs/rudder-go-kit/jsonrs"
+	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/rudder-go-kit/stats/memstats"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 const (
@@ -48,7 +62,7 @@ func Test_Timeout(t *testing.T) {
 	json := `{"topicId": "my-topic", "message": "{}"}`
 	statusCode, respStatus, responseMessage := producer.Produce([]byte(json), nil)
 
-	const expectedStatusCode = 504
+	const expectedStatusCode = http.StatusGatewayTimeout
 	if statusCode != expectedStatusCode {
 		t.Errorf("Expected status code %d, got %d.", expectedStatusCode, statusCode)
 	}
@@ -78,6 +92,58 @@ func TestUnsupportedCredentials(t *testing.T) {
 
 	assert.NotNil(t, err)
 	assert.Contains(t, err.Error(), "client_credentials.json file is not supported")
+}
+
+func TestNewProducer_TestConfig(t *testing.T) {
+	destination := backendconfig.DestinationT{
+		ID:          "dest-id",
+		WorkspaceID: "ws-id",
+		DestinationDefinition: backendconfig.DestinationDefinitionT{
+			Name: "GOOGLEPUBSUB",
+		},
+		Config: map[string]any{
+			"projectId":       projectId,
+			"eventToTopicMap": []map[string]string{{"to": topic}},
+			"testConfig":      map[string]any{"endpoint": "localhost:8085"},
+		},
+	}
+
+	t.Run("off by default: not counted and accepted", func(t *testing.T) {
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		producer, err := newProducer(config.New(), statsStore, &destination, common.Opts{})
+		require.NoError(t, err)
+		if producer != nil {
+			require.NoError(t, producer.Close())
+		}
+		require.Empty(t, statsStore.GetAll())
+	})
+
+	t.Run("report: counted and accepted", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Router.GOOGLEPUBSUB.testConfigMode", "report")
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		producer, err := newProducer(conf, statsStore, &destination, common.Opts{})
+		require.NoError(t, err)
+		require.NoError(t, producer.Close())
+		require.EqualValues(t, 1, statsStore.Get(testconfig.MetricName, stats.Tags{
+			"destType": "GOOGLEPUBSUB", "workspaceId": "ws-id", "destinationId": "dest-id", "field": "testConfig", "blocked": "false",
+		}).LastValue())
+	})
+
+	t.Run("block: refused and counted", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Router.GOOGLEPUBSUB.testConfigMode", "block")
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		_, err = newProducer(conf, statsStore, &destination, common.Opts{})
+		require.ErrorIs(t, err, testconfig.ErrBlocked)
+		require.ErrorContains(t, err, "testConfig")
+		require.EqualValues(t, 1, statsStore.Get(testconfig.MetricName, stats.Tags{
+			"destType": "GOOGLEPUBSUB", "workspaceId": "ws-id", "destinationId": "dest-id", "field": "testConfig", "blocked": "true",
+		}).LastValue())
+	})
 }
 
 // TestNewProducer_ConfigurationValidation tests producer creation with various configuration scenarios
@@ -160,6 +226,76 @@ func TestNewProducer_ConfigurationValidation(t *testing.T) {
 	}
 }
 
+func TestNewProducer_AuthMethods(t *testing.T) {
+	// The shared federation helper uses an AWS HTTP client that cannot apply AWS_CA_BUNDLE.
+	t.Setenv("AWS_CA_BUNDLE", "")
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	credentials, err := jsonrs.Marshal(map[string]string{
+		"type":         "service_account",
+		"project_id":   projectId,
+		"client_email": "publisher@example.com",
+		"private_key": string(pem.EncodeToMemory(&pem.Block{
+			Type:  "PRIVATE KEY",
+			Bytes: x509.MarshalPKCS1PrivateKey(key),
+		})),
+	})
+	require.NoError(t, err)
+
+	wifConfig := func(field string, value any) map[string]any {
+		cfg := map[string]any{
+			"projectId":                     projectId,
+			"authMethod":                    googleutil.AuthMethodWorkloadIdentityFederation,
+			"credentials":                   "not a service account key",
+			"workloadIdentityProjectNumber": "123456789",
+			"workloadIdentityPoolId":        "pool",
+			"workloadIdentityProviderId":    "provider",
+		}
+		if field != "" {
+			if value == nil {
+				delete(cfg, field)
+			} else {
+				cfg[field] = value
+			}
+		}
+		return cfg
+	}
+
+	tests := []struct {
+		name    string
+		config  map[string]any
+		wantErr string
+	}{
+		{name: "legacy key", config: map[string]any{"projectId": projectId, "credentials": string(credentials)}},
+		{name: "explicit key", config: map[string]any{"projectId": projectId, "authMethod": "serviceAccountKey", "credentials": string(credentials)}},
+		{name: "WIF without key", config: wifConfig("", nil)},
+		{name: "WIF with impersonation", config: wifConfig("workloadIdentityTargetServiceAccount", "publisher@example.com")},
+		{name: "missing WIF project number", config: wifConfig("workloadIdentityProjectNumber", nil), wantErr: "project number is required"},
+		{name: "missing WIF pool", config: wifConfig("workloadIdentityPoolId", nil), wantErr: "pool id is required"},
+		{name: "missing WIF provider", config: wifConfig("workloadIdentityProviderId", nil), wantErr: "provider id is required"},
+		{name: "test endpoint takes precedence over WIF", config: map[string]any{
+			"projectId":  projectId,
+			"authMethod": googleutil.AuthMethodWorkloadIdentityFederation,
+			"testConfig": TestConfig{Endpoint: "localhost:8085"},
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			destination := backendconfig.DestinationT{WorkspaceID: "workspace-123", Config: tt.config}
+			producer, err := NewProducer(&destination, common.Opts{})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, producer.client.pbs)
+			require.NoError(t, producer.Close())
+		})
+	}
+}
+
 // TestProduce_MessageValidation tests the Produce method with various message validation scenarios
 func TestProduce_MessageValidation(t *testing.T) {
 	pool, err := dockertest.NewPool("")
@@ -187,56 +323,56 @@ func TestProduce_MessageValidation(t *testing.T) {
 		{
 			name:               "valid message should succeed",
 			jsonData:           `{"topicId": "my-topic", "message": {"key": "value"}}`,
-			expectedStatusCode: 200,
+			expectedStatusCode: http.StatusOK,
 			expectedRespStatus: "Success",
 			expectedMessage:    "Message publish with serverID",
 		},
 		{
 			name:               "message with attributes should succeed",
 			jsonData:           `{"topicId": "my-topic", "message": {"key": "value"}, "attributes": {"attr1": "value1", "attr2": "value2"}}`,
-			expectedStatusCode: 200,
+			expectedStatusCode: http.StatusOK,
 			expectedRespStatus: "Success",
 			expectedMessage:    "Message publish with serverID",
 		},
 		{
 			name:               "missing message should fail with 400",
 			jsonData:           `{"topicId": "my-topic"}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "message from payload not found",
 		},
 		{
 			name:               "missing topic ID should fail with 400",
 			jsonData:           `{"message": {"key": "value"}}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "Topic Id not found",
 		},
 		{
 			name:               "empty topic ID should fail with 400",
 			jsonData:           `{"topicId": "", "message": {"key": "value"}}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "empty topic id string",
 		},
 		{
 			name:               "non-string topic ID should fail with 400",
 			jsonData:           `{"topicId": 123, "message": {"key": "value"}}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "Could not parse topic id to string",
 		},
 		{
 			name:               "topic not found should fail with 400",
 			jsonData:           `{"topicId": "non-existent-topic", "message": {"key": "value"}}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "Topic not found in project",
 		},
 		{
 			name:               "invalid JSON should fail with 400",
 			jsonData:           `invalid json`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "[GooglePubSub] error",
 		},
@@ -343,7 +479,6 @@ func TestClose_ProducerCleanup(t *testing.T) {
 	}
 }
 
-// TestGetError_DefaultCase tests the error code mapping function with default case
 func TestGetError_DefaultCase(t *testing.T) {
 	t.Parallel()
 
@@ -369,6 +504,36 @@ func TestGetError_DefaultCase(t *testing.T) {
 	}
 }
 
+func TestGetError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{name: "client credential exchange failure", err: status.Error(codes.Unauthenticated, "transport: per-RPC creds failed: token exchange unavailable"), want: http.StatusServiceUnavailable},
+		{name: "plain unauthenticated", err: status.Error(codes.Unauthenticated, "invalid authentication credentials"), want: http.StatusUnauthorized},
+		{name: "other error mentioning per-RPC creds failed", err: status.Error(codes.PermissionDenied, "per-RPC creds failed"), want: http.StatusForbidden},
+		{name: "canceled", err: status.Error(codes.Canceled, "test"), want: statusClientClosedRequest},
+		{name: "deadline exceeded", err: status.Error(codes.DeadlineExceeded, "test"), want: http.StatusGatewayTimeout},
+		{name: "not found", err: status.Error(codes.NotFound, "test"), want: http.StatusNotFound},
+		{name: "already exists", err: status.Error(codes.AlreadyExists, "test"), want: http.StatusConflict},
+		{name: "permission denied", err: status.Error(codes.PermissionDenied, "test"), want: http.StatusForbidden},
+		{name: "resource exhausted", err: status.Error(codes.ResourceExhausted, "test"), want: http.StatusTooManyRequests},
+		{name: "internal", err: status.Error(codes.Internal, "test"), want: http.StatusInternalServerError},
+		{name: "unavailable", err: status.Error(codes.Unavailable, "test"), want: http.StatusServiceUnavailable},
+		{name: "data loss", err: status.Error(codes.DataLoss, "test"), want: http.StatusBadRequest},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, getError(tt.err))
+		})
+	}
+}
+
 // TestProducerNilClient_ErrorHandling tests behavior when client is nil
 func TestProducerNilClient_ErrorHandling(t *testing.T) {
 	t.Parallel()
@@ -388,7 +553,7 @@ func TestProducerNilClient_ErrorHandling(t *testing.T) {
 				conf:   nil,
 			},
 			jsonData:           `{"topicId": "my-topic", "message": {"key": "value"}}`,
-			expectedStatusCode: 400,
+			expectedStatusCode: http.StatusBadRequest,
 			expectedRespStatus: "Failure",
 			expectedMessage:    "Could not create producer",
 		},
@@ -425,13 +590,13 @@ func TestProducerWithTimeout_Behavior(t *testing.T) {
 		{
 			name:               "very short timeout should result in 504 gateway timeout",
 			timeout:            1 * time.Microsecond,
-			expectedStatusCode: 504,
+			expectedStatusCode: http.StatusGatewayTimeout,
 			expectedBehavior:   "Gateway Timeout",
 		},
 		{
 			name:               "reasonable timeout should result in 200 success",
 			timeout:            10 * time.Second,
-			expectedStatusCode: 200,
+			expectedStatusCode: http.StatusOK,
 			expectedBehavior:   "Success",
 		},
 	}

@@ -104,7 +104,7 @@ func Init() {
 func BatchDestinations() []string {
 	batchDestinations := []string{
 		"S3", "GCS", "MINIO", "RS", "BQ", "AZURE_BLOB", "SNOWFLAKE", "POSTGRES",
-		"CLICKHOUSE", "DIGITAL_OCEAN_SPACES", "MSSQL", "AZURE_SYNAPSE", "S3_DATALAKE",
+		"CLICKHOUSE", "DIGITAL_OCEAN_SPACES", "MSSQL", "AZURE_SYNAPSE", "MICROSOFT_FABRIC", "MAXCOMPUTE", "S3_DATALAKE",
 		"MARKETO_BULK_UPLOAD", "GCS_DATALAKE", "AZURE_DATALAKE", "DELTALAKE", "BINGADS_AUDIENCE",
 		"ELOQUA", "YANDEX_METRICA_OFFLINE_EVENTS", "SFTP", "BINGADS_OFFLINE_CONVERSIONS", "KLAVIYO_BULK_UPLOAD",
 		"LYTICS_BULK_UPLOAD", "SNOWPIPE_STREAMING", "SALESFORCE_BULK_UPLOAD", "BQSTREAM_ALL_EVENTS",
@@ -235,45 +235,6 @@ func GetTmpDir() (string, error) {
 		return os.UserHomeDir()
 	}
 	return tmpdirPath, nil
-}
-
-// Copy copies the exported fields from src to dest
-// Used for copying the default transport
-func Copy(dst, src any) {
-	srcV := reflect.ValueOf(src)
-	dstV := reflect.ValueOf(dst)
-
-	// First src and dst must be pointers, so that dst can be assignable.
-	if srcV.Kind() != reflect.Pointer {
-		panic("Copy: src must be a pointer")
-	}
-	if dstV.Kind() != reflect.Pointer {
-		panic("Copy: dst must be a pointer")
-	}
-	srcV = srcV.Elem()
-	dstV = dstV.Elem()
-
-	// Then src must be assignable to dst and both must be structs (but this is
-	// already guaranteed).
-	srcT := srcV.Type()
-	dstT := dstV.Type()
-	if !srcT.AssignableTo(dstT) {
-		panic("Copy not assignable to")
-	}
-	if srcT.Kind() != reflect.Struct || dstT.Kind() != reflect.Struct {
-		panic("Copy are not structs")
-	}
-
-	// Finally, copy all exported fields.  Since the types are the same, we
-	// have no problems and we only have to ignore unexported fields.
-	for i := 0; i < srcV.NumField(); i++ {
-		sf := dstT.Field(i)
-		if sf.PkgPath != "" {
-			// Unexported field.
-			continue
-		}
-		dstV.Field(i).Set(srcV.Field(i))
-	}
 }
 
 // Returns chronological timestamp of the event using the formula
@@ -655,6 +616,12 @@ func GetRudderObjectStorageAccessKeys() (accessKeyID, accessKey string) {
 	return config.GetStringVar("", "RUDDER_AWS_S3_COPY_USER_ACCESS_KEY_ID"), config.GetStringVar("", "RUDDER_AWS_S3_COPY_USER_ACCESS_KEY")
 }
 
+// GetRudderGCPFederationAWSRoleAndRegion returns the AWS role and region RudderStack uses for GCP workload
+// identity federation. An empty roleARN means the pod's IRSA role is assumed instead.
+func GetRudderGCPFederationAWSRoleAndRegion(conf *config.Config) (roleARN, region string) {
+	return conf.GetStringVar("", "RUDDER_GCP_FEDERATION_AWS_ROLE_ARN"), conf.GetStringVar("us-east-1", "AWS_REGION")
+}
+
 func GetRudderObjectStoragePrefix() (prefix string) {
 	return config.GetStringVar(config.GetNamespaceIdentifier(), "RUDDER_WAREHOUSE_BUCKET_PREFIX")
 }
@@ -696,6 +663,32 @@ type ObjectStorageOptsT struct {
 
 func GetObjectStorageConfig(opts ObjectStorageOptsT) map[string]any {
 	objectStorageConfigMap := opts.Config.(map[string]any)
+	if opts.Provider == "ALIBABA_OSS" {
+		ossConfig := make(map[string]any)
+		if value, ok := objectStorageConfigMap["region"]; ok {
+			ossConfig["region"] = value
+		}
+		// directoryPath is the bucket, optionally followed by a folder ("bucket/path") to stage under.
+		if value, ok := objectStorageConfigMap["directoryPath"].(string); ok {
+			bucket, prefix, _ := strings.Cut(strings.Trim(value, "/"), "/")
+			ossConfig["bucketName"] = bucket
+			ossConfig["prefix"] = strings.Trim(prefix, "/")
+		}
+		roleARN, _ := objectStorageConfigMap["iamRoleARN"].(string)
+		if strings.TrimSpace(roleARN) != "" {
+			ossConfig["roleBasedAuth"] = true
+			ossConfig["iamRoleARN"] = roleARN
+			ossConfig["externalID"] = opts.WorkspaceID
+		} else {
+			ossConfig["roleBasedAuth"] = false
+			ossConfig["accessKeyID"] = objectStorageConfigMap["accessKeyId"]
+			ossConfig["accessKey"] = objectStorageConfigMap["accessKeySecret"]
+		}
+		return ossConfig
+	}
+	if opts.Provider == "ONELAKE" {
+		return objectStorageConfigMap
+	}
 	if opts.UseRudderStorage {
 		return GetRudderObjectStorageConfig(opts.RudderStoragePrefixOverride)
 	}
@@ -711,6 +704,14 @@ func GetObjectStorageConfig(opts ObjectStorageOptsT) map[string]any {
 			// can deliver data when they don't supply their own credentials.
 			clonedObjectStorageConfig["accessKeyID"], clonedObjectStorageConfig["accessKey"] = GetRudderObjectStorageAccessKeys()
 		}
+		objectStorageConfigMap = clonedObjectStorageConfig
+	}
+	if opts.Provider == "GCS" {
+		// workload identity federation assumes RudderStack's federation role with the workspace ID as session name
+		clonedObjectStorageConfig := make(map[string]any)
+		maps.Copy(clonedObjectStorageConfig, objectStorageConfigMap)
+		clonedObjectStorageConfig["workspaceID"] = opts.WorkspaceID
+		clonedObjectStorageConfig["workloadIdentityAWSRoleARN"], clonedObjectStorageConfig["workloadIdentityAWSRegion"] = GetRudderGCPFederationAWSRoleAndRegion(config.Default)
 		objectStorageConfigMap = clonedObjectStorageConfig
 	}
 	return objectStorageConfigMap

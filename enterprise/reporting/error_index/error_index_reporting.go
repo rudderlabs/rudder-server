@@ -201,12 +201,17 @@ func (eir *ErrorIndexReporter) DatabaseSyncer(c types.SyncerConfig) types.Report
 	errIndexDB := jobsdb.NewForReadWrite(
 		"err_idx",
 		jobsdb.WithDBHandle(dbHandle),
+		jobsdb.WithDefaultSkipStatusCompaction(true), // no failed job statuses in err_idx jobsdb
 		jobsdb.WithDSLimit(eir.conf.GetReloadableIntVar(0, 1, "Reporting.errorIndexReporting.dsLimit")),
 		jobsdb.WithConfig(eir.conf),
 		jobsdb.WithSkipMaintenanceErr(eir.conf.GetBoolVar(false, "Reporting.errorIndexReporting.skipMaintenanceError")),
 		jobsdb.WithJobMaxAge(config.GetReloadableDurationVar(24, time.Hour, "Reporting.errorIndexReporting.jobRetention")),
 	)
-	if err := errIndexDB.Start(); err != nil {
+	var errIndexReadDB jobsdb.JobsDB = errIndexDB
+	if jobsdb.ReadCursorEnabled(eir.conf, errIndexDB.Identifier()) {
+		errIndexReadDB = jobsdb.NewReadCursor(errIndexDB, errIndexDB)
+	}
+	if err := errIndexReadDB.Start(); err != nil {
 		panic(fmt.Errorf("failed to start error index db: %w", err))
 	}
 	eir.dbs[c.ConnInfo] = &handleWithSqlDB{
@@ -217,19 +222,19 @@ func (eir *ErrorIndexReporter) DatabaseSyncer(c types.SyncerConfig) types.Report
 	if !eir.conf.GetBoolVar(true, "Reporting.errorIndexReporting.syncer.enabled") {
 		return func() {
 			<-eir.ctx.Done()
-			errIndexDB.Stop()
+			errIndexReadDB.Stop()
 		}
 	}
 
 	return func() {
 		eir.g.Go(func() error {
-			defer errIndexDB.Stop()
-			return eir.mainLoop(eir.ctx, errIndexDB)
+			defer errIndexReadDB.Stop()
+			return eir.mainLoop(eir.ctx, errIndexReadDB)
 		})
 	}
 }
 
-func (eir *ErrorIndexReporter) mainLoop(ctx context.Context, errIndexDB *jobsdb.Handle) error {
+func (eir *ErrorIndexReporter) mainLoop(ctx context.Context, errIndexDB jobsdb.JobsDB) error {
 	eir.log.Infon("Starting main loop for error index reporting")
 
 	var (

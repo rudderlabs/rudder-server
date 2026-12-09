@@ -108,24 +108,22 @@ func TestSlaveWorker(t *testing.T) {
 			)
 
 			p := payloadV2{
-				basePayload: basePayload{
-					UploadID:                     1,
-					UploadSchema:                 schemaMap,
-					WorkspaceID:                  workspaceID,
-					SourceID:                     sourceID,
-					SourceName:                   sourceName,
-					DestinationID:                destinationID,
-					DestinationName:              destinationName,
-					DestinationType:              destinationType,
-					DestinationNamespace:         namespace,
-					DestinationRevisionID:        uuid.New().String(),
-					StagingDestinationRevisionID: uuid.New().String(),
-					DestinationConfig:            destConf,
-					StagingDestinationConfig:     map[string]any{},
-					UniqueLoadGenID:              uuid.New().String(),
-					RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
-					LoadFileType:                 "csv",
-				},
+				UploadID:                     1,
+				UploadSchema:                 schemaMap,
+				WorkspaceID:                  workspaceID,
+				SourceID:                     sourceID,
+				SourceName:                   sourceName,
+				DestinationID:                destinationID,
+				DestinationName:              destinationName,
+				DestinationType:              destinationType,
+				DestinationNamespace:         namespace,
+				DestinationRevisionID:        uuid.New().String(),
+				StagingDestinationRevisionID: uuid.New().String(),
+				DestinationConfig:            destConf,
+				StagingDestinationConfig:     map[string]any{},
+				UniqueLoadGenID:              uuid.New().String(),
+				RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
+				LoadFileType:                 "csv",
 				StagingFiles: []stagingFileInfo{
 					{
 						ID:       1,
@@ -215,24 +213,22 @@ func TestSlaveWorker(t *testing.T) {
 			)
 
 			p := payloadV2{
-				basePayload: basePayload{
-					UploadID:                     1,
-					UploadSchema:                 schemaMap,
-					WorkspaceID:                  workspaceID,
-					SourceID:                     sourceID,
-					SourceName:                   sourceName,
-					DestinationID:                destinationID,
-					DestinationName:              destinationName,
-					DestinationType:              warehouseutils.CLICKHOUSE,
-					DestinationNamespace:         namespace,
-					DestinationRevisionID:        uuid.New().String(),
-					StagingDestinationRevisionID: uuid.New().String(),
-					DestinationConfig:            destConf,
-					StagingDestinationConfig:     map[string]any{},
-					UniqueLoadGenID:              uuid.New().String(),
-					RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
-					LoadFileType:                 "csv",
-				},
+				UploadID:                     1,
+				UploadSchema:                 schemaMap,
+				WorkspaceID:                  workspaceID,
+				SourceID:                     sourceID,
+				SourceName:                   sourceName,
+				DestinationID:                destinationID,
+				DestinationName:              destinationName,
+				DestinationType:              warehouseutils.CLICKHOUSE,
+				DestinationNamespace:         namespace,
+				DestinationRevisionID:        uuid.New().String(),
+				StagingDestinationRevisionID: uuid.New().String(),
+				DestinationConfig:            destConf,
+				StagingDestinationConfig:     map[string]any{},
+				UniqueLoadGenID:              uuid.New().String(),
+				RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
+				LoadFileType:                 "csv",
 				StagingFiles: []stagingFileInfo{
 					{
 						ID:       1,
@@ -351,24 +347,22 @@ func TestSlaveWorker(t *testing.T) {
 			destConfTest := maps.Clone(destConf)
 			destConfTest["endPoint"] = fmt.Sprintf("http://%s", minioResource.Endpoint)
 			p := payloadV2{
-				basePayload: basePayload{
-					UploadID:                     1,
-					UploadSchema:                 schemaMap,
-					WorkspaceID:                  workspaceID,
-					SourceID:                     sourceID,
-					SourceName:                   sourceName,
-					DestinationID:                destinationID,
-					DestinationName:              destinationName,
-					DestinationType:              warehouseutils.S3Datalake,
-					DestinationNamespace:         namespace,
-					DestinationRevisionID:        uuid.New().String(),
-					StagingDestinationRevisionID: uuid.New().String(),
-					DestinationConfig:            destConfTest,
-					StagingDestinationConfig:     map[string]any{},
-					UniqueLoadGenID:              uuid.New().String(),
-					RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
-					LoadFileType:                 "csv",
-				},
+				UploadID:                     1,
+				UploadSchema:                 schemaMap,
+				WorkspaceID:                  workspaceID,
+				SourceID:                     sourceID,
+				SourceName:                   sourceName,
+				DestinationID:                destinationID,
+				DestinationName:              destinationName,
+				DestinationType:              warehouseutils.S3Datalake,
+				DestinationNamespace:         namespace,
+				DestinationRevisionID:        uuid.New().String(),
+				StagingDestinationRevisionID: uuid.New().String(),
+				DestinationConfig:            destConfTest,
+				StagingDestinationConfig:     map[string]any{},
+				UniqueLoadGenID:              uuid.New().String(),
+				RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
+				LoadFileType:                 "csv",
 				StagingFiles: []stagingFileInfo{
 					{
 						ID:       1,
@@ -426,36 +420,34 @@ func TestSlaveWorker(t *testing.T) {
 			)
 
 			p := payloadV2{
-				basePayload: basePayload{
-					UploadID: 1,
-					UploadSchema: map[string]model.TableSchema{
-						"tracks": map[string]string{
-							"id":                 "int",
-							"user_id":            "int",
-							"uuid_ts":            "timestamp",
-							"received_at":        "timestamp",
-							"original_timestamp": "timestamp",
-							"timestamp":          "timestamp",
-							"sent_at":            "timestamp",
-							"event":              "string",
-							"event_text":         "string",
-						},
+				UploadID: 1,
+				UploadSchema: map[string]model.TableSchema{
+					"tracks": map[string]string{
+						"id":                 "int",
+						"user_id":            "int",
+						"uuid_ts":            "timestamp",
+						"received_at":        "timestamp",
+						"original_timestamp": "timestamp",
+						"timestamp":          "timestamp",
+						"sent_at":            "timestamp",
+						"event":              "string",
+						"event_text":         "string",
 					},
-					WorkspaceID:                  workspaceID,
-					SourceID:                     sourceID,
-					SourceName:                   sourceName,
-					DestinationID:                destinationID,
-					DestinationName:              destinationName,
-					DestinationType:              destinationType,
-					DestinationNamespace:         namespace,
-					DestinationRevisionID:        uuid.New().String(),
-					StagingDestinationRevisionID: uuid.New().String(),
-					DestinationConfig:            destConf,
-					StagingDestinationConfig:     map[string]any{},
-					UniqueLoadGenID:              uuid.New().String(),
-					RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
-					LoadFileType:                 "csv",
 				},
+				WorkspaceID:                  workspaceID,
+				SourceID:                     sourceID,
+				SourceName:                   sourceName,
+				DestinationID:                destinationID,
+				DestinationName:              destinationName,
+				DestinationType:              destinationType,
+				DestinationNamespace:         namespace,
+				DestinationRevisionID:        uuid.New().String(),
+				StagingDestinationRevisionID: uuid.New().String(),
+				DestinationConfig:            destConf,
+				StagingDestinationConfig:     map[string]any{},
+				UniqueLoadGenID:              uuid.New().String(),
+				RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
+				LoadFileType:                 "csv",
 				StagingFiles: []stagingFileInfo{
 					{
 						ID:       1,
@@ -541,25 +533,23 @@ func TestSlaveWorker(t *testing.T) {
 			}
 
 			p := payloadV2{
-				basePayload: basePayload{
-					UploadID:                     1,
-					UploadSchema:                 schemaMap,
-					WorkspaceID:                  workspaceID,
-					SourceID:                     sourceID,
-					SourceName:                   sourceName,
-					DestinationID:                destinationID,
-					DestinationName:              destinationName,
-					DestinationType:              destinationType,
-					DestinationNamespace:         namespace,
-					DestinationRevisionID:        uuid.New().String(),
-					StagingDestinationRevisionID: uuid.New().String(),
-					DestinationConfig:            destConf,
-					StagingDestinationConfig:     map[string]any{},
-					UniqueLoadGenID:              uuid.New().String(),
-					RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
-					LoadFileType:                 "csv",
-				},
-				StagingFiles: stagingFiles,
+				UploadID:                     1,
+				UploadSchema:                 schemaMap,
+				WorkspaceID:                  workspaceID,
+				SourceID:                     sourceID,
+				SourceName:                   sourceName,
+				DestinationID:                destinationID,
+				DestinationName:              destinationName,
+				DestinationType:              destinationType,
+				DestinationNamespace:         namespace,
+				DestinationRevisionID:        uuid.New().String(),
+				StagingDestinationRevisionID: uuid.New().String(),
+				DestinationConfig:            destConf,
+				StagingDestinationConfig:     map[string]any{},
+				UniqueLoadGenID:              uuid.New().String(),
+				RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
+				LoadFileType:                 "csv",
+				StagingFiles:                 stagingFiles,
 			}
 
 			payloadJson, err := jsonrs.Marshal(p)
@@ -649,25 +639,23 @@ func TestSlaveWorker(t *testing.T) {
 			}
 
 			p := payloadV2{
-				basePayload: basePayload{
-					UploadID:                     99,
-					UploadSchema:                 schemaMap,
-					WorkspaceID:                  workspaceID,
-					SourceID:                     sourceID,
-					SourceName:                   sourceName,
-					DestinationID:                destinationID,
-					DestinationName:              destinationName,
-					DestinationType:              warehouseutils.CLICKHOUSE,
-					DestinationNamespace:         namespace,
-					DestinationRevisionID:        uuid.New().String(),
-					StagingDestinationRevisionID: uuid.New().String(),
-					DestinationConfig:            destConf,
-					StagingDestinationConfig:     map[string]any{},
-					UniqueLoadGenID:              uuid.New().String(),
-					RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
-					LoadFileType:                 "csv",
-				},
-				StagingFiles: stagingFiles,
+				UploadID:                     99,
+				UploadSchema:                 schemaMap,
+				WorkspaceID:                  workspaceID,
+				SourceID:                     sourceID,
+				SourceName:                   sourceName,
+				DestinationID:                destinationID,
+				DestinationName:              destinationName,
+				DestinationType:              warehouseutils.CLICKHOUSE,
+				DestinationNamespace:         namespace,
+				DestinationRevisionID:        uuid.New().String(),
+				StagingDestinationRevisionID: uuid.New().String(),
+				DestinationConfig:            destConf,
+				StagingDestinationConfig:     map[string]any{},
+				UniqueLoadGenID:              uuid.New().String(),
+				RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
+				LoadFileType:                 "csv",
+				StagingFiles:                 stagingFiles,
 			}
 
 			payloadJson, err := jsonrs.Marshal(p)
@@ -787,25 +775,23 @@ func TestSlaveWorker(t *testing.T) {
 			destConfTest := maps.Clone(destConf)
 			destConfTest["endPoint"] = fmt.Sprintf("http://%s", minioResource.Endpoint)
 			p := payloadV2{
-				basePayload: basePayload{
-					UploadID:                     1,
-					UploadSchema:                 schemaMap,
-					WorkspaceID:                  workspaceID,
-					SourceID:                     sourceID,
-					SourceName:                   sourceName,
-					DestinationID:                destinationID,
-					DestinationName:              destinationName,
-					DestinationType:              warehouseutils.S3Datalake,
-					DestinationNamespace:         namespace,
-					DestinationRevisionID:        uuid.New().String(),
-					StagingDestinationRevisionID: uuid.New().String(),
-					DestinationConfig:            destConfTest,
-					StagingDestinationConfig:     map[string]any{},
-					UniqueLoadGenID:              uuid.New().String(),
-					RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
-					LoadFileType:                 "csv",
-				},
-				StagingFiles: stagingFiles,
+				UploadID:                     1,
+				UploadSchema:                 schemaMap,
+				WorkspaceID:                  workspaceID,
+				SourceID:                     sourceID,
+				SourceName:                   sourceName,
+				DestinationID:                destinationID,
+				DestinationName:              destinationName,
+				DestinationType:              warehouseutils.S3Datalake,
+				DestinationNamespace:         namespace,
+				DestinationRevisionID:        uuid.New().String(),
+				StagingDestinationRevisionID: uuid.New().String(),
+				DestinationConfig:            destConfTest,
+				StagingDestinationConfig:     map[string]any{},
+				UniqueLoadGenID:              uuid.New().String(),
+				RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
+				LoadFileType:                 "csv",
+				StagingFiles:                 stagingFiles,
 			}
 
 			payloadJson, err := jsonrs.Marshal(p)
@@ -863,37 +849,35 @@ func TestSlaveWorker(t *testing.T) {
 			}
 
 			p := payloadV2{
-				basePayload: basePayload{
-					UploadID: 1,
-					UploadSchema: map[string]model.TableSchema{
-						"tracks": map[string]string{
-							"id":                 "int",
-							"user_id":            "int",
-							"uuid_ts":            "timestamp",
-							"received_at":        "timestamp",
-							"original_timestamp": "timestamp",
-							"timestamp":          "timestamp",
-							"sent_at":            "timestamp",
-							"event":              "string",
-							"event_text":         "string",
-						},
+				UploadID: 1,
+				UploadSchema: map[string]model.TableSchema{
+					"tracks": map[string]string{
+						"id":                 "int",
+						"user_id":            "int",
+						"uuid_ts":            "timestamp",
+						"received_at":        "timestamp",
+						"original_timestamp": "timestamp",
+						"timestamp":          "timestamp",
+						"sent_at":            "timestamp",
+						"event":              "string",
+						"event_text":         "string",
 					},
-					WorkspaceID:                  workspaceID,
-					SourceID:                     sourceID,
-					SourceName:                   sourceName,
-					DestinationID:                destinationID,
-					DestinationName:              destinationName,
-					DestinationType:              destinationType,
-					DestinationNamespace:         namespace,
-					DestinationRevisionID:        uuid.New().String(),
-					StagingDestinationRevisionID: uuid.New().String(),
-					DestinationConfig:            destConf,
-					StagingDestinationConfig:     map[string]any{},
-					UniqueLoadGenID:              uuid.New().String(),
-					RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
-					LoadFileType:                 "csv",
 				},
-				StagingFiles: stagingFiles,
+				WorkspaceID:                  workspaceID,
+				SourceID:                     sourceID,
+				SourceName:                   sourceName,
+				DestinationID:                destinationID,
+				DestinationName:              destinationName,
+				DestinationType:              destinationType,
+				DestinationNamespace:         namespace,
+				DestinationRevisionID:        uuid.New().String(),
+				StagingDestinationRevisionID: uuid.New().String(),
+				DestinationConfig:            destConf,
+				StagingDestinationConfig:     map[string]any{},
+				UniqueLoadGenID:              uuid.New().String(),
+				RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
+				LoadFileType:                 "csv",
+				StagingFiles:                 stagingFiles,
 			}
 
 			payloadJson, err := jsonrs.Marshal(p)
@@ -1004,17 +988,20 @@ func TestSlaveWorker(t *testing.T) {
 		}).AnyTimes()
 
 		tenantManager := multitenant.New(config.New(), mockBackendConfig)
+		go tenantManager.Run(ctx)
 		bcm := bcm.New(config.New(), nil, tenantManager, logger.NOP, stats.NOP)
 		ef := encoding.NewFactory(config.New())
 
+		startCtx, stopStart := context.WithCancel(ctx)
 		setupCh := make(chan struct{})
 		go func() {
 			defer close(setupCh)
 
-			bcm.Start(ctx)
+			bcm.Start(startCtx)
 		}()
 
 		<-bcm.InitialConfigFetched
+		stopStart()
 		<-setupCh
 
 		t.Run("success", func(t *testing.T) {
@@ -1669,25 +1656,23 @@ func TestLoadFileDeterministicNaming(t *testing.T) {
 		}
 
 		job := payloadV2{
-			basePayload: basePayload{
-				UploadID:                     1,
-				UploadSchema:                 schemaMap,
-				WorkspaceID:                  workspaceID,
-				SourceID:                     sourceID,
-				SourceName:                   sourceName,
-				DestinationID:                destinationID,
-				DestinationName:              destinationName,
-				DestinationType:              destinationType,
-				DestinationNamespace:         namespace,
-				DestinationRevisionID:        uuid.New().String(),
-				StagingDestinationRevisionID: uuid.New().String(),
-				DestinationConfig:            destConf,
-				StagingDestinationConfig:     map[string]any{},
-				UniqueLoadGenID:              uuid.New().String(),
-				RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
-				LoadFileType:                 "csv",
-			},
-			StagingFiles: stagingFiles,
+			UploadID:                     1,
+			UploadSchema:                 schemaMap,
+			WorkspaceID:                  workspaceID,
+			SourceID:                     sourceID,
+			SourceName:                   sourceName,
+			DestinationID:                destinationID,
+			DestinationName:              destinationName,
+			DestinationType:              destinationType,
+			DestinationNamespace:         namespace,
+			DestinationRevisionID:        uuid.New().String(),
+			StagingDestinationRevisionID: uuid.New().String(),
+			DestinationConfig:            destConf,
+			StagingDestinationConfig:     map[string]any{},
+			UniqueLoadGenID:              uuid.New().String(),
+			RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
+			LoadFileType:                 "csv",
+			StagingFiles:                 stagingFiles,
 		}
 
 		output, err := slaveWorker.processMultiStagingFiles(ctx, &job)
@@ -1716,11 +1701,9 @@ func TestLoadFileDeterministicNaming(t *testing.T) {
 			Port:   uint16(port),
 			InitialObjects: []fakestorage.Object{
 				{
-					ObjectAttrs: fakestorage.ObjectAttrs{
-						BucketName: "test-bucket",
-						Name:       "test-prefix/testFile",
-					},
-					Content: []byte("inside the file"),
+					BucketName: "test-bucket",
+					Name:       "test-prefix/testFile",
+					Content:    []byte("inside the file"),
 				},
 			},
 		})
@@ -1788,25 +1771,23 @@ func TestLoadFileDeterministicNaming(t *testing.T) {
 		})
 
 		job := payloadV2{
-			basePayload: basePayload{
-				UploadID:                     1,
-				UploadSchema:                 schemaMap,
-				WorkspaceID:                  workspaceID,
-				SourceID:                     sourceID,
-				SourceName:                   sourceName,
-				DestinationID:                destinationID,
-				DestinationName:              destinationName,
-				DestinationType:              warehouseutils.GCSDatalake, // Use time window destination
-				DestinationNamespace:         namespace,
-				DestinationRevisionID:        uuid.New().String(),
-				StagingDestinationRevisionID: uuid.New().String(),
-				DestinationConfig:            conf,
-				StagingDestinationConfig:     conf,
-				UniqueLoadGenID:              uuid.New().String(),
-				RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
-				LoadFileType:                 "csv",
-			},
-			StagingFiles: stagingFileInfo,
+			UploadID:                     1,
+			UploadSchema:                 schemaMap,
+			WorkspaceID:                  workspaceID,
+			SourceID:                     sourceID,
+			SourceName:                   sourceName,
+			DestinationID:                destinationID,
+			DestinationName:              destinationName,
+			DestinationType:              warehouseutils.GCSDatalake, // Use time window destination
+			DestinationNamespace:         namespace,
+			DestinationRevisionID:        uuid.New().String(),
+			StagingDestinationRevisionID: uuid.New().String(),
+			DestinationConfig:            conf,
+			StagingDestinationConfig:     conf,
+			UniqueLoadGenID:              uuid.New().String(),
+			RudderStoragePrefix:          misc.GetRudderObjectStoragePrefix(),
+			LoadFileType:                 "csv",
+			StagingFiles:                 stagingFileInfo,
 		}
 
 		output, err := slaveWorker.processMultiStagingFiles(ctx, &job)

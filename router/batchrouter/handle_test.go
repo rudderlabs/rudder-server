@@ -3,8 +3,11 @@ package batchrouter
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +23,8 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/jobsdb"
 	mocksJobsDB "github.com/rudderlabs/rudder-server/mocks/jobsdb"
+	"github.com/rudderlabs/rudder-server/services/rsources"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 )
 
@@ -708,3 +713,136 @@ func TestUploadDatePrefixOverridePrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestCrashRecoverRefusedConfig(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	jobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
+
+	payload, err := jsonrs.Marshal(ObjectStorageDefinition{
+		Config:        map[string]any{"bucketName": "b", "endPoint": "http://localhost:9000"},
+		Provider:      "S3",
+		DestinationID: "dest",
+	})
+	require.NoError(t, err)
+	jobsDB.EXPECT().GetJournalEntries(jobsdb.RawDataDestUploadOperation).
+		Return([]jobsdb.JournalEntryT{{OpID: 1, OpPayload: payload}})
+
+	conf := config.New()
+	conf.Set("FileManager.S3.testConfigMode", "block")
+	brt := &Handle{
+		logger:   logger.NewLogger().Child("batchrouter"),
+		destType: "S3",
+		conf:     conf,
+		jobsDB:   jobsDB,
+		fileManagerFactory: func(_ *filemanager.Settings) (filemanager.FileManager, error) {
+			return nil, fmt.Errorf("file manager must not be created for a refused config")
+		},
+	}
+
+	// No JournalDeleteEntry call is expected: the entry is kept for a later recovery.
+	brt.crashRecover()
+}
+
+func TestUploadBlockPrivateIPs(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+
+	// uploadAndUpdate uploads one job to the loopback server and returns the status written for it.
+	uploadAndUpdate := func(t *testing.T) *jobsdb.JobStatusT {
+		t.Helper()
+		requests.Store(0)
+
+		mockCtrl := gomock.NewController(t)
+		jobsDB := mocksJobsDB.NewMockJobsDB(mockCtrl)
+		jobsDB.EXPECT().JournalMarkStart(gomock.Any(), gomock.Any()).Return(int64(1), nil)
+		jobsDB.EXPECT().WithUpdateSafeTx(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, fn func(tx jobsdb.UpdateSafeTx) error) error {
+				return fn(jobsdb.EmptyUpdateSafeTx())
+			})
+		var statuses []*jobsdb.JobStatusT
+		jobsDB.EXPECT().UpdateJobStatusInTx(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ jobsdb.UpdateSafeTx, s []*jobsdb.JobStatusT) error {
+				statuses = s
+				return nil
+			})
+
+		conf := config.New()
+		brt := &Handle{
+			logger:               logger.NewLogger().Child("batchrouter"),
+			destType:             "MINIO",
+			conf:                 conf,
+			jobsDB:               jobsDB,
+			rsourcesService:      rsources.NewNoOpService(),
+			fileManagerFactory:   filemanager.New,
+			datePrefixOverride:   conf.GetReloadableStringVar("", "BatchRouter.datePrefixOverride"),
+			customDatePrefix:     conf.GetReloadableStringVar("", "BatchRouter.customDatePrefix"),
+			dateFormatProvider:   &storageDateFormatProvider{dateFormatsCache: make(map[string]string)},
+			now:                  time.Now,
+			jobsDBCommandTimeout: conf.GetReloadableDurationVar(600, time.Second, "JobsDB.BatchRouter.CommandRequestTimeout"),
+			jobdDBMaxRetries:     conf.GetReloadableIntVar(2, 1, "JobsDB.BatchRouter.MaxRetries"),
+			maxFailedCountForJob: conf.GetReloadableIntVar(128, 1, "BatchRouter.maxFailedCountForJob"),
+			retryTimeWindow:      conf.GetReloadableDurationVar(180, time.Minute, "BatchRouter.retryTimeWindow"),
+			Diagnostics:          noopDiagnostics{},
+		}
+
+		batchJobs := &BatchedJobs{
+			Jobs: []*jobsdb.JobT{{
+				JobID:        1,
+				EventPayload: []byte(`{"receivedAt": "2019-10-12T07:20:50.52Z"}`),
+				Parameters:   []byte(`{}`),
+			}},
+			Connection: &Connection{
+				Source: backendconfig.SourceT{ID: "source-1"},
+				Destination: backendconfig.DestinationT{
+					ID: "dest-1",
+					Config: map[string]any{
+						"bucketName":      "bucket",
+						"endPoint":        strings.TrimPrefix(srv.URL, "http://"),
+						"accessKeyID":     "key",
+						"secretAccessKey": "secret",
+						"useSSL":          false,
+					},
+					DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "MINIO"},
+				},
+			},
+		}
+
+		result := brt.upload("MINIO", batchJobs, false)
+		require.Error(t, result.Error)
+		brt.updateJobStatus(batchJobs, false, result.Error, false)
+		require.Len(t, statuses, 1)
+		return statuses[0]
+	}
+
+	t.Run("loopback endpoint aborts the jobs when blocked", func(t *testing.T) {
+		t.Setenv("RSERVER_FILE_MANAGER_MINIO_BLOCK_PRIVATE_IPS", "true")
+
+		status := uploadAndUpdate(t)
+		require.Equal(t, jobsdb.Aborted.State, status.JobState)
+		var resp struct {
+			Reason string `json:"reason"`
+		}
+		require.NoError(t, jsonrs.Unmarshal(status.ErrorResponse, &resp), "error response must be valid JSON: %s", status.ErrorResponse)
+		require.Contains(t, resp.Reason, privateip.ErrDenied.Error())
+		require.Zero(t, requests.Load())
+	})
+
+	t.Run("loopback endpoint is reached and retried when not blocked", func(t *testing.T) {
+		status := uploadAndUpdate(t)
+		require.Equal(t, jobsdb.Failed.State, status.JobState)
+		require.NotContains(t, string(status.ErrorResponse), privateip.ErrDenied.Error())
+		require.Positive(t, requests.Load())
+	})
+}
+
+// noopDiagnostics stands in for diagnostics.Diagnostics, which updateJobStatus uses for failed jobs once any
+// test in the package has enabled diagnostics.
+type noopDiagnostics struct{}
+
+func (noopDiagnostics) Track(string, map[string]any) {}
+func (noopDiagnostics) DisableMetrics(bool)          {}
+func (noopDiagnostics) Identify(map[string]any)      {}

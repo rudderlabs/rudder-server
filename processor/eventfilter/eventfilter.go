@@ -17,22 +17,41 @@ const (
 	hybridMode                = "hybrid"
 )
 
+// Reasons set on the filtered (status code 298) responses produced by the event filter.
+const (
+	MessageTypeNotSupportedReason  = "Message type not supported"
+	HybridModeFilterReason         = "Filtering event based on hybridModeFilter"
+	MessageEventNotSupportedReason = "Event not supported"
+)
+
+// FilteredCodeForReason maps the reason of a filtered event filter response to the status code
+// of its report row. An unrecognised reason maps to reportingtypes.FilterEventCode.
+func FilteredCodeForReason(reason string) int {
+	switch reason {
+	case MessageTypeNotSupportedReason:
+		return reportingtypes.FilteredMessageTypeCode
+	case MessageEventNotSupportedReason:
+		return reportingtypes.FilteredEventNameCode
+	case HybridModeFilterReason:
+		return reportingtypes.FilteredHybridModeCode
+	default:
+		return reportingtypes.FilterEventCode
+	}
+}
+
 var pkgLogger = logger.NewLogger().Child("eventfilter")
 
 // GetSupportedMessageTypes returns the supported message types for the given event, based on configuration.
 // If no relevant configuration is found, returns false
 func GetSupportedMessageTypes(destination *backendconfig.DestinationT) ([]string, bool) {
+	destinationTypes, filterByDestination := destinationSupportedMessageTypes(destination)
 	var supportedMessageTypes []string
 	if supportedTypes, ok := destination.DestinationDefinition.Config["supportedMessageTypes"]; ok {
 		if supportedTypeInterface, ok := supportedTypes.([]any); ok {
 			supportedTypesArr := misc.ConvertInterfaceToStringArray(supportedTypeInterface)
 			for _, supportedType := range supportedTypesArr {
-				var skip bool
-				switch supportedType {
-				case "identify":
-					skip = identifyDisabled(destination)
-				default:
-				}
+				skip := (supportedType == "identify" && identifyDisabled(destination)) ||
+					(filterByDestination && !slices.Contains(destinationTypes, supportedType))
 				if !skip {
 					supportedMessageTypes = append(supportedMessageTypes, supportedType)
 				}
@@ -40,7 +59,26 @@ func GetSupportedMessageTypes(destination *backendconfig.DestinationT) ([]string
 			return supportedMessageTypes, true
 		}
 	}
-	return nil, false
+	// No definition-level list (e.g. HTTP v2): the destination's own list is the filter.
+	return destinationTypes, filterByDestination
+}
+
+// destinationSupportedMessageTypes returns the message types configured on the destination itself.
+// A valid empty array supports no message types; missing or malformed values do not impose a filter.
+func destinationSupportedMessageTypes(destination *backendconfig.DestinationT) ([]string, bool) {
+	configured, ok := destination.Config["supportedMessageTypes"].([]any)
+	if !ok {
+		return nil, false
+	}
+	messageTypes := make([]string, 0, len(configured))
+	for _, v := range configured {
+		messageType, ok := v.(string)
+		if !ok {
+			return nil, false
+		}
+		messageTypes = append(messageTypes, messageType)
+	}
+	return messageTypes, true
 }
 
 func identifyDisabled(destination *backendconfig.DestinationT) bool {
@@ -145,7 +183,7 @@ func AllowEventToDestTransformation(transformerEvent *types.TransformerEvent, su
 		return false, &types.TransformerResponse{
 			Output: transformerEvent.Message, StatusCode: reportingtypes.FilterEventCode,
 			Metadata: transformerEvent.Metadata,
-			Error:    "Message type not supported",
+			Error:    MessageTypeNotSupportedReason,
 		}
 	}
 	// MessageType filtering -- ENDS
@@ -169,7 +207,7 @@ func AllowEventToDestTransformation(transformerEvent *types.TransformerEvent, su
 		return allow, &types.TransformerResponse{
 			Output: transformerEvent.Message, StatusCode: reportingtypes.FilterEventCode,
 			Metadata: transformerEvent.Metadata,
-			Error:    "Filtering event based on hybridModeFilter",
+			Error:    HybridModeFilterReason,
 		}
 	}
 	// hybridModeCloudEventsFilter.srcType.[eventProperty] filtering -- ENDS

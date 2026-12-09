@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -49,6 +50,8 @@ const (
 	CLICKHOUSE        = "CLICKHOUSE"
 	MSSQL             = "MSSQL"
 	AzureSynapse      = "AZURE_SYNAPSE"
+	MicrosoftFabric   = "MICROSOFT_FABRIC"
+	MAXCOMPUTE        = "MAXCOMPUTE"
 	DELTALAKE         = "DELTALAKE"
 	S3Datalake        = "S3_DATALAKE"
 	GCSDatalake       = "GCS_DATALAKE"
@@ -112,6 +115,8 @@ const (
 	GCS                = "GCS"
 	MINIO              = "MINIO"
 	DigitalOceanSpaces = "DIGITAL_OCEAN_SPACES"
+	OneLake            = "ONELAKE"
+	AlibabaOSS         = "ALIBABA_OSS"
 )
 
 // Cloud providers
@@ -128,7 +133,7 @@ var (
 	TimeWindowDestinations = []string{S3Datalake, GCSDatalake, AzureDatalake}
 	awsCredsExpiryInS      config.ValueLoader[int64]
 
-	WarehouseDestinations     = []string{RS, BQ, SNOWFLAKE, POSTGRES, CLICKHOUSE, MSSQL, AzureSynapse, S3Datalake, GCSDatalake, AzureDatalake, DELTALAKE}
+	WarehouseDestinations     = []string{RS, BQ, SNOWFLAKE, POSTGRES, CLICKHOUSE, MSSQL, AzureSynapse, MicrosoftFabric, MAXCOMPUTE, S3Datalake, GCSDatalake, AzureDatalake, DELTALAKE}
 	StreamDestinations        = []string{SnowpipeStreaming, BQStreamAllEvents}
 	IdentityEnabledWarehouses = []string{SNOWFLAKE, BQ}
 	S3PathStyleRegex          = regexp.MustCompile(`https?://s3([.-](?P<region>[^.]+))?.amazonaws\.com/(?P<bucket>[^/]+)/(?P<keyname>.*)`)
@@ -145,17 +150,19 @@ func pseudoWarehouseDestinations() map[string]struct{} {
 }
 
 var WHDestNameMap = map[string]string{
-	BQ:            "bigquery",
-	RS:            "redshift",
-	MSSQL:         "mssql",
-	POSTGRES:      "postgres",
-	SNOWFLAKE:     "snowflake",
-	CLICKHOUSE:    "clickhouse",
-	DELTALAKE:     "deltalake",
-	S3Datalake:    "s3_datalake",
-	GCSDatalake:   "gcs_datalake",
-	AzureDatalake: "azure_datalake",
-	AzureSynapse:  "azure_synapse",
+	BQ:              "bigquery",
+	RS:              "redshift",
+	MSSQL:           "mssql",
+	POSTGRES:        "postgres",
+	SNOWFLAKE:       "snowflake",
+	CLICKHOUSE:      "clickhouse",
+	DELTALAKE:       "deltalake",
+	S3Datalake:      "s3_datalake",
+	GCSDatalake:     "gcs_datalake",
+	AzureDatalake:   "azure_datalake",
+	AzureSynapse:    "azure_synapse",
+	MicrosoftFabric: "microsoft_fabric",
+	MAXCOMPUTE:      "maxcompute",
 }
 
 var ObjectStorageMap = map[string]string{
@@ -164,6 +171,7 @@ var ObjectStorageMap = map[string]string{
 	BQ:            GCS,
 	GCSDatalake:   GCS,
 	AzureDatalake: AzureBlob,
+	MAXCOMPUTE:    AlibabaOSS,
 }
 
 var SnowflakeStorageMap = map[string]string{
@@ -545,6 +553,14 @@ func SnowflakeCloudProvider(config any) string {
 
 func ObjectStorageType(destType string, config any, useRudderStorage bool) string {
 	c := config.(map[string]any)
+	// Fabric loads with COPY INTO from its own Lakehouse, so it never uses RudderStack storage.
+	if destType == MicrosoftFabric {
+		return OneLake
+	}
+	// MaxCompute loads from Alibaba OSS regardless of the RudderStack storage flag.
+	if destType == MAXCOMPUTE {
+		return AlibabaOSS
+	}
 	if useRudderStorage {
 		return S3
 	}
@@ -595,16 +611,8 @@ func GetWarehouseIdentifier(destType, sourceID, destinationID string) string {
 	return destType + ":" + sourceID + ":" + destinationID
 }
 
-func DoubleQuoteAndJoinByComma(elems []string) string {
-	var quotedSlice []string
-	for _, elem := range elems {
-		quotedSlice = append(quotedSlice, fmt.Sprintf("%q", elem))
-	}
-	return strings.Join(quotedSlice, ",")
-}
-
 func GetTempFileExtension(destType string) string {
-	if destType == BQ {
+	if destType == BQ || destType == MAXCOMPUTE {
 		return "json.gz"
 	}
 	return "csv.gz"
@@ -784,7 +792,11 @@ func WriteSSLKeys(destination backendconfig.DestinationT) WriteSSLKeyError {
 	clientKey := FormatPemContent(clientKeyConfig.(string))
 	clientCert := FormatPemContent(clientCertConfig.(string))
 	serverCert := FormatPemContent(serverCAConfig.(string))
-	sslDirPath := fmt.Sprintf("%s/dest-ssls/%s", directoryName, destination.ID)
+	sslRootDir := filepath.Join(directoryName, "dest-ssls")
+	sslDirPath := filepath.Join(sslRootDir, destination.ID)
+	if sslDirPath != sslRootDir && !strings.HasPrefix(sslDirPath, sslRootDir+string(os.PathSeparator)) {
+		return WriteSSLKeyError{fmt.Sprintf("Error extracting ssl information; invalid destination ID %s", destination.ID), "invalid_destination_id"}
+	}
 	if err = os.MkdirAll(sslDirPath, 0o700); err != nil {
 		return WriteSSLKeyError{fmt.Sprintf("Error creating SSL root directory for destination %s %v", destination.ID, err), "dest_ssl_create_err"}
 	}
@@ -831,11 +843,11 @@ func GetSSLKeyDirPath(destinationID string) (whSSLRootDir string) {
 
 func GetLoadFileType(destType string) string {
 	switch destType {
-	case BQ:
+	case BQ, MAXCOMPUTE:
 		return LoadFileTypeJson
 	case RS:
 		return LoadFileTypeCsv
-	case S3Datalake, GCSDatalake, AzureDatalake:
+	case S3Datalake, GCSDatalake, AzureDatalake, MicrosoftFabric:
 		return LoadFileTypeParquet
 	case DELTALAKE:
 		if config.GetBoolVar(false, "Warehouse.deltalake.useParquetLoadFiles") {

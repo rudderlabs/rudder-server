@@ -26,25 +26,19 @@ import (
 )
 
 type srcHydrationMessage struct {
-	partition                     string
-	subJobs                       subJob
-	archivalJobs                  []*jobsdb.JobT
-	eventSchemaJobsBySourceId     map[SourceIDT][]*jobsdb.JobT
-	connectionDetailsMap          map[string]*reportingtypes.ConnectionDetails
-	statusDetailsMap              map[string]map[string]*reportingtypes.StatusDetail
-	enricherStatusDetailsMap      map[string]map[string]*reportingtypes.StatusDetail
-	botManagementStatusDetailsMap map[string]map[string]*reportingtypes.StatusDetail
-	eventBlockingStatusDetailsMap map[string]map[string]*reportingtypes.StatusDetail
-	destFilterStatusDetailMap     map[string]map[string]*reportingtypes.StatusDetail
-	reportMetrics                 []*reportingtypes.PUReportedMetric
-	totalEvents                   int
-	groupedEventsBySourceId       map[SourceIDT][]types.TransformerEvent
-	eventsByMessageID             map[string]types.SingularEventWithReceivedAt
-	jobIDToSpecificDestMapOnly    map[int64]string
-	statusList                    []*jobsdb.JobStatusT
-	jobList                       []*jobsdb.JobT
-	sourceDupStats                map[dupStatKey]int
-	dedupKeys                     map[string]struct{}
+	partition                  string
+	subJobs                    subJob
+	archivalJobs               []*jobsdb.JobT
+	eventSchemaJobsBySourceId  map[SourceIDT][]*jobsdb.JobT
+	reportMetrics              []*reportingtypes.PUReportedMetric
+	totalEvents                int
+	groupedEventsBySourceId    map[SourceIDT][]types.TransformerEvent
+	eventsByMessageID          map[string]types.SingularEventWithReceivedAt
+	jobIDToSpecificDestMapOnly map[int64]string
+	statusList                 []*jobsdb.JobStatusT
+	nonDroppedJobs             []*jobsdb.JobT
+	sourceDupStats             map[dupStatKey]int
+	dedupKeys                  map[string]struct{}
 }
 
 func (proc *Handle) srcHydrationStage(partition string, message *srcHydrationMessage) (*preTransformationMessage, error) {
@@ -159,26 +153,20 @@ func (proc *Handle) srcHydrationStage(partition string, message *srcHydrationMes
 	}
 
 	return &preTransformationMessage{
-		partition:                     message.partition,
-		subJobs:                       message.subJobs,
-		archivalJobs:                  message.archivalJobs,
-		eventSchemaJobsBySourceId:     message.eventSchemaJobsBySourceId,
-		connectionDetailsMap:          message.connectionDetailsMap,
-		statusDetailsMap:              message.statusDetailsMap,
-		enricherStatusDetailsMap:      message.enricherStatusDetailsMap,
-		botManagementStatusDetailsMap: message.botManagementStatusDetailsMap,
-		eventBlockingStatusDetailsMap: message.eventBlockingStatusDetailsMap,
-		destFilterStatusDetailMap:     message.destFilterStatusDetailMap,
-		reportMetrics:                 message.reportMetrics,
-		totalEvents:                   message.totalEvents,
-		groupedEventsBySourceId:       message.groupedEventsBySourceId,
-		eventsByMessageID:             message.eventsByMessageID,
-		jobIDToSpecificDestMapOnly:    message.jobIDToSpecificDestMapOnly,
-		statusList:                    message.statusList,
-		jobList:                       message.jobList,
-		sourceDupStats:                message.sourceDupStats,
-		dedupKeys:                     message.dedupKeys,
-		srcHydrationEnabledMap:        srcHydrationEnabledMap,
+		partition:                  message.partition,
+		subJobs:                    message.subJobs,
+		archivalJobs:               message.archivalJobs,
+		eventSchemaJobsBySourceId:  message.eventSchemaJobsBySourceId,
+		reportMetrics:              message.reportMetrics,
+		totalEvents:                message.totalEvents,
+		groupedEventsBySourceId:    message.groupedEventsBySourceId,
+		eventsByMessageID:          message.eventsByMessageID,
+		jobIDToSpecificDestMapOnly: message.jobIDToSpecificDestMapOnly,
+		statusList:                 message.statusList,
+		nonDroppedJobs:             message.nonDroppedJobs,
+		sourceDupStats:             message.sourceDupStats,
+		dedupKeys:                  message.dedupKeys,
+		srcHydrationEnabledMap:     srcHydrationEnabledMap,
 	}, nil
 }
 
@@ -228,12 +216,10 @@ func (proc *Handle) getHydrationFailedReports(source *backendconfig.SourceT, job
 		if _, ok := metricsMap[eventName][eventType]; !ok {
 			sampleEvent, _ := jsonrs.Marshal(job.Message)
 			metricsMap[eventName][eventType] = &reportingtypes.PUReportedMetric{
-				ConnectionDetails: reportingtypes.ConnectionDetails{
-					SourceID:           source.ID,
-					SourceDefinitionID: source.SourceDefinition.ID,
-					SourceCategory:     source.SourceDefinition.Category,
-				},
-				PUDetails: *reportingtypes.CreatePUDetails(reportingtypes.DESTINATION_FILTER, reportingtypes.SOURCE_HYDRATION, false, false),
+				SourceID:           source.ID,
+				SourceDefinitionID: source.SourceDefinition.ID,
+				SourceCategory:     source.SourceDefinition.Category,
+				PUDetails:          *reportingtypes.CreatePUDetails(reportingtypes.SOURCE_HYDRATION, false, false),
 				StatusDetail: &reportingtypes.StatusDetail{
 					Status:         jobsdb.Aborted.State,
 					Count:          1,

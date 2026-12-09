@@ -69,10 +69,12 @@ type reloadableConfig struct {
 	pickupFlushInterval               config.ValueLoader[time.Duration]
 	maxDSQuerySize                    config.ValueLoader[int]
 	transformerProxy                  config.ValueLoader[bool]
+	disableEventDeliveryUploadMasking config.ValueLoader[bool]
+	enableReportingSampleEventMasking config.ValueLoader[bool]
 	skipRtAbortAlertForTransformation config.ValueLoader[bool] // represents if event delivery(via transformerProxy) should be alerted via router-aborted-count alert def
 	skipRtAbortAlertForDelivery       config.ValueLoader[bool] // represents if transformation(router or batch) should be alerted via router-aborted-count alert def
 	oauthV2ExpirationTimeDiff         config.ValueLoader[time.Duration]
-	enableDynamicBufferSizeCalculator config.ValueLoader[bool]    // whether to use the dynamic worker buffer size calculator or not
 	dynamicBufferSizeScalingFactor    config.ValueLoader[float64] // scaling factor to scale up the buffer size in the dynamic calculator
 	dynamicBufferSizeMinimum          config.ValueLoader[int]     // minimum buffer size in the dynamic calculator
+	dynamicBufferSizeLowThroughput    config.ValueLoader[int]     // buffer size in the dynamic calculator while throughput is less than 1 job per second
 }

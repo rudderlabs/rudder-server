@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	stsv2 "github.com/aws/aws-sdk-go-v2/service/sts"
 	dbsql "github.com/databricks/databricks-sql-go"
@@ -37,6 +39,7 @@ import (
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	warehouseclient "github.com/rudderlabs/rudder-server/warehouse/client"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/deltalake"
+	"github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	whth "github.com/rudderlabs/rudder-server/warehouse/integrations/testhelper"
 	mockuploader "github.com/rudderlabs/rudder-server/warehouse/internal/mocks/utils"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
@@ -101,6 +104,165 @@ func mintTemporaryS3Credentials(t *testing.T, accessKeyID, accessKey string) (id
 	})
 	require.NoError(t, err)
 	return *output.Credentials.AccessKeyId, *output.Credentials.SecretAccessKey, *output.Credentials.SessionToken
+}
+
+func TestFetchSchemaValidationTableLimit(t *testing.T) {
+	const namespace = "test_namespace"
+	tableNames := []string{"table_1", "table_2", "table_3", "table_4"}
+
+	testCases := []struct {
+		name                string
+		validationMaxTables int
+		fetchSchema         func(context.Context, *deltalake.Deltalake) (model.Schema, error)
+		describedTableCount int
+	}{
+		{
+			name:                "validation caps described tables",
+			validationMaxTables: 2,
+			fetchSchema: func(ctx context.Context, d *deltalake.Deltalake) (model.Schema, error) {
+				return nil, d.TestFetchSchema(ctx)
+			},
+			describedTableCount: 2,
+		},
+		{
+			name:                "production fetch remains uncapped",
+			validationMaxTables: 2,
+			fetchSchema: func(ctx context.Context, d *deltalake.Deltalake) (model.Schema, error) {
+				return d.FetchSchema(ctx)
+			},
+			describedTableCount: len(tableNames),
+		},
+		{
+			name:                "zero validation cap describes all tables",
+			validationMaxTables: 0,
+			fetchSchema: func(ctx context.Context, d *deltalake.Deltalake) (model.Schema, error) {
+				return nil, d.TestFetchSchema(ctx)
+			},
+			describedTableCount: len(tableNames),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+
+			conf := config.New()
+			conf.Set("Warehouse.deltalake.validationMaxTables", tc.validationMaxTables)
+			d := deltalake.New(conf, logger.NOP, stats.NOP)
+			d.DB = sqlquerywrapper.New(db)
+			d.Namespace = namespace
+
+			mock.ExpectQuery(regexp.QuoteMeta("SHOW SCHEMAS LIKE '" + namespace + "';")).
+				WillReturnRows(sqlmock.NewRows([]string{"databaseName"}))
+			mock.ExpectExec(regexp.QuoteMeta("CREATE SCHEMA IF NOT EXISTS `" + namespace + "`;")).
+				WillReturnResult(sqlmock.NewResult(0, 0))
+
+			tableRows := sqlmock.NewRows([]string{"database", "tableName", "isTemporary"})
+			for _, tableName := range tableNames {
+				tableRows.AddRow(namespace, tableName, false)
+			}
+			mock.ExpectQuery(regexp.QuoteMeta("SHOW tables FROM `" + namespace + "` LIKE '^(?!rudder_staging_.*$).*';")).
+				WillReturnRows(tableRows)
+
+			for _, tableName := range tableNames[:tc.describedTableCount] {
+				mock.ExpectQuery(regexp.QuoteMeta("DESCRIBE QUERY TABLE `" + namespace + "`.`" + tableName + "`;")).
+					WillReturnRows(sqlmock.NewRows([]string{"col_name", "data_type"}).AddRow("id", "STRING"))
+			}
+
+			schema, err := tc.fetchSchema(context.Background(), d)
+			require.NoError(t, err)
+			if tc.name == "production fetch remains uncapped" {
+				require.Len(t, schema, len(tableNames))
+				for _, tableName := range tableNames {
+					require.Equal(t, model.TableSchema{"id": "string"}, schema[tableName])
+				}
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func expectDescribe(mock sqlmock.Sqlmock, namespace, tableName string, columns [][2]string) {
+	rows := sqlmock.NewRows([]string{"col_name", "data_type"})
+	for _, col := range columns {
+		rows.AddRow(col[0], col[1])
+	}
+	mock.ExpectQuery(regexp.QuoteMeta("DESCRIBE QUERY TABLE `" + namespace + "`.`" + tableName + "`;")).WillReturnRows(rows)
+}
+
+func TestFetchSchemaCaseInsensitiveColumns(t *testing.T) {
+	const namespace, tableName = "test_namespace", "events"
+	for _, tc := range []struct {
+		name    string
+		columns [][2]string
+		want    model.TableSchema
+	}{
+		{
+			name:    "uppercase columns are lowercased and event_date is excluded",
+			columns: [][2]string{{"CONTEXT_CAMPAIGN_NAME", "STRING"}, {"EVENT_DATE", "DATE"}},
+			want:    model.TableSchema{"context_campaign_name": "string"},
+		},
+		{
+			name:    "unmapped types are omitted",
+			columns: [][2]string{{"CONTEXT_COST", "decimal(38,0)"}},
+			want:    model.TableSchema{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			d := deltalake.New(config.New(), logger.NOP, stats.NOP)
+			d.DB = sqlquerywrapper.New(db)
+			d.Namespace = namespace
+			mock.ExpectQuery(regexp.QuoteMeta("SHOW SCHEMAS LIKE '" + namespace + "';")).
+				WillReturnRows(sqlmock.NewRows([]string{"databaseName"}).AddRow(namespace))
+			mock.ExpectQuery(regexp.QuoteMeta("SHOW tables FROM `" + namespace + "` LIKE '^(?!rudder_staging_.*$).*';")).
+				WillReturnRows(sqlmock.NewRows([]string{"database", "tableName", "isTemporary"}).AddRow(namespace, tableName, false))
+			expectDescribe(mock, namespace, tableName, tc.columns)
+
+			schema, err := d.FetchSchema(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, schema[tableName])
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestAddColumnsCaseInsensitive(t *testing.T) {
+	const namespace, tableName = "test_namespace", "events"
+	for _, tc := range []struct {
+		name       string
+		columns    [][2]string
+		requested  []whutils.ColumnInfo
+		alterQuery string
+	}{
+		{
+			name:      "uppercase unmapped type prevents duplicate ALTER",
+			columns:   [][2]string{{"CONTEXT_DEVICE_ATT_TRACKING_STATUS", "decimal(38,0)"}},
+			requested: []whutils.ColumnInfo{{Name: "context_device_att_tracking_status", Type: "int"}},
+		},
+		{
+			name:       "case-only match is skipped and new column added",
+			columns:    [][2]string{{"CONTEXT_CAMPAIGN_NAME", "STRING"}},
+			requested:  []whutils.ColumnInfo{{Name: "context_campaign_name", Type: "string"}, {Name: "new_column", Type: "int"}},
+			alterQuery: `ALTER TABLE\s+` + regexp.QuoteMeta("`test_namespace`.`events`") + `\s+ADD COLUMNS\( ` + regexp.QuoteMeta("`new_column` BIGINT") + `\);`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			d := deltalake.New(config.New(), logger.NOP, stats.NOP)
+			d.DB = sqlquerywrapper.New(db)
+			d.Namespace = namespace
+			expectDescribe(mock, namespace, tableName, tc.columns)
+			if tc.alterQuery != "" {
+				mock.ExpectExec(tc.alterQuery).WillReturnResult(sqlmock.NewResult(0, 0))
+			}
+			require.NoError(t, d.AddColumns(context.Background(), tableName, tc.requested))
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestIntegration(t *testing.T) {
@@ -1142,6 +1304,91 @@ func TestIntegration(t *testing.T) {
 			)
 			require.Equal(t, records, whth.DiscardTestRecords())
 		})
+		t.Run("line breaks in quoted values", func(t *testing.T) {
+			// Databricks auto-detects the CSV line separator from the start of the file
+			// unless lineSep is set. A quoted \r\n or \r in the first row must not be
+			// picked as the separator: rows would merge, and the last column (uuid_ts)
+			// would hold the next row's first column. Rows 2-7 cover the other values
+			// encoding/csv quotes.
+			lineBreaksSchema := model.TableSchema{
+				"id":          "string",
+				"received_at": "datetime",
+				"test_string": "string",
+				"uuid_ts":     "datetime",
+			}
+			restRecords := [][]string{
+				{"2", "2026-10-01T08:04:00Z", "mailbox full", "2026-10-01T08:12:01Z"},
+				{"3", "2026-10-01T08:05:00Z", "line one\nline two", "2026-10-01T08:12:01Z"},
+				{"4", "2026-10-01T08:06:00Z", `reply "quota exceeded"`, "2026-10-01T08:12:01Z"},
+				{"5", "2026-10-01T08:07:00Z", "a,b,c", "2026-10-01T08:12:01Z"},
+				{"6", "2026-10-01T08:08:00Z", " leading space", "2026-10-01T08:12:01Z"},
+				{"7", "2026-10-01T08:09:00Z", "mixed, \"quoted\"\r\ncrlf\rcr\nlf", "2026-10-01T08:12:01Z"},
+			}
+
+			testCases := []struct {
+				name           string
+				loadFilePath   string
+				tableName      string
+				firstRowString string
+			}{
+				{
+					name:           "crlf in first row",
+					loadFilePath:   "../testdata/crlf.csv.gz",
+					tableName:      "crlf_test_table",
+					firstRowString: "550-5.1.1 The email account does not exist.\r\n550 5.1.1 Please try again",
+				},
+				{
+					name:           "cr in first row",
+					loadFilePath:   "../testdata/cr.csv.gz",
+					tableName:      "cr_test_table",
+					firstRowString: "550-5.1.1 The email account does not exist.\r550 5.1.1 Please try again",
+				},
+			}
+			for _, tc := range testCases {
+				t.Run(tc.name, func(t *testing.T) {
+					uploadOutput := whth.UploadLoadFile(t, fm, tc.loadFilePath, tc.tableName)
+
+					loadFiles := []whutils.LoadFile{{Location: uploadOutput.Location}}
+					mockUploader := newMockUploader(t, loadFiles, tc.tableName, lineBreaksSchema, lineBreaksSchema, whutils.LoadFileTypeCsv, false, false)
+
+					d := deltalake.New(config.New(), logger.NOP, stats.NOP)
+					err := d.Setup(ctx, warehouse, mockUploader)
+					require.NoError(t, err)
+
+					err = d.CreateSchema(ctx)
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						dropSchema(t, d.DB.DB, namespace)
+					})
+
+					err = d.CreateTable(ctx, tc.tableName, lineBreaksSchema)
+					require.NoError(t, err)
+
+					loadTableStat, err := d.LoadTable(ctx, tc.tableName)
+					require.NoError(t, err)
+
+					records := whth.RetrieveRecordsFromWarehouse(t, d.DB.DB,
+						fmt.Sprintf(
+							`SELECT
+								id,
+								received_at,
+								test_string,
+								uuid_ts
+							FROM %s.%s
+							ORDER BY id;`,
+							namespace,
+							tc.tableName,
+						),
+					)
+					expected := append([][]string{
+						{"1", "2026-10-01T08:03:00Z", tc.firstRowString, "2026-10-01T08:12:01Z"},
+					}, restRecords...)
+					require.Equal(t, expected, records)
+					require.Equal(t, int64(len(expected)), loadTableStat.RowsInserted)
+					require.Equal(t, int64(0), loadTableStat.RowsUpdated)
+				})
+			}
+		})
 		t.Run("parquet", func(t *testing.T) {
 			tableName := "parquet_test_table"
 
@@ -1340,6 +1587,39 @@ func TestIntegration(t *testing.T) {
 			require.Equal(t, loadTableStat.RowsInserted, int64(14))
 			require.Equal(t, loadTableStat.RowsUpdated, int64(0))
 		})
+
+		t.Run("prevents SQL injection via malicious identifiers", func(t *testing.T) {
+			// Databricks/Delta rejects most special characters in identifiers
+			// (space, ; ( ) = , tab, newline) regardless of quoting, so the only
+			// backtick-quoting breakout character we can exercise in this live test
+			// is on columns, where the backtick must be doubled.
+			maliciousTable := "evil_table_drop_table"
+			maliciousColumn := "evil_col`drop_table"
+			addedColumn := "added_col`drop_table"
+			maliciousSchema := model.TableSchema{"id": "string", maliciousColumn: "string"}
+
+			// newMockUploader dereferences loadFiles[0], so pass a non-empty slice.
+			dummyLoadFiles := []whutils.LoadFile{{Location: "dummy.parquet"}}
+			d := deltalake.New(config.New(), logger.NOP, stats.NOP)
+			require.NoError(t, d.Setup(ctx, warehouse, newMockUploader(t, dummyLoadFiles, maliciousTable, maliciousSchema, maliciousSchema, whutils.LoadFileTypeParquet, false, false)))
+
+			require.NoError(t, d.CreateSchema(ctx))
+			require.NoError(t, d.CreateTable(ctx, maliciousTable, maliciousSchema))
+			require.NoError(t, d.AddColumns(ctx, maliciousTable, []whutils.ColumnInfo{{Name: addedColumn, Type: "string"}}))
+
+			// FetchSchema round-trips the actual stored identifiers - a dialect-agnostic
+			// way to confirm the malicious names were created verbatim (quoted, not injected).
+			schema, err := d.FetchSchema(ctx)
+			require.NoError(t, err)
+			require.Contains(t, schema, maliciousTable, "malicious table must be created verbatim")
+			require.Contains(t, schema[maliciousTable], maliciousColumn)
+			require.Contains(t, schema[maliciousTable], addedColumn)
+
+			require.NoError(t, d.DropTable(ctx, maliciousTable))
+			schema, err = d.FetchSchema(ctx)
+			require.NoError(t, err)
+			require.NotContains(t, schema, maliciousTable, "malicious table should have been dropped")
+		})
 	})
 
 	t.Run("Fetch Schema", func(t *testing.T) {
@@ -1497,6 +1777,7 @@ func TestIntegration(t *testing.T) {
 		columns := map[string]string{
 			"col1": "int",
 			"col2": "string",
+			"COL4": "string", // created outside Rudder in uppercase; Deltalake matches column names case-insensitively
 		}
 
 		err = d.CreateTable(ctx, tableName, columns)
@@ -1511,6 +1792,10 @@ func TestIntegration(t *testing.T) {
 				Name: "col3",
 				Type: "int",
 			},
+			{
+				Name: "col4",
+				Type: "string",
+			},
 		}
 
 		require.NoError(t, d.AddColumns(ctx, tableName, columnsToAdd))
@@ -1523,6 +1808,7 @@ func TestIntegration(t *testing.T) {
 			"col1": "int",
 			"col2": "string",
 			"col3": "int",
+			"col4": "string",
 		}, schema[tableName])
 	})
 }

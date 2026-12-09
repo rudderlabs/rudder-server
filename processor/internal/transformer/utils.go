@@ -20,12 +20,16 @@ import (
 const (
 	StatusCPDown                 = 809
 	StatusColdStartWindowFailure = 819
-	StatusMirrorFiltered         = 297
 	TransformerRequestFailure    = 909
 	TransformerRequestTimeout    = 919
 )
 
 var ErrColdStart = errors.New("cold start error")
+
+// ErrMisdirected means a pyt pod refused the request with 421 Misdirected Request because it isn't the pod the request
+// was meant for: the client reached it through a stale address. It maps to [StatusColdStartWindowFailure] like
+// [ErrColdStart], since both mean the right pod isn't reachable yet.
+var ErrMisdirected = errors.New("misdirected request")
 
 func IsJobTerminated(status int) bool {
 	if status == http.StatusTooManyRequests || status == http.StatusRequestTimeout {
@@ -73,45 +77,6 @@ func TrackLongRunningTransformation(ctx context.Context, stage string, timeout t
 	}
 }
 
-// PythonTransformConfig holds version-based filtering config for Python transformations.
-type PythonTransformConfig struct {
-	Enabled    bool
-	VersionIDs map[string]struct{}
-}
-
-// LoadPythonTransformConfig reads python transform version filtering from config.
-func LoadPythonTransformConfig(conf *config.Config) PythonTransformConfig {
-	ptc := PythonTransformConfig{
-		Enabled: conf.GetBoolVar(false, "PYTHON_TRANSFORM_VERSION_IDS_ENABLE"),
-	}
-
-	if !ptc.Enabled {
-		return ptc
-	}
-
-	str := conf.GetStringVar("", "PYTHON_TRANSFORM_VERSION_IDS")
-	if str == "" {
-		return ptc
-	}
-
-	ids := strings.Split(str, ",")
-	ptc.VersionIDs = make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		ptc.VersionIDs[id] = struct{}{}
-	}
-
-	return ptc
-}
-
-// IsVersionAllowed returns true if version filtering is disabled or the versionID is in the allowlist.
-func (c PythonTransformConfig) IsVersionAllowed(versionID string) bool {
-	if !c.Enabled {
-		return true
-	}
-	_, ok := c.VersionIDs[versionID]
-	return ok
-}
-
 // GetTransformationInfo extracts language, versionID, and transformationID from the first event's first transformation.
 func GetTransformationInfo(events []types.TransformerEvent) (language, versionID, transformationID string) {
 	language = "javascript"
@@ -130,6 +95,13 @@ func GetTransformationInfo(events []types.TransformerEvent) (language, versionID
 		language = t.Language
 	}
 	return language, versionID, transformationID
+}
+
+// IsPythonLanguage reports whether a transformation language is one of the Python variants
+// (python, pythonfaas, pythonwithlibs, ...). The match is case-sensitive: the config backend
+// only ever emits lowercase language values.
+func IsPythonLanguage(language string) bool {
+	return strings.HasPrefix(language, "python")
 }
 
 // GetEndpointFromURL is a helper function to extract hostname from URL

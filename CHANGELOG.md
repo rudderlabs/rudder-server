@@ -1,5 +1,576 @@
 # Changelog
 
+## [1.95.0](https://github.com/rudderlabs/rudder-server/compare/v1.94.4...v1.95.0) (2026-12-07)
+
+
+### Features
+
+* **batchrouter:** async workers for async destinations ([#7595](https://github.com/rudderlabs/rudder-server/issues/7595)) ([6194d76](https://github.com/rudderlabs/rudder-server/commit/6194d76adbdb29ae4f4c133804d4e82e0dc0ac88))
+* **destination:** add workload identity federation to google pubsub ([#7657](https://github.com/rudderlabs/rudder-server/issues/7657)) ([4790fb8](https://github.com/rudderlabs/rudder-server/commit/4790fb8fa5958648fd081451f994d5ed09d5440c))
+* optional compression for schema forwarder pulsar messages ([#7671](https://github.com/rudderlabs/rudder-server/issues/7671)) ([28b44ae](https://github.com/rudderlabs/rudder-server/commit/28b44ae16a637decbe5bdedb5550c29c515e1081))
+
+
+### Bug Fixes
+
+* **batchrouter:** bound snowpipe streaming info log volume ([#7627](https://github.com/rudderlabs/rudder-server/issues/7627)) ([cb3bff2](https://github.com/rudderlabs/rudder-server/commit/cb3bff2e87b2449e16c8cc839d185bdf2e469dc5))
+* **batchrouter:** bound snowpipe streaming info log volume ([#7627](https://github.com/rudderlabs/rudder-server/issues/7627)) ([7d88e72](https://github.com/rudderlabs/rudder-server/commit/7d88e72876bec84344367eae6a916ba792edfd6f))
+* **batchrouter:** post snowpipe bulk status ([#7628](https://github.com/rudderlabs/rudder-server/issues/7628)) ([cb3bff2](https://github.com/rudderlabs/rudder-server/commit/cb3bff2e87b2449e16c8cc839d185bdf2e469dc5))
+* **batchrouter:** post snowpipe bulk status ([#7628](https://github.com/rudderlabs/rudder-server/issues/7628)) ([1d37279](https://github.com/rudderlabs/rudder-server/commit/1d372795bf64148f3a54be3ec4a740107c98e77e))
+* bqstream token requests ignore the private IP block ([#7667](https://github.com/rudderlabs/rudder-server/issues/7667)) ([486f061](https://github.com/rudderlabs/rudder-server/commit/486f0611245822b67fd9199486bda58b87005adf))
+* **core:** correct readme claims and compose example ([#7656](https://github.com/rudderlabs/rudder-server/issues/7656)) ([816df19](https://github.com/rudderlabs/rudder-server/commit/816df1996b6802149de5702fa14a3a1fb5dffdf0))
+* destination configs can set test-only client settings ([#7682](https://github.com/rudderlabs/rudder-server/issues/7682)) ([94b7e9c](https://github.com/rudderlabs/rudder-server/commit/94b7e9cd0ec649b7376a41e0f51513268a19bf82))
+* kafka and sftp destinations ignore blockPrivateIPs ([#7681](https://github.com/rudderlabs/rudder-server/issues/7681)) ([86bbe9d](https://github.com/rudderlabs/rudder-server/commit/86bbe9dffc45019dce21ae20dc21ad2d95296d46))
+* kafka destinations open ssh tunnels without an opt-in ([#7678](https://github.com/rudderlabs/rudder-server/issues/7678)) ([8f74926](https://github.com/rudderlabs/rudder-server/commit/8f7492679c96977d32fc3284549f384e15cce830))
+* limit builds workflow OIDC permission to the ECR jobs ([#7675](https://github.com/rudderlabs/rudder-server/issues/7675)) ([ce85351](https://github.com/rudderlabs/rudder-server/commit/ce853519cbcb5e3a0403b2a52219eccb4b78cd94))
+* object storage destinations can connect to private IPs ([#7684](https://github.com/rudderlabs/rudder-server/issues/7684)) ([e70f07d](https://github.com/rudderlabs/rudder-server/commit/e70f07d639d4bbf9e7389a675af6236cef8533c8))
+* **router:** batching destinations stuck at a buffer of one job ([#7652](https://github.com/rudderlabs/rudder-server/issues/7652)) ([fb26203](https://github.com/rudderlabs/rudder-server/commit/fb262038cace7b3fd0f1bb9c473b199befcdd343))
+* streammanager clients ignore the private IP block ([#7664](https://github.com/rudderlabs/rudder-server/issues/7664)) ([2c1ced3](https://github.com/rudderlabs/rudder-server/commit/2c1ced3716ff475e364774b7110aaf90c0589a1f))
+* **warehouse:** bound parquet queue for empty cells ([#7634](https://github.com/rudderlabs/rudder-server/issues/7634)) ([0ba01aa](https://github.com/rudderlabs/rudder-server/commit/0ba01aae98f33e17c36e219ecf6dc20d0af0d1a1))
+* **warehouse:** create snowflake iceberg int columns as number(19,0) ([#7688](https://github.com/rudderlabs/rudder-server/issues/7688)) ([b0510a7](https://github.com/rudderlabs/rudder-server/commit/b0510a7225adc8a96993006cf076ef14fa56f53e))
+* **warehouse:** reject unsupported destination types in validations ([#7668](https://github.com/rudderlabs/rudder-server/issues/7668)) ([ef52030](https://github.com/rudderlabs/rudder-server/commit/ef520307a0244e34e3d96662e6fa037e3b0d2165))
+* **warehouse:** use query parameters for load files metadata ([#7669](https://github.com/rudderlabs/rudder-server/issues/7669)) ([ef52030](https://github.com/rudderlabs/rudder-server/commit/ef520307a0244e34e3d96662e6fa037e3b0d2165))
+
+
+### Miscellaneous
+
+* bump rudder-go-kit to v0.86.1 ([#7661](https://github.com/rudderlabs/rudder-server/issues/7661)) ([75caa52](https://github.com/rudderlabs/rudder-server/commit/75caa521ff9028d01bd7bbbd11360745fdaa2a8d))
+* **ci:** remove codecov.yml ([#7635](https://github.com/rudderlabs/rudder-server/issues/7635)) ([f3e6581](https://github.com/rudderlabs/rudder-server/commit/f3e65813229f323cd7f5926d41096a140c7fe040))
+* **deps:** bump actions/create-github-app-token from 3.3.0 to 3.4.0 ([#7658](https://github.com/rudderlabs/rudder-server/issues/7658)) ([aad6368](https://github.com/rudderlabs/rudder-server/commit/aad63688e214af10ac9abd3f13182d391335f0aa))
+* **deps:** bump actions/setup-go from 7.0.0 to 7.1.0 ([#7646](https://github.com/rudderlabs/rudder-server/issues/7646)) ([753c177](https://github.com/rudderlabs/rudder-server/commit/753c17798b59a4960918ea4963223b317e317943))
+* **deps:** bump amannn/action-semantic-pull-request from 6.1.1 to 6.1.3 ([#7660](https://github.com/rudderlabs/rudder-server/issues/7660)) ([31792fc](https://github.com/rudderlabs/rudder-server/commit/31792fc84b5f153e9950fa902b02a23a495c3591))
+* **deps:** bump aws-actions/amazon-ecr-login from 2.1.7 to 2.2.0 ([#7649](https://github.com/rudderlabs/rudder-server/issues/7649)) ([754b6f1](https://github.com/rudderlabs/rudder-server/commit/754b6f1e2771e4aa0b4f91eb01d1249932292977))
+* **deps:** bump docker/login-action from 4.6.0 to 4.8.0 ([#7607](https://github.com/rudderlabs/rudder-server/issues/7607)) ([82b9ca8](https://github.com/rudderlabs/rudder-server/commit/82b9ca8165ea0a3580dda8e8d1fc1790f7af5f09))
+* **deps:** bump slackapi/slack-github-action from 4.0.0 to 4.1.0 ([#7659](https://github.com/rudderlabs/rudder-server/issues/7659)) ([fd7966f](https://github.com/rudderlabs/rudder-server/commit/fd7966fe47ee276b31828b799f00f885406de98b))
+* **deps:** bump step-security/harden-runner from 2.22.2 to 2.23.0 ([#7650](https://github.com/rudderlabs/rudder-server/issues/7650)) ([b48af73](https://github.com/rudderlabs/rudder-server/commit/b48af73df1086fbd6355e642b6606fc8822cfe64))
+* **deps:** bump the frequent group across 1 directory with 5 updates ([#7643](https://github.com/rudderlabs/rudder-server/issues/7643)) ([e7b6194](https://github.com/rudderlabs/rudder-server/commit/e7b61949e219f61b429a72ee1c8452bcfaac83a8))
+* release 1.94.0 ([#7630](https://github.com/rudderlabs/rudder-server/issues/7630)) ([2adec7f](https://github.com/rudderlabs/rudder-server/commit/2adec7feef53d0ab2f81251c8e2385f4ad5b2f88))
+* release from master with release-please v5 ([#7686](https://github.com/rudderlabs/rudder-server/issues/7686)) ([91f43bc](https://github.com/rudderlabs/rudder-server/commit/91f43bcf31520314c2e79ed72f7e21f2ea0794aa))
+* **router:** enable reporting sample event masking by default ([#7639](https://github.com/rudderlabs/rudder-server/issues/7639)) ([65db8ff](https://github.com/rudderlabs/rudder-server/commit/65db8ffb4ff62bc6d9b20c7675d31e189c8a74e3))
+* **warehouse:** enable maxcompute integration tests ([#7685](https://github.com/rudderlabs/rudder-server/issues/7685)) ([7c3b5ec](https://github.com/rudderlabs/rudder-server/commit/7c3b5ecf12f3d0bb04704b531d6b61a7f122bd7c))
+
+
+### Documentation
+
+* **core:** clarify server licence and self-hosting in readme ([#7655](https://github.com/rudderlabs/rudder-server/issues/7655)) ([c4c946f](https://github.com/rudderlabs/rudder-server/commit/c4c946f79e6ac85b121429bd2441744f71d5e74e))
+
+## [1.94.4](https://github.com/rudderlabs/rudder-server/compare/v1.94.3...v1.94.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* **warehouse:** create snowflake iceberg int columns as number(19,0) ([#7688](https://github.com/rudderlabs/rudder-server/issues/7688)) ([81bc932](https://github.com/rudderlabs/rudder-server/commit/81bc932c39a7074973df3eecafeb4702b9b6f1cb))
+
+## [1.94.3](https://github.com/rudderlabs/rudder-server/compare/v1.94.2...v1.94.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* kafka destinations open ssh tunnels without an opt-in ([#7678](https://github.com/rudderlabs/rudder-server/issues/7678)) ([9bbdfad](https://github.com/rudderlabs/rudder-server/commit/9bbdfad995780f3ea78721fbf7905da11c86523c))
+
+## [1.94.2](https://github.com/rudderlabs/rudder-server/compare/v1.94.1...v1.94.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **warehouse:** reject unsupported destination types in validations ([#7668](https://github.com/rudderlabs/rudder-server/issues/7668)) ([7c93bba](https://github.com/rudderlabs/rudder-server/commit/7c93bba34ced49774ac2e8801e734799d12e49cd))
+* **warehouse:** use query parameters for load files metadata ([#7669](https://github.com/rudderlabs/rudder-server/issues/7669)) ([f236974](https://github.com/rudderlabs/rudder-server/commit/f2369746146e101196b0a163568cfa0afca34977))
+
+## [1.94.1](https://github.com/rudderlabs/rudder-server/compare/v1.94.0...v1.94.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* streammanager clients ignore the private IP block ([#7664](https://github.com/rudderlabs/rudder-server/issues/7664)) ([5c73416](https://github.com/rudderlabs/rudder-server/commit/5c73416e30eee5a2cc74a914899778789e2f8ac4))
+
+## [1.94.0](https://github.com/rudderlabs/rudder-server/compare/v1.93.0...v1.94.0) (2026-11-23)
+
+
+### Features
+
+* **batchrouter:** store async import IDs once per import ([#7622](https://github.com/rudderlabs/rudder-server/issues/7622)) ([28e2625](https://github.com/rudderlabs/rudder-server/commit/28e262579b27bf001595ef264f7a73d996f1e605))
+* collapse array indices in event schemas ([#7589](https://github.com/rudderlabs/rudder-server/issues/7589)) ([c86a63d](https://github.com/rudderlabs/rudder-server/commit/c86a63d2a0fa9af9c90bb829293e4d73305445ef))
+* **jobsdb:** persisted read cursors for skipping datasets without pending jobs ([#7553](https://github.com/rudderlabs/rudder-server/issues/7553)) ([e8fbcef](https://github.com/rudderlabs/rudder-server/commit/e8fbcefd17446aacbf0671cf4355e36f34aa1437))
+* optionally send a workload identity token on namespace config requests ([#7610](https://github.com/rudderlabs/rudder-server/issues/7610)) ([f8c6f0c](https://github.com/rudderlabs/rudder-server/commit/f8c6f0c9721462b7fe0428cb3ba63a4517465af3))
+* **router:** measure native gzip delivery compression ([#7611](https://github.com/rudderlabs/rudder-server/issues/7611)) ([a2070a0](https://github.com/rudderlabs/rudder-server/commit/a2070a095c0b93c33041aac70ca8bf47ec17fda6))
+* select SOAP or REST for Bing Ads bulk uploads with a config flag ([#7603](https://github.com/rudderlabs/rudder-server/issues/7603)) ([1c2c622](https://github.com/rudderlabs/rudder-server/commit/1c2c622f9c87afaa82f9924dbc8e5c5f5c762d3a))
+* send the dataplane identity token on the cp-router handshake (SEC-462) ([#7625](https://github.com/rudderlabs/rudder-server/issues/7625)) ([435c7cc](https://github.com/rudderlabs/rudder-server/commit/435c7cc7b54faa458a16656bce9755bc3b377540))
+* **warehouse:** make parquet page size reloadable ([#7614](https://github.com/rudderlabs/rudder-server/issues/7614)) ([468911a](https://github.com/rudderlabs/rudder-server/commit/468911ac1e1fa7bee6d21a14ab51ee147b22a2a5))
+
+
+### Bug Fixes
+
+* **batchrouter:** persist bulk upload result correlation ([#7601](https://github.com/rudderlabs/rudder-server/issues/7601)) ([6dff0cd](https://github.com/rudderlabs/rudder-server/commit/6dff0cd24893972a82e84b0771295d52a39a625b))
+* **batchrouter:** shutdown blocks on pending staging file notification to warehouse ([#7593](https://github.com/rudderlabs/rudder-server/issues/7593)) ([e3914d5](https://github.com/rudderlabs/rudder-server/commit/e3914d5e18e5e54107b69a11719c7402d4520826))
+* failed records pages get slower with depth ([#7606](https://github.com/rudderlabs/rudder-server/issues/7606)) ([c6d8801](https://github.com/rudderlabs/rudder-server/commit/c6d880157808ca2e4e81a3e8f224f53be50f32a1))
+* **jobsdb:** n_distinct test failing on postgres 17.12 ([#7604](https://github.com/rudderlabs/rudder-server/issues/7604)) ([a267b6c](https://github.com/rudderlabs/rudder-server/commit/a267b6c965f03fe61a8d35ec7bf9e8e3151f2e1d))
+* **processor:** store snowpipe streaming batch jobs in job ID order per destination ([#7619](https://github.com/rudderlabs/rudder-server/issues/7619)) ([a607ec7](https://github.com/rudderlabs/rudder-server/commit/a607ec7be36d084dc435f3bdc06d1c9b88ea5159))
+* rsources startup blocked by table locks when columns already exist ([#7605](https://github.com/rudderlabs/rudder-server/issues/7605)) ([28dd424](https://github.com/rudderlabs/rudder-server/commit/28dd42431efca674718250e87c864fd8db2b0c72))
+* **warehouse:** scope retries triggers and pending counts ([#7569](https://github.com/rudderlabs/rudder-server/issues/7569)) ([4650408](https://github.com/rudderlabs/rudder-server/commit/46504088bef2f70bf0d650e8202c0f7c54f33f11))
+
+
+### Miscellaneous
+
+* **batchrouter:** extract reusable async destination steps ([#7594](https://github.com/rudderlabs/rudder-server/issues/7594)) ([5e9e003](https://github.com/rudderlabs/rudder-server/commit/5e9e00320a43937b59321b449027daf138ef8602))
+* bump keydb client for discovery through the keydb Service ([#7535](https://github.com/rudderlabs/rudder-server/issues/7535)) ([09ba9be](https://github.com/rudderlabs/rudder-server/commit/09ba9be58dae521ed6c0374be10071793ba596b6))
+* **ci:** pass src hydration test secret only to the package unit step ([#7600](https://github.com/rudderlabs/rudder-server/issues/7600)) ([32d3bbf](https://github.com/rudderlabs/rudder-server/commit/32d3bbf176457713eec0ffa2e7b8e3e52568aa16))
+* **ci:** remove codecov ([#7598](https://github.com/rudderlabs/rudder-server/issues/7598)) ([2ab36a0](https://github.com/rudderlabs/rudder-server/commit/2ab36a02cfc4f2434788451428801c3812cc913e))
+* sync release v1.93.0 to main branch ([#7590](https://github.com/rudderlabs/rudder-server/issues/7590)) ([a1310ff](https://github.com/rudderlabs/rudder-server/commit/a1310ff1c2d63a23e465736880d3c31253d9afa8))
+
+## [1.93.1](https://github.com/rudderlabs/rudder-server/compare/v1.93.0...v1.93.1) (2026-11-18)
+
+
+### Bug Fixes
+
+* **processor:** store snowpipe streaming batch jobs in job ID order per destination ([#7619](https://github.com/rudderlabs/rudder-server/issues/7619)) ([3e4cf56](https://github.com/rudderlabs/rudder-server/commit/3e4cf56409863cb46aa052943caaf645677a822f))
+
+## [1.93.0](https://github.com/rudderlabs/rudder-server/compare/v1.92.0...v1.93.0) (2026-11-09)
+
+
+### Features
+
+* **destination:** recognize machine_oauth accounts as oauth ([#7549](https://github.com/rudderlabs/rudder-server/issues/7549)) ([f51e4ca](https://github.com/rudderlabs/rudder-server/commit/f51e4cacacd9eccea44e0a7ae91b66968e3ab5de))
+* incremental definitions on the v2 namespace config ([#7487](https://github.com/rudderlabs/rudder-server/issues/7487)) ([ce51e38](https://github.com/rudderlabs/rudder-server/commit/ce51e38e5dff3c085670cf50334725edc88d64a1))
+* **processor:** add flag to abort python transformations on deployments that do not offer them ([#7571](https://github.com/rudderlabs/rudder-server/issues/7571)) ([ca85eb2](https://github.com/rudderlabs/rudder-server/commit/ca85eb2c0b02121c303146b2b99f5cbe4a036b07))
+* **processor:** filter http v2 events by destination message types ([#7538](https://github.com/rudderlabs/rudder-server/issues/7538)) ([58fd176](https://github.com/rudderlabs/rudder-server/commit/58fd17637c1665c3811eb0eaacd5d9e20709b883))
+* **processor:** send the workspace id to per-workspace pyt pods ([#7551](https://github.com/rudderlabs/rudder-server/issues/7551)) ([ea33835](https://github.com/rudderlabs/rudder-server/commit/ea33835bf0c1b42a6a35e560eb35af3561c5b3c2))
+* **warehouse:** add maxcompute destination ([#7568](https://github.com/rudderlabs/rudder-server/issues/7568)) ([a64bfd9](https://github.com/rudderlabs/rudder-server/commit/a64bfd9f28145cbf4eb256d46d4ac16241618844))
+
+
+### Bug Fixes
+
+* **batchrouter:** abort bq stream all events jobs on terminal auth failures ([#7548](https://github.com/rudderlabs/rudder-server/issues/7548)) ([6b7e023](https://github.com/rudderlabs/rudder-server/commit/6b7e023b73748878358f29854b08a5e09b70f50d))
+* bump andybalholm/brotli to v1.2.7 [SEC-759] ([#7525](https://github.com/rudderlabs/rudder-server/issues/7525)) ([6dfe468](https://github.com/rudderlabs/rudder-server/commit/6dfe46843808914fc39cd0e74b2309b74fac74b2))
+* bump rudder-go-kit to v0.84.3 ([#7547](https://github.com/rudderlabs/rudder-server/issues/7547)) ([355054a](https://github.com/rudderlabs/rudder-server/commit/355054ac5bad20cdd7f8cd4b74129804947330fd))
+* **core:** schema forwarder panics on shutdown ([#7519](https://github.com/rudderlabs/rudder-server/issues/7519)) ([dd61cfc](https://github.com/rudderlabs/rudder-server/commit/dd61cfc19a7f1f34ebb46f529a51ae7a84ba5ae6))
+* database connections hang when context is cancelled during a copy ([#7578](https://github.com/rudderlabs/rudder-server/issues/7578)) ([8dae6e3](https://github.com/rudderlabs/rudder-server/commit/8dae6e3263faa6a6bd0752f836eeeb4177fd2767))
+* **jobsdb:** compaction missing pairs after one that doesn't fit ([#7574](https://github.com/rudderlabs/rudder-server/issues/7574)) ([573271b](https://github.com/rudderlabs/rudder-server/commit/573271bd26621e858209b32c35c05aba107d1030))
+* **jobsdb:** multiconsumer recovery misses a consumer's executing status after another consumer's later status ([#7554](https://github.com/rudderlabs/rudder-server/issues/7554)) ([69b43e0](https://github.com/rudderlabs/rudder-server/commit/69b43e0cf7031651b274553b4cc7f7b46f6d4333))
+* **jobsdb:** old jobs not expiring for every consumer ([#7573](https://github.com/rudderlabs/rudder-server/issues/7573)) ([366f114](https://github.com/rudderlabs/rudder-server/commit/366f11440fde856d1090ff94326919d800f84b18))
+* **jobsdb:** pickups stalling on status tables with skewed stats ([#7572](https://github.com/rudderlabs/rudder-server/issues/7572)) ([318446f](https://github.com/rudderlabs/rudder-server/commit/318446fc7911c656b4ea42a6d98bf380a8b6faaf))
+* **jobsdb:** unionjobsdb functions pick the first datasets by table name ([#7558](https://github.com/rudderlabs/rudder-server/issues/7558)) ([e94d6c5](https://github.com/rudderlabs/rudder-server/commit/e94d6c568b84f44fa9665641c85cae4e94a6c099))
+* **router:** event order test only counts drained jobs of the last dataset ([#7552](https://github.com/rudderlabs/rudder-server/issues/7552)) ([b0a097a](https://github.com/rudderlabs/rudder-server/commit/b0a097ae68dc0560b37c695765207dc727097b89))
+* **router:** mask secrets in array-shaped reporting samples ([#7536](https://github.com/rudderlabs/rudder-server/issues/7536)) ([902160f](https://github.com/rudderlabs/rudder-server/commit/902160faaf09dd768a0447ba496edf5006541945))
+* **warehouse:** hot-reload degraded workspaces without aborting restored uploads ([#7564](https://github.com/rudderlabs/rudder-server/issues/7564)) ([cb98598](https://github.com/rudderlabs/rudder-server/commit/cb9859881c81b77362bdb2157352e4d0ee7b273b))
+* **warehouse:** match deltalake columns case-insensitively ([#7563](https://github.com/rudderlabs/rudder-server/issues/7563)) ([a7d30d7](https://github.com/rudderlabs/rudder-server/commit/a7d30d7617df280fbb984cdef6a6d34922329fc1))
+* **warehouse:** migrate snowflake to gosnowflake v2.3.0 ([#7542](https://github.com/rudderlabs/rudder-server/issues/7542)) ([cc09426](https://github.com/rudderlabs/rudder-server/commit/cc094269b19bcb5077490c3bfa4d7500f6265222))
+* **warehouse:** skip job-creation error log on router shutdown ([#7567](https://github.com/rudderlabs/rudder-server/issues/7567)) ([895367e](https://github.com/rudderlabs/rudder-server/commit/895367e52ba3dc3fd1d51a496db49410a9e03425))
+
+
+### Miscellaneous
+
+* **deps:** bump github.com/go-jose/go-jose/v4 from 4.1.4 to 4.1.6 ([#7545](https://github.com/rudderlabs/rudder-server/issues/7545)) ([35ee952](https://github.com/rudderlabs/rudder-server/commit/35ee9522de38b7ca5a4c3178189b9da4d27889a3))
+* export only the +Inf bucket for limiter timers ([#7570](https://github.com/rudderlabs/rudder-server/issues/7570)) ([4429472](https://github.com/rudderlabs/rudder-server/commit/4429472a0d8b7b8ee44d48f80feb496cc256bb4f))
+* **router:** add drainReason label to pipeline_processed_events ([#7561](https://github.com/rudderlabs/rudder-server/issues/7561)) ([af0aef8](https://github.com/rudderlabs/rudder-server/commit/af0aef8659376ace7f33a79503438db32c0361ab))
+* sync release v1.92.0 to main branch ([#7534](https://github.com/rudderlabs/rudder-server/issues/7534)) ([9ab165d](https://github.com/rudderlabs/rudder-server/commit/9ab165dce8c95a0c051978d0afbcc9d943817163))
+* **warehouse:** bump sqlconnect-go to v1.37.1 ([#7575](https://github.com/rudderlabs/rudder-server/issues/7575)) ([acdad67](https://github.com/rudderlabs/rudder-server/commit/acdad67a644dfdc3312d822d60178ff67ed31033))
+
+## [1.92.1](https://github.com/rudderlabs/rudder-server/compare/v1.92.0...v1.92.1) (2026-10-28)
+
+
+### Bug Fixes
+
+* **warehouse:** migrate snowflake to gosnowflake v2.3.0 ([#7542](https://github.com/rudderlabs/rudder-server/issues/7542)) ([7d33b66](https://github.com/rudderlabs/rudder-server/commit/7d33b665655aef816d9a4c9a9bc60212afbaa53d))
+
+## [1.92.0](https://github.com/rudderlabs/rudder-server/compare/v1.91.0...v1.92.0) (2026-10-26)
+
+
+### Features
+
+* **processor:** pyt test-pod deployer sets PYT_MODE=test ([#7506](https://github.com/rudderlabs/rudder-server/issues/7506)) ([a050ed6](https://github.com/rudderlabs/rudder-server/commit/a050ed6f2ff965108f5aaa2937b5d3575884033f))
+* **processor:** reset the per-workspace pyt client on 421 ([#7494](https://github.com/rudderlabs/rudder-server/issues/7494)) ([83db4d6](https://github.com/rudderlabs/rudder-server/commit/83db4d69db3cb6bb1ce8d4e4cfc0ccd58ef39f81))
+* **router:** re-fetch the cached OAuth token when the control plane holds a newer secret (PRO-5947) ([#7478](https://github.com/rudderlabs/rudder-server/issues/7478)) ([742779d](https://github.com/rudderlabs/rudder-server/commit/742779d042bb7004e5419dacfc8841d02c0bb419))
+* **router:** tag oauth_action counters with destinationId and count AUTH_STATUS_INACTIVE (PRO-5946) ([#7477](https://github.com/rudderlabs/rudder-server/issues/7477)) ([0e15eb4](https://github.com/rudderlabs/rudder-server/commit/0e15eb49dfea1912f61d399866a0e4a28837b125))
+
+
+### Bug Fixes
+
+* flaky TestDrainConfigRoutine failing with "database is closed" ([#7489](https://github.com/rudderlabs/rudder-server/issues/7489)) ([9baa89f](https://github.com/rudderlabs/rudder-server/commit/9baa89f6783373eedf255c4ef90e108f87bf17b5))
+
+
+### Miscellaneous
+
+* block new ginkgo/gomega usage in tests ([#7502](https://github.com/rudderlabs/rudder-server/issues/7502)) ([e1c9d38](https://github.com/rudderlabs/rudder-server/commit/e1c9d38ea147b84a8737c2e7b5b7084342f9ef0d))
+* bump dependency versions ([#7522](https://github.com/rudderlabs/rudder-server/issues/7522)) ([1067ff4](https://github.com/rudderlabs/rudder-server/commit/1067ff4ce12cfedc20fe15fb1a54f36f4c9ee442))
+* enforce errors.AsType and point CLAUDE.md at AGENTS.md ([#7521](https://github.com/rudderlabs/rudder-server/issues/7521)) ([5c7e088](https://github.com/rudderlabs/rudder-server/commit/5c7e0886967072e7a484450eba72fe685f50d2d9))
+* go 1.27.3 ([#7516](https://github.com/rudderlabs/rudder-server/issues/7516)) ([3c240a3](https://github.com/rudderlabs/rudder-server/commit/3c240a3e1222e4fa00aa2c7a277fa4a2e39480a2))
+* migrate debugger, services, async destination and utils tests from ginkgo to testify ([#7503](https://github.com/rudderlabs/rudder-server/issues/7503)) ([1a8c85a](https://github.com/rudderlabs/rudder-server/commit/1a8c85add234533e98610ee9cb14cff8ca8e318d))
+* migrate gateway, rsources, reporting, batchrouter and manager tests from ginkgo to testify ([#7507](https://github.com/rudderlabs/rudder-server/issues/7507)) ([ffdd505](https://github.com/rudderlabs/rudder-server/commit/ffdd50592c781f0fce8182622b97152217c7f64b))
+* remove ginkgo and gomega from tests ([#7508](https://github.com/rudderlabs/rudder-server/issues/7508)) ([d3e7e0f](https://github.com/rudderlabs/rudder-server/commit/d3e7e0f3ed154a031c238c5af87f8e54c232d53b))
+
+## [1.91.1](https://github.com/rudderlabs/rudder-server/compare/v1.91.0...v1.91.1) (2026-10-21)
+
+
+### Miscellaneous
+
+* go 1.27.3 ([#7516](https://github.com/rudderlabs/rudder-server/issues/7516)) ([e97067f](https://github.com/rudderlabs/rudder-server/commit/e97067f9003bf8eb73affdff40b211716f3f608f))
+
+## [1.91.0](https://github.com/rudderlabs/rudder-server/compare/v1.90.0...v1.91.0) (2026-10-20)
+
+
+### Features
+
+* **jobsdb:** pending events gauge for the gw jobsdb ([#7447](https://github.com/rudderlabs/rudder-server/issues/7447)) ([fc539c4](https://github.com/rudderlabs/rudder-server/commit/fc539c46b69e79d49981aa8ec7ac3c05335e47f2))
+* **processor:** report event_filter drops per reason and stop its succeeded rows ([#7454](https://github.com/rudderlabs/rudder-server/issues/7454)) ([5caff53](https://github.com/rudderlabs/rudder-server/commit/5caff53e9923c65edde3780dc4e552c3766efd89))
+
+
+### Bug Fixes
+
+* **destination:** authenticate marketo bulk uploads with bearer token ([#7510](https://github.com/rudderlabs/rudder-server/issues/7510)) ([3eaffad](https://github.com/rudderlabs/rudder-server/commit/3eaffadba1b87c274fd62031d87bdc954fa253a7))
+* **processor:** exclude dropped jobs from tracked users and activation records ([#7485](https://github.com/rudderlabs/rudder-server/issues/7485)) ([526602c](https://github.com/rudderlabs/rudder-server/commit/526602c874d1e8adb98605d19397685a9821e266))
+* **router:** enable live events payload masking by default ([#7500](https://github.com/rudderlabs/rudder-server/issues/7500)) ([8b5c22d](https://github.com/rudderlabs/rudder-server/commit/8b5c22d45339e88010af2d6f6c0c91803a87b999))
+* **router:** mask multi-request delivery payloads ([#7476](https://github.com/rudderlabs/rudder-server/issues/7476)) ([f65572e](https://github.com/rudderlabs/rudder-server/commit/f65572e60651af6181e2741663b194cab681dabc))
+* **router:** mask reporting sample event secrets ([#7497](https://github.com/rudderlabs/rudder-server/issues/7497)) ([833d694](https://github.com/rudderlabs/rudder-server/commit/833d6949ac725f42c3668bb12ec63945d87b5044))
+* **router:** report destination status for v1 proxy deliveries in transformer_outgoing_request_count ([#7482](https://github.com/rudderlabs/rudder-server/issues/7482)) ([bba1c21](https://github.com/rudderlabs/rudder-server/commit/bba1c2169d44174d727794de1fd6d64e78f209fa))
+
+
+### Miscellaneous
+
+* bump sqlconnect-go to v1.34.0 ([#7479](https://github.com/rudderlabs/rudder-server/issues/7479)) ([71e8cfa](https://github.com/rudderlabs/rudder-server/commit/71e8cfaed951a296b1638e5a6fdea0f59958ac3f))
+* stop setting in_reported_by on report rows ([#7458](https://github.com/rudderlabs/rudder-server/issues/7458)) ([814d149](https://github.com/rudderlabs/rudder-server/commit/814d149ff5e6ef1e13af52cd3d92174f7f0e14a7))
+* sync release v1.90.0 to main branch ([#7475](https://github.com/rudderlabs/rudder-server/issues/7475)) ([d05fcbb](https://github.com/rudderlabs/rudder-server/commit/d05fcbb2a6df9dd215cf63cf46531ab973da2b09))
+* **tooling:** move rudder-server test MinIO to Silo ([#7469](https://github.com/rudderlabs/rudder-server/issues/7469)) ([935bf59](https://github.com/rudderlabs/rudder-server/commit/935bf592f3caedb5c5b990f429fd0ffe25ccfefa))
+
+## [1.90.1](https://github.com/rudderlabs/rudder-server/compare/v1.90.0...v1.90.1) (2026-10-14)
+
+
+### Bug Fixes
+
+* **router:** mask multi-request delivery payloads ([#7476](https://github.com/rudderlabs/rudder-server/issues/7476)) ([955580f](https://github.com/rudderlabs/rudder-server/commit/955580f720e440e0aee17035bce4cd1c942c9988))
+
+## [1.90.0](https://github.com/rudderlabs/rudder-server/compare/v1.89.0...v1.90.0) (2026-10-12)
+
+
+### Features
+
+* **processor:** add source_out reporting metric ([#7435](https://github.com/rudderlabs/rudder-server/issues/7435)) ([909fba9](https://github.com/rudderlabs/rudder-server/commit/909fba94eee20feaa700b5c9b93d1f11ff555934))
+* **processor:** allow disabling event schemas v2 per source ([#7429](https://github.com/rudderlabs/rudder-server/issues/7429)) ([a8c12b2](https://github.com/rudderlabs/rudder-server/commit/a8c12b2b04639e8cdc79034659ca47fbfd471263))
+* **processor:** report dest_transformer diff rows for multiplexing destination transformations ([#7446](https://github.com/rudderlabs/rudder-server/issues/7446)) ([cd95c32](https://github.com/rudderlabs/rudder-server/commit/cd95c328e0d01c08cc259bdadaf6cd3062427a4c))
+* **processor:** report dest_transformer succeeded for destinations without a destination transformation ([#7445](https://github.com/rudderlabs/rudder-server/issues/7445)) ([21f7e41](https://github.com/rudderlabs/rudder-server/commit/21f7e410b4f57fdabb522086c25c6b6d72575ddc))
+* **processor:** report user_transformer succeeded for destinations without a user transformation ([#7440](https://github.com/rudderlabs/rudder-server/issues/7440)) ([f424257](https://github.com/rudderlabs/rudder-server/commit/f424257952fb5d599f0c4ae8aee5ca2dfb466ff7))
+* **router:** mask live events destination credentials ([#7460](https://github.com/rudderlabs/rudder-server/issues/7460)) ([5fa5fe2](https://github.com/rudderlabs/rudder-server/commit/5fa5fe24f2e0ac4214111b75e4ec2b3f1c84a478))
+* **warehouse:** add Microsoft Fabric destination ([#7441](https://github.com/rudderlabs/rudder-server/issues/7441)) ([74940c2](https://github.com/rudderlabs/rudder-server/commit/74940c24ae5e2f35ca939f2c18e17fb00c2c82fa))
+
+
+### Bug Fixes
+
+* **batchrouter:** do not abort warehouse jobs on a zero failure timestamp ([#7426](https://github.com/rudderlabs/rudder-server/issues/7426)) ([506f6d5](https://github.com/rudderlabs/rudder-server/commit/506f6d559e86b547d8ed27b6c63a31ae591f1f10))
+* **batchrouter:** recover snowpipe streaming channels for tables dropped externally ([#7434](https://github.com/rudderlabs/rudder-server/issues/7434)) ([93cd81d](https://github.com/rudderlabs/rudder-server/commit/93cd81d96c891742d093bdb5e443743fc9329e9a))
+* **destination:** encode Lytics bulk upload URL values ([#7433](https://github.com/rudderlabs/rudder-server/issues/7433)) ([08e6937](https://github.com/rudderlabs/rudder-server/commit/08e6937496dd7af2d91d8ffa88659d4875de08ba))
+* **destination:** retry bqstream transport failures ([#7464](https://github.com/rudderlabs/rudder-server/issues/7464)) ([cd3dc3e](https://github.com/rudderlabs/rudder-server/commit/cd3dc3e74e8a37f6422809f318db7fde0768c771))
+* **warehouse:** cap deltalake validation schema describes ([#7444](https://github.com/rudderlabs/rudder-server/issues/7444)) ([d119779](https://github.com/rudderlabs/rudder-server/commit/d119779487da0da2f731d48b81f43eb71065a1e5))
+* **warehouse:** keep snowflake copy credentials out of logs ([#7442](https://github.com/rudderlabs/rudder-server/issues/7442)) ([f91747b](https://github.com/rudderlabs/rudder-server/commit/f91747b91312cfc463222fb076cdba9a70e72f83))
+* **warehouse:** set explicit lineSep for deltalake csv copy ([#7455](https://github.com/rudderlabs/rudder-server/issues/7455)) ([cc22d18](https://github.com/rudderlabs/rudder-server/commit/cc22d18c43c2ad2d4f1ea23779ff2f662b12d854))
+
+
+### Miscellaneous
+
+* migrate self-hosted arm64 docker build runners to gha-runner-scale-set ([#7425](https://github.com/rudderlabs/rudder-server/issues/7425)) ([5cdffde](https://github.com/rudderlabs/rudder-server/commit/5cdffdea782c193803973e80e7e1bfeeb6841be6))
+* **processor:** retire the destination-filter reorder, dedup and gw_ingested reporting flags ([#7450](https://github.com/rudderlabs/rudder-server/issues/7450)) ([1040511](https://github.com/rudderlabs/rudder-server/commit/1040511bef57ba60d6da3ca1b400685b2f1096f0))
+* pull openapi-generator through the ECR pull-through cache ([#7449](https://github.com/rudderlabs/rudder-server/issues/7449)) ([6e9f920](https://github.com/rudderlabs/rudder-server/commit/6e9f92093d5aa121a3cf3c966dfe0250dea00d3a))
+
+## [1.89.2](https://github.com/rudderlabs/rudder-server/compare/v1.89.1...v1.89.2) (2026-10-07)
+
+
+### Bug Fixes
+
+* **warehouse:** set explicit lineSep for deltalake csv copy ([#7455](https://github.com/rudderlabs/rudder-server/issues/7455)) ([1c7dfc2](https://github.com/rudderlabs/rudder-server/commit/1c7dfc22d1630436959c72c8d5260949ab9c7b0f))
+
+## [1.89.1](https://github.com/rudderlabs/rudder-server/compare/v1.89.0...v1.89.1) (2026-09-29)
+
+
+### Bug Fixes
+
+* **batchrouter:** recover snowpipe streaming channels for tables dropped externally ([#7434](https://github.com/rudderlabs/rudder-server/issues/7434)) ([2c79aa8](https://github.com/rudderlabs/rudder-server/commit/2c79aa8657eec98f697d8158f0cc5028b9ef6491))
+
+## [1.89.0](https://github.com/rudderlabs/rudder-server/compare/v1.88.0...v1.89.0) (2026-09-28)
+
+
+### Features
+
+* **warehouse:** add shared SQL identifier and string literal quoting helpers ([#7406](https://github.com/rudderlabs/rudder-server/issues/7406)) ([814f6db](https://github.com/rudderlabs/rudder-server/commit/814f6db72cee7b7a35aac78d73a66fe41f588bc5))
+
+
+### Bug Fixes
+
+* **warehouse:** quote azure synapse identifiers ([#7363](https://github.com/rudderlabs/rudder-server/issues/7363)) ([d399fd1](https://github.com/rudderlabs/rudder-server/commit/d399fd1ee1f5b0f75a39f321e81039bf481086dd))
+* **warehouse:** quote bigquery identifiers ([#7366](https://github.com/rudderlabs/rudder-server/issues/7366)) ([89de526](https://github.com/rudderlabs/rudder-server/commit/89de52687f58885b4f37407773f7aac0045b4638))
+* **warehouse:** quote clickhouse identifiers ([#7420](https://github.com/rudderlabs/rudder-server/issues/7420)) ([490c097](https://github.com/rudderlabs/rudder-server/commit/490c097c71c37916e3a52a16c1ce144760dd4459))
+* **warehouse:** quote deltalake identifiers ([#7368](https://github.com/rudderlabs/rudder-server/issues/7368)) ([08f2f1e](https://github.com/rudderlabs/rudder-server/commit/08f2f1e7501af45f778affbe0c46b0507db1d295))
+* **warehouse:** quote mssql identifiers ([#7364](https://github.com/rudderlabs/rudder-server/issues/7364)) ([695b881](https://github.com/rudderlabs/rudder-server/commit/695b881aa2f5c2ac47ac63225b2c4629d8e5fef8))
+* **warehouse:** quote postgres load column list and bind schema existence check ([#7405](https://github.com/rudderlabs/rudder-server/issues/7405)) ([2ff81c1](https://github.com/rudderlabs/rudder-server/commit/2ff81c1af8c506745492b3da3055be0431b9968e))
+* **warehouse:** quote redshift identifiers ([#7365](https://github.com/rudderlabs/rudder-server/issues/7365)) ([a3e2a3c](https://github.com/rudderlabs/rudder-server/commit/a3e2a3c06e99b6dac2f0d2df5542dc277358364f))
+* **warehouse:** quote snowflake identifiers ([#7367](https://github.com/rudderlabs/rudder-server/issues/7367)) ([53d4891](https://github.com/rudderlabs/rudder-server/commit/53d489146181224b8ea66573b975775bb8651959))
+
+
+### Miscellaneous
+
+* sync release v1.88.0 to main branch ([#7415](https://github.com/rudderlabs/rudder-server/issues/7415)) ([130bdd3](https://github.com/rudderlabs/rudder-server/commit/130bdd357461681d8e330515ed45567c6569b7d8))
+* **warehouse:** drop the per dialect identifier quoting wrappers ([#7421](https://github.com/rudderlabs/rudder-server/issues/7421)) ([ec0cf52](https://github.com/rudderlabs/rudder-server/commit/ec0cf524060d2fd77109b276f5dbfa9e559d7807))
+* **warehouse:** drop the v2 suffix now v1 is gone ([#7418](https://github.com/rudderlabs/rudder-server/issues/7418)) ([b759c33](https://github.com/rudderlabs/rudder-server/commit/b759c3321b4fa41aae24ff2e677e948f781fbd4a))
+* **warehouse:** move back to upstream clickhouse-go ([#7419](https://github.com/rudderlabs/rudder-server/issues/7419)) ([1a7e776](https://github.com/rudderlabs/rudder-server/commit/1a7e77640d44e5fb891a83a15a67d74594717a6f))
+* **warehouse:** remove the ClickHouse v1 driver ([#7417](https://github.com/rudderlabs/rudder-server/issues/7417)) ([bd14179](https://github.com/rudderlabs/rudder-server/commit/bd14179a3c6cbf01182e7433c2446c6424acf094))
+* **warehouse:** replace dead clickhouse blockSize with commitEvery ([#7427](https://github.com/rudderlabs/rudder-server/issues/7427)) ([0806478](https://github.com/rudderlabs/rudder-server/commit/0806478532f0f2fa38ad05a2c12957676e7ae35b))
+
+## [1.88.0](https://github.com/rudderlabs/rudder-server/compare/v1.87.0...v1.88.0) (2026-09-21)
+
+
+### Features
+
+* **warehouse:** bigquery workload identity federation authentication ([#7361](https://github.com/rudderlabs/rudder-server/issues/7361)) ([d16ab5f](https://github.com/rudderlabs/rudder-server/commit/d16ab5f8a18ca81f2603b9450ef2322670535cf0))
+
+
+### Bug Fixes
+
+* bound clickHouse v2 s3 copy memory ([#7407](https://github.com/rudderlabs/rudder-server/issues/7407)) ([a17a78f](https://github.com/rudderlabs/rudder-server/commit/a17a78f8b046420b6eca8bbfb76b7d00d7db28f2))
+
+
+### Miscellaneous
+
+* cleanup python mirroring ([#7395](https://github.com/rudderlabs/rudder-server/issues/7395)) ([9f9bcde](https://github.com/rudderlabs/rudder-server/commit/9f9bcde9d16a0182372863f3b7a09483c0a0fbc4))
+* default failed-keys error capture on ([#7404](https://github.com/rudderlabs/rudder-server/issues/7404)) ([db84987](https://github.com/rudderlabs/rudder-server/commit/db849871a57b9832aaea4fa2e4187e4f1c9b34d1))
+* sync release v1.87.0 to main branch ([#7394](https://github.com/rudderlabs/rudder-server/issues/7394)) ([80353d1](https://github.com/rudderlabs/rudder-server/commit/80353d18b25c4b58c874833a8c2e6ec508f5c073))
+* tag namespace config http client stats with version and mode ([#7401](https://github.com/rudderlabs/rudder-server/issues/7401)) ([d152ae5](https://github.com/rudderlabs/rudder-server/commit/d152ae5513b63c414ede4d34b3c729a7f1644df6))
+
+## [1.87.1](https://github.com/rudderlabs/rudder-server/compare/v1.87.0...v1.87.1) (2026-09-18)
+
+
+### Bug Fixes
+
+* bound clickHouse v2 s3 copy memory ([#7407](https://github.com/rudderlabs/rudder-server/issues/7407)) ([ee78070](https://github.com/rudderlabs/rudder-server/commit/ee780704b5e419d92ce01987ada13b1565921bb6))
+
+## [1.87.0](https://github.com/rudderlabs/rudder-server/compare/v1.86.0...v1.87.0) (2026-09-15)
+
+
+### Features
+
+* backend config shadow mode ([#7340](https://github.com/rudderlabs/rudder-server/issues/7340)) ([4898165](https://github.com/rudderlabs/rudder-server/commit/4898165da311e5f7c388ed9e6826376bf2fec6e9))
+* bump rudder-go-kit and go modules to Go 1.27.1 ([#7345](https://github.com/rudderlabs/rudder-server/issues/7345)) ([8d95c68](https://github.com/rudderlabs/rudder-server/commit/8d95c68dd367de8d35860131d166beec12c7f95a))
+* **router:** read transformerProxy from transformer features before env ([#7337](https://github.com/rudderlabs/rudder-server/issues/7337)) ([e8f0ea6](https://github.com/rudderlabs/rudder-server/commit/e8f0ea6dc4a5429a9e2f253666ef38b65a678b16))
+
+
+### Bug Fixes
+
+* **batchrouter:** retry failed async manager initialization ([#7374](https://github.com/rudderlabs/rudder-server/issues/7374)) ([974d383](https://github.com/rudderlabs/rudder-server/commit/974d3835b029332dd1c0b62c8608e094e0ed2634))
+* **router:** redact credentials from destination URLs in failure responses ([#7372](https://github.com/rudderlabs/rudder-server/issues/7372)) ([14659bf](https://github.com/rudderlabs/rudder-server/commit/14659bfe744940288c8afdd7c85243486319d92e))
+* **router:** request fails with unexpected use of stub RoundTripper error ([#7386](https://github.com/rudderlabs/rudder-server/issues/7386)) ([2ff491f](https://github.com/rudderlabs/rudder-server/commit/2ff491fec4d49e53a0d0ccc37dd76ccafa5f3f2c))
+* singer-protocol sources filtered destination config for source type cloud instead of cloudSource ([#7389](https://github.com/rudderlabs/rudder-server/issues/7389)) ([f48c997](https://github.com/rudderlabs/rudder-server/commit/f48c9979ff0724c72de6ef3b366cfa6950a48ec1))
+* **warehouse:** instrument the clickhouse v2 load path ([#7355](https://github.com/rudderlabs/rudder-server/issues/7355)) ([4d743db](https://github.com/rudderlabs/rudder-server/commit/4d743db0bdf40f127ffcf782e4b4648507a92048))
+* **warehouse:** pass temporary credentials to the clickhouse v2 s3 copy engine ([#7353](https://github.com/rudderlabs/rudder-server/issues/7353)) ([4d743db](https://github.com/rudderlabs/rudder-server/commit/4d743db0bdf40f127ffcf782e4b4648507a92048))
+* **warehouse:** retire idle clickhouse v2 connections ([#7352](https://github.com/rudderlabs/rudder-server/issues/7352)) ([4d743db](https://github.com/rudderlabs/rudder-server/commit/4d743db0bdf40f127ffcf782e4b4648507a92048))
+* **warehouse:** retry a failed clickhouse v2 block ([#7354](https://github.com/rudderlabs/rudder-server/issues/7354)) ([4d743db](https://github.com/rudderlabs/rudder-server/commit/4d743db0bdf40f127ffcf782e4b4648507a92048))
+
+
+### Miscellaneous
+
+* log the candidate error when a backend config shadow sample fails to fetch ([#7383](https://github.com/rudderlabs/rudder-server/issues/7383)) ([eaa9b61](https://github.com/rudderlabs/rudder-server/commit/eaa9b6165551bdc50be7727abcad69964a87e32a))
+* **processor:** assemble side-PU report metrics at end of preprocess stage ([#7346](https://github.com/rudderlabs/rudder-server/issues/7346)) ([4540876](https://github.com/rudderlabs/rudder-server/commit/4540876341235db608ebc18abc19c13d053fd12f))
+* sync release v1.86.0 to main branch ([#7356](https://github.com/rudderlabs/rudder-server/issues/7356)) ([6868c6c](https://github.com/rudderlabs/rudder-server/commit/6868c6c2c3a9ee131f7b5c9849e354e142b7c797))
+
+## [1.86.1](https://github.com/rudderlabs/rudder-server/compare/v1.86.0...v1.86.1) (2026-09-09)
+
+
+### Bug Fixes
+
+* **warehouse:** instrument the clickhouse v2 load path ([#7355](https://github.com/rudderlabs/rudder-server/issues/7355)) ([6456c64](https://github.com/rudderlabs/rudder-server/commit/6456c6417e4d24fb8e3b6fecac972cf21b045616))
+* **warehouse:** pass temporary credentials to the clickhouse v2 s3 copy engine ([#7353](https://github.com/rudderlabs/rudder-server/issues/7353)) ([c835fc0](https://github.com/rudderlabs/rudder-server/commit/c835fc067489cb66c388c4807e7bc7c116abac3c))
+* **warehouse:** retire idle clickhouse v2 connections ([#7352](https://github.com/rudderlabs/rudder-server/issues/7352)) ([3a1407c](https://github.com/rudderlabs/rudder-server/commit/3a1407ccfa7cd0c7ac939018de5782bc43dbcb6b))
+* **warehouse:** retry a failed clickhouse v2 block ([#7354](https://github.com/rudderlabs/rudder-server/issues/7354)) ([72390f6](https://github.com/rudderlabs/rudder-server/commit/72390f6e169e48cc151e7ab385ac28bb7a2afcf5))
+
+## [1.86.0](https://github.com/rudderlabs/rudder-server/compare/v1.85.0...v1.86.0) (2026-09-07)
+
+
+### Features
+
+* backend config v2-to-v1 mapper ([#7315](https://github.com/rudderlabs/rudder-server/issues/7315)) ([887f6d2](https://github.com/rudderlabs/rudder-server/commit/887f6d28d856e65e5e6d8faac1178b97382adac1))
+* **core:** capture the final recorded error for failed rETL records ([#7295](https://github.com/rudderlabs/rudder-server/issues/7295)) ([f4dc4d9](https://github.com/rudderlabs/rudder-server/commit/f4dc4d91c10202215f36a91e5f642f843808baa9))
+* per-destination visibility at the destination-filter boundary ([#7283](https://github.com/rudderlabs/rudder-server/issues/7283)) ([3d83f02](https://github.com/rudderlabs/rudder-server/commit/3d83f02a3453d7aa4ae56935334ace074e18893e))
+* user_suppression counter via suppressed dummy jobs ([#7325](https://github.com/rudderlabs/rudder-server/issues/7325)) ([77d3d37](https://github.com/rudderlabs/rudder-server/commit/77d3d3769126713e949860d318d7c568a5784d1d))
+* **warehouse:** support jsonPaths for gcs datalake ([#7333](https://github.com/rudderlabs/rudder-server/issues/7333)) ([e714140](https://github.com/rudderlabs/rudder-server/commit/e71414019924594a70d012ca3221fb2fd454cf07))
+
+
+### Bug Fixes
+
+* rsources failed-records pagination drops records across failed-key boundaries ([#7329](https://github.com/rudderlabs/rudder-server/issues/7329)) ([0a50439](https://github.com/rudderlabs/rudder-server/commit/0a504397fcd9db8692295291086655a2650ae1a2))
+* **warehouse:** stop logging full schemas on table-level schema mismatch ([#7339](https://github.com/rudderlabs/rudder-server/issues/7339)) ([f244c14](https://github.com/rudderlabs/rudder-server/commit/f244c1457b14d8029b80bb73b59b79d74ef3f525))
+* **warehouse:** upgrade clickhouse v2 driver ([#7332](https://github.com/rudderlabs/rudder-server/issues/7332)) ([e2c5cb9](https://github.com/rudderlabs/rudder-server/commit/e2c5cb961c28ac678ff9d2cbcb05f88fd17ab504))
+
+
+### Miscellaneous
+
+* **ci:** remove unused Snyk policy file (SEC-409) ([#7317](https://github.com/rudderlabs/rudder-server/issues/7317)) ([d60b3c6](https://github.com/rudderlabs/rudder-server/commit/d60b3c63e5956815cad1fcb2352a9b17f21bfb17))
+* make reporting 413 handling unconditional ([#7313](https://github.com/rudderlabs/rudder-server/issues/7313)) ([d2474e9](https://github.com/rudderlabs/rudder-server/commit/d2474e9768749f153d8fbeafe6776a999c2bbd6b))
+* moving pyt contract tests ([#7327](https://github.com/rudderlabs/rudder-server/issues/7327)) ([8316af2](https://github.com/rudderlabs/rudder-server/commit/8316af298a900bc8c1f992e43af466c4ecb55686))
+* **processor:** pipeline attribution in processor stats ([#7326](https://github.com/rudderlabs/rudder-server/issues/7326)) ([3e97f7c](https://github.com/rudderlabs/rudder-server/commit/3e97f7c94231112de8deab437468ac87a8f88887))
+* skip consent and connection-mode filtering for replays of non-existent connections ([#7323](https://github.com/rudderlabs/rudder-server/issues/7323)) ([d2474e9](https://github.com/rudderlabs/rudder-server/commit/d2474e9768749f153d8fbeafe6776a999c2bbd6b))
+
+## [1.85.0](https://github.com/rudderlabs/rudder-server/compare/v1.84.0...v1.85.0) (2026-08-31)
+
+
+### Features
+
+* backend config v2 resolver with stub mapper ([#7275](https://github.com/rudderlabs/rudder-server/issues/7275)) ([267b973](https://github.com/rudderlabs/rudder-server/commit/267b9735dbd8f8ad84a40121ce6818063161e61e))
+* **warehouse:** clickhouse v2 connection and schema ([#7301](https://github.com/rudderlabs/rudder-server/issues/7301)) ([2eb1fa6](https://github.com/rudderlabs/rudder-server/commit/2eb1fa69c64455dd7213fc06ff0f37d83a1e426b))
+* **warehouse:** clickhouse v2 ddl operations ([#7302](https://github.com/rudderlabs/rudder-server/issues/7302)) ([f2887c5](https://github.com/rudderlabs/rudder-server/commit/f2887c56b62f143578e312c73f1e1afdb738d13f))
+* **warehouse:** clickhouse v2 loading ([#7303](https://github.com/rudderlabs/rudder-server/issues/7303)) ([3e48618](https://github.com/rudderlabs/rudder-server/commit/3e48618d6bdc74af2893dd30124678b02795627f))
+* **warehouse:** enable the clickhouse v2 driver behind a flag ([#7311](https://github.com/rudderlabs/rudder-server/issues/7311)) ([3ce1da5](https://github.com/rudderlabs/rudder-server/commit/3ce1da58c141b0513b3df2cab88d3d9c820317fb))
+
+
+### Bug Fixes
+
+* race conditions while counting initial pending events can cause wrong counting ([#7292](https://github.com/rudderlabs/rudder-server/issues/7292)) ([3efa718](https://github.com/rudderlabs/rudder-server/commit/3efa7182606b574ef45d9fd530ac2ff99fff2e51))
+* replay destinations not using the config corresponding to their connected source type ([#7307](https://github.com/rudderlabs/rudder-server/issues/7307)) ([ee7aa93](https://github.com/rudderlabs/rudder-server/commit/ee7aa9386b40e0930cc0d66b7db1445c37ad8fdc))
+* **router:** abort router-transform on proactive invalid_grant instead of retrying (INT-6779) ([#7175](https://github.com/rudderlabs/rudder-server/issues/7175)) ([4d7348d](https://github.com/rudderlabs/rudder-server/commit/4d7348d83aba19034c218cb3eda121698ec0262a))
+* tracking plan merged config is cached without its event type ([#7314](https://github.com/rudderlabs/rudder-server/issues/7314)) ([624dd5c](https://github.com/rudderlabs/rudder-server/commit/624dd5c0f6eb9302260d1edc7713e203b94a49aa))
+
+
+### Miscellaneous
+
+* setattr/delattr hardening ([#7291](https://github.com/rudderlabs/rudder-server/issues/7291)) ([2855af4](https://github.com/rudderlabs/rudder-server/commit/2855af40303240b6c3cbe9310508eb1b9d67a7e6))
+* sync release v1.84.0 to main branch ([#7306](https://github.com/rudderlabs/rudder-server/issues/7306)) ([fa102b7](https://github.com/rudderlabs/rudder-server/commit/fa102b798e81e2e5da889104fedd672545a3b99f))
+* webhook reasons ([#7294](https://github.com/rudderlabs/rudder-server/issues/7294)) ([c298d59](https://github.com/rudderlabs/rudder-server/commit/c298d596af91b187c01aa356312e7f40d1bef1af))
+
+## [1.84.0](https://github.com/rudderlabs/rudder-server/compare/v1.83.0...v1.84.0) (2026-08-24)
+
+
+### Features
+
+* add AGENTS.md for agent management and reference ([#7290](https://github.com/rudderlabs/rudder-server/issues/7290)) ([2d28b32](https://github.com/rudderlabs/rudder-server/commit/2d28b3265c92995a9a70da18d8d9046bd589eb57))
+* **processor:** report duplicate events as dedup/filtered metrics ([#7280](https://github.com/rudderlabs/rudder-server/issues/7280)) ([f2655fb](https://github.com/rudderlabs/rudder-server/commit/f2655fbbe2260deb4e01c2a54da1a827291713bb))
+* **warehouse:** add clickhouse driver interface ([#7296](https://github.com/rudderlabs/rudder-server/issues/7296)) ([239d9a4](https://github.com/rudderlabs/rudder-server/commit/239d9a4dd32cad05db39322118ec4638eace5ccc))
+
+
+### Bug Fixes
+
+* **processor:** proc destination hydration omitted destination's original id ([#7297](https://github.com/rudderlabs/rudder-server/issues/7297)) ([f389df4](https://github.com/rudderlabs/rudder-server/commit/f389df49bbac0af74898e0b6c41bedb769571480))
+* **warehouse:** close load file descriptor in identity uploadFile ([#7186](https://github.com/rudderlabs/rudder-server/issues/7186)) ([bfd8bc9](https://github.com/rudderlabs/rudder-server/commit/bfd8bc9d20c3e3a7ec773a6f5ce6a98f2074bf41))
+
+
+### Miscellaneous
+
+* handle oversized reporting payloads ([#7293](https://github.com/rudderlabs/rudder-server/issues/7293)) ([7a83281](https://github.com/rudderlabs/rudder-server/commit/7a83281269e2d78fe41b05ca0ea37af17b1bda1e))
+* pyt security hardening ([#7272](https://github.com/rudderlabs/rudder-server/issues/7272)) ([e13b731](https://github.com/rudderlabs/rudder-server/commit/e13b7315d420c35abb65e6687f62acea3725b858))
+
+## [1.83.0](https://github.com/rudderlabs/rudder-server/compare/v1.82.0...v1.83.0) (2026-08-17)
+
+
+### Features
+
+* add OriginalID and OriginalDestinationID to support replay event transformations ([#7274](https://github.com/rudderlabs/rudder-server/issues/7274)) ([28d38e9](https://github.com/rudderlabs/rudder-server/commit/28d38e95d55e6d3b4a5e6e516316181c1dca151b))
+* bingads integration tests ([#7253](https://github.com/rudderlabs/rudder-server/issues/7253)) ([fdb8c0a](https://github.com/rudderlabs/rudder-server/commit/fdb8c0a8e8534daa39cb6878d615c76734f48580))
+* **processor:** fork event processing for rsources pipelines ([#7235](https://github.com/rudderlabs/rudder-server/issues/7235)) ([707ea06](https://github.com/rudderlabs/rudder-server/commit/707ea06afdba808b818e5e3e5ce8a46d0c9cf0c8))
+
+
+### Bug Fixes
+
+* pyt contract tests data race ([#7247](https://github.com/rudderlabs/rudder-server/issues/7247)) ([9e62d0c](https://github.com/rudderlabs/rudder-server/commit/9e62d0cf7de5c5e1551914114200968ce752b18b))
+
+
+### Miscellaneous
+
+* bump sqlconnect-go to v1.30.2 ([#7251](https://github.com/rudderlabs/rudder-server/issues/7251)) ([f5d6175](https://github.com/rudderlabs/rudder-server/commit/f5d61755700e27e4b465fc1e8a5d19392400f5c7))
+* **jobsdb:** multi-consumer compaction improvements ([#7248](https://github.com/rudderlabs/rudder-server/issues/7248)) ([b4af86c](https://github.com/rudderlabs/rudder-server/commit/b4af86c680f833052a6952d5882efec2d2904d17))
+* pyt contract tests for candidate releases ([#7252](https://github.com/rudderlabs/rudder-server/issues/7252)) ([149e91a](https://github.com/rudderlabs/rudder-server/commit/149e91aecaefe8067b107e9c6b772f0b0b3d9ec4))
+* pyt contract tests for transformations auth ([#7239](https://github.com/rudderlabs/rudder-server/issues/7239)) ([ac4a859](https://github.com/rudderlabs/rudder-server/commit/ac4a85900346185723f71004e5a78c87e2722d41))
+* **router:** support per-partition noOfWorkers override ([#7270](https://github.com/rudderlabs/rudder-server/issues/7270)) ([9d6f7cf](https://github.com/rudderlabs/rudder-server/commit/9d6f7cfbb26cbee122c47d0cb27998ebe10e5ebd))
+* sync release v1.82.0 to main branch ([#7243](https://github.com/rudderlabs/rudder-server/issues/7243)) ([a6e29f2](https://github.com/rudderlabs/rudder-server/commit/a6e29f2af042425867b43746a50d6becca57b9bd))
+
+## [1.82.0](https://github.com/rudderlabs/rudder-server/compare/v1.81.0...v1.82.0) (2026-08-03)
+
+
+### Features
+
+* **processor:** fork event processing for configured isolated destinations ([#7207](https://github.com/rudderlabs/rudder-server/issues/7207)) ([6eb91b4](https://github.com/rudderlabs/rudder-server/commit/6eb91b47bfa76631dd22e370f244e70a6547c07b))
+* **processor:** isolated destination processing pipeline ([#7202](https://github.com/rudderlabs/rudder-server/issues/7202)) ([a684641](https://github.com/rudderlabs/rudder-server/commit/a684641a6705d0a377765b891868a162f2206b43))
+* **router:** detect and classify transformer-proxy contract breaches (INT-6839) ([#7184](https://github.com/rudderlabs/rudder-server/issues/7184)) ([c7a15a8](https://github.com/rudderlabs/rudder-server/commit/c7a15a8d88fe248cacd19edadf0d4fc257cb290f))
+* **router:** gate 296 delivered-with-warning behind per-workspace rollout ([#7217](https://github.com/rudderlabs/rudder-server/issues/7217)) ([1d772a1](https://github.com/rudderlabs/rudder-server/commit/1d772a1823ed23b073d44ac8cbd3b0949f443b36))
+
+
+### Bug Fixes
+
+* apply configured client QPS and Burst settings in restConfig ([#7220](https://github.com/rudderlabs/rudder-server/issues/7220)) ([762bc06](https://github.com/rudderlabs/rudder-server/commit/762bc06e2f45ae8660360c715539d2de0beade1b))
+* gcs manager allows non-service account credentials and warehouse ssl keys can escape their containing path ([#7227](https://github.com/rudderlabs/rudder-server/issues/7227)) ([3e126b2](https://github.com/rudderlabs/rudder-server/commit/3e126b2027150b3aaae85500a658e3ef9b9d724c))
+* mid-run pod deaths under concurrent test runs ([#7212](https://github.com/rudderlabs/rudder-server/issues/7212)) ([5279b64](https://github.com/rudderlabs/rudder-server/commit/5279b6473d1a6a6be6c87f349451f2c95b85f23a))
+* normalize null BingAds offline conversion fields ([#7236](https://github.com/rudderlabs/rudder-server/issues/7236)) ([678f130](https://github.com/rudderlabs/rudder-server/commit/678f1307d47314bf148ba50c8edf849ab8c0e430))
+* use correct JSON tag for adjustedConversionTime in bing-ads ([#7204](https://github.com/rudderlabs/rudder-server/issues/7204)) ([50df0f7](https://github.com/rudderlabs/rudder-server/commit/50df0f7a08c435e152a9d5bcdc4b25ba31344496))
+
+
+### Miscellaneous
+
+* add new readme logo ([#7200](https://github.com/rudderlabs/rudder-server/issues/7200)) ([ab86afd](https://github.com/rudderlabs/rudder-server/commit/ab86afdb1d2f27ed4a2f6ad545495655c8259e0c))
+* **deps:** bump the go-deps group across 1 directory with 32 updates ([#7199](https://github.com/rudderlabs/rudder-server/issues/7199)) ([0eaa833](https://github.com/rudderlabs/rudder-server/commit/0eaa8337a3b2efa3d562b87af196730bc4456427))
+* **jobsdb:** graceful shutdown of addNewDSLoop and refreshDSListLoop ([#7210](https://github.com/rudderlabs/rudder-server/issues/7210)) ([78e104c](https://github.com/rudderlabs/rudder-server/commit/78e104cb77d36bf4af7e6bf1b5e56b308f89081d))
+* remove archiveInPreProcess processor toggle ([#7205](https://github.com/rudderlabs/rudder-server/issues/7205)) ([f471b1d](https://github.com/rudderlabs/rudder-server/commit/f471b1db7899e72770d99c79a89d270cf686ed7f))
+
+## [1.81.5](https://github.com/rudderlabs/rudder-server/compare/v1.81.4...v1.81.5) (2026-07-31)
+
+
+### Bug Fixes
+
+* normalize null BingAds offline conversion fields ([#7236](https://github.com/rudderlabs/rudder-server/issues/7236)) ([bffc2b4](https://github.com/rudderlabs/rudder-server/commit/bffc2b49f85e1d1bd081779e4f7294a53d914a88))
+## [1.81.4](https://github.com/rudderlabs/rudder-server/compare/v1.81.3...v1.81.4) (2026-07-28)
+
+
+### Bug Fixes
+
+* gcs manager allows non-service account credentials and warehouse ssl keys can escape their containing path ([#7227](https://github.com/rudderlabs/rudder-server/issues/7227)) ([9d1b171](https://github.com/rudderlabs/rudder-server/commit/9d1b171a1a5f522eff357cec2df003fe5ca9017b))
+
+## [1.81.3](https://github.com/rudderlabs/rudder-server/compare/v1.81.2...v1.81.3) (2026-07-27)
+
+
+### Bug Fixes
+
+* apply configured client QPS and Burst settings in restConfig ([#7220](https://github.com/rudderlabs/rudder-server/issues/7220)) ([ab4dbf7](https://github.com/rudderlabs/rudder-server/commit/ab4dbf75140f7c7c515a59e86e7c75e2fc72fc76))
+
+## [1.81.2](https://github.com/rudderlabs/rudder-server/compare/v1.81.1...v1.81.2) (2026-07-27)
+
+
+### Bug Fixes
+
+* mid-run pod deaths under concurrent test runs ([#7212](https://github.com/rudderlabs/rudder-server/issues/7212)) ([cf89256](https://github.com/rudderlabs/rudder-server/commit/cf89256c9dc4dc4f98e987d536b9d7078ea7720d))
+
+## [1.81.1](https://github.com/rudderlabs/rudder-server/compare/v1.81.0...v1.81.1) (2026-07-22)
+
+
+### Bug Fixes
+
+* use correct JSON tag for adjustedConversionTime in bing-ads ([#7204](https://github.com/rudderlabs/rudder-server/issues/7204)) ([a95807f](https://github.com/rudderlabs/rudder-server/commit/a95807fe5b19100e30b63255bba78f66a633cc71))
+
+## [1.81.0](https://github.com/rudderlabs/rudder-server/compare/v1.80.0...v1.81.0) (2026-07-20)
+
+
+### Features
+
+* run python transformation tests on ephemeral per-request pyt deployments  ([#7177](https://github.com/rudderlabs/rudder-server/issues/7177)) ([1008ae7](https://github.com/rudderlabs/rudder-server/commit/1008ae7405c39c410964d660aaac991bbc3e606d))
+* support partition migration job fanout per jobsdb ([#7141](https://github.com/rudderlabs/rudder-server/issues/7141)) ([be42e48](https://github.com/rudderlabs/rudder-server/commit/be42e488e2cc4b65cdea7aa135c681890cbdde8d))
+
+
+### Bug Fixes
+
+* abort snowpipe events on channel bad request ([#7118](https://github.com/rudderlabs/rudder-server/issues/7118)) ([6c08584](https://github.com/rudderlabs/rudder-server/commit/6c08584a2eed6eacc76ae9e02d543228382f1a71))
+* avoid redundant transformer statTags unmarshalling ([#7182](https://github.com/rudderlabs/rudder-server/issues/7182)) ([c3c283c](https://github.com/rudderlabs/rudder-server/commit/c3c283caad4700b6210b258680f06da58a1fa5d7))
+* classify reverse-ETL sources from config for MAR metering ([#7159](https://github.com/rudderlabs/rudder-server/issues/7159)) ([fa7870f](https://github.com/rudderlabs/rudder-server/commit/fa7870f63bd6fcbfafa82a316050cdb19ab0e05b))
+* detect server-side snowpipe channel failures via per-channel status at stuck threshold ([#7166](https://github.com/rudderlabs/rudder-server/issues/7166)) ([581410c](https://github.com/rudderlabs/rudder-server/commit/581410cb5c5e201705bd13064c61326b649d615d))
+* kafkamanager compilation error ([#7189](https://github.com/rudderlabs/rudder-server/issues/7189)) ([1fb7f6e](https://github.com/rudderlabs/rudder-server/commit/1fb7f6e7f8743ae5cb0f62c6ab89355b0ff8f9b9))
+* **kafka:** support insecure TLS skip verify config ([#7022](https://github.com/rudderlabs/rudder-server/issues/7022)) ([d01574f](https://github.com/rudderlabs/rudder-server/commit/d01574f99bab5de8bd1c2e129bed48606cfac703))
+* preserve order when overflowing snowpipe insert batches ([#7178](https://github.com/rudderlabs/rudder-server/issues/7178)) ([9c01fa0](https://github.com/rudderlabs/rudder-server/commit/9c01fa0991eed768d77ea5b1a1001c11542f18da))
+* quote postgres warehouse ddl identifiers ([#7127](https://github.com/rudderlabs/rudder-server/issues/7127)) ([5aeb481](https://github.com/rudderlabs/rudder-server/commit/5aeb4818bfbbe44a605ec12cdf634e081cdf3c35))
+* **router:** emit invalid payload metric ([#7168](https://github.com/rudderlabs/rudder-server/issues/7168)) ([6e2009a](https://github.com/rudderlabs/rudder-server/commit/6e2009a9f942d71082f6419184a293126ae57c5a))
+* update null to #N/A for salesforce bulk upload ([#7151](https://github.com/rudderlabs/rudder-server/issues/7151)) ([1dffd93](https://github.com/rudderlabs/rudder-server/commit/1dffd93e2e7b031a3f37fcae794c80a51a76eb73))
+* **warehouse:** use pod identity for rudder-storage flow; keep S3-copy user fallback for user S3 destinations ([#7167](https://github.com/rudderlabs/rudder-server/issues/7167)) ([3f9aa32](https://github.com/rudderlabs/rudder-server/commit/3f9aa323a2e64cf294f2a696815a9a3b5864a5cd))
+
+
+### Miscellaneous
+
+* add contract tests for test endpoints in pytransformer ([#7147](https://github.com/rudderlabs/rudder-server/issues/7147)) ([3b210ec](https://github.com/rudderlabs/rudder-server/commit/3b210ec04969bcd94f6ed706bdc80a6507ca8cb8))
+* bump compose-test to v0.1.5 to remediate pgx CVE-2026-33815 ([#7162](https://github.com/rudderlabs/rudder-server/issues/7162)) ([7672f96](https://github.com/rudderlabs/rudder-server/commit/7672f966144bd61cd49262e9bc6b05bfd03d3e10))
+* **deps:** bump actions/checkout from 6.0.3 to 7.0.0 ([#7132](https://github.com/rudderlabs/rudder-server/issues/7132)) ([d453c93](https://github.com/rudderlabs/rudder-server/commit/d453c9312cabf97a83c1ec5cd75e105a4da20aad))
+* **deps:** bump actions/setup-go from 6.4.0 to 6.5.0 ([#7150](https://github.com/rudderlabs/rudder-server/issues/7150)) ([75d9648](https://github.com/rudderlabs/rudder-server/commit/75d96486e1c217c1c227ee61c8bbe45a35dac7d3))
+* **deps:** bump aws-actions/amazon-ecr-login from 2.1.5 to 2.1.6 ([#7109](https://github.com/rudderlabs/rudder-server/issues/7109)) ([7b2a859](https://github.com/rudderlabs/rudder-server/commit/7b2a85994856b2063a0c071154bebc352e882586))
+* **deps:** bump aws-actions/configure-aws-credentials from 6.2.0 to 6.2.2 ([#7152](https://github.com/rudderlabs/rudder-server/issues/7152)) ([c984268](https://github.com/rudderlabs/rudder-server/commit/c9842682efb631d5f9c62e823912a48ec89f711e))
+* **deps:** bump golangci/golangci-lint-action from 9.2.1 to 9.3.0 ([#7170](https://github.com/rudderlabs/rudder-server/issues/7170)) ([4565d25](https://github.com/rudderlabs/rudder-server/commit/4565d25715e7369c0c303cdf1085b0f0c206b8c7))
+* **deps:** bump the frequent group across 1 directory with 4 updates ([#6891](https://github.com/rudderlabs/rudder-server/issues/6891)) ([88a0ddf](https://github.com/rudderlabs/rudder-server/commit/88a0ddf40fcfbe8b211c98f8747bbfee96fbc105))
+* support compression in bqstream destinations ([#7142](https://github.com/rudderlabs/rudder-server/issues/7142)) ([0694f12](https://github.com/rudderlabs/rudder-server/commit/0694f127cce96380afff7c2f11072d53defa5003))
+
 ## [1.80.2](https://github.com/rudderlabs/rudder-server/compare/v1.80.1...v1.80.2) (2026-07-15)
 
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,22 +22,19 @@ import (
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 )
 
 const (
-	pytContainerPort      = 8080
-	pytMetricsPort        = 9091
-	runIDLength           = 8
-	readinessPollInterval = 250 * time.Millisecond
-	// deleteTimeout bounds the best-effort cleanup so it can't hang the
-	// request past its own deadline even when ctx is already cancelled.
-	deleteTimeout = 15 * time.Second
+	pytContainerPort = 8080
+	pytMetricsPort   = 9091
 )
 
 type k8sDeployer struct {
 	client kubernetes.Interface
 	log    logger.Logger
+	stat   stats.Stats
 	config deployerConfig
 }
 
@@ -49,7 +47,7 @@ func (d *k8sDeployer) RunOnEphemeral(
 	if d.config.namespace == "" {
 		return 0, nil, errors.New("pyt test namespace is not configured")
 	}
-	name := "pyt-test-" + rand.String(runIDLength)
+	name := "pyt-test-" + rand.String(d.config.runIDLength)
 	dep, svc := d.buildResources(name, workspaceID)
 
 	if _, err := withRetry(ctx, d.config.retry, func() (*appsv1.Deployment, error) {
@@ -63,6 +61,11 @@ func (d *k8sDeployer) RunOnEphemeral(
 	}); err != nil {
 		return 0, nil, fmt.Errorf("creating ephemeral pyt deployment %s/%s: %w", d.config.namespace, name, err)
 	}
+	// Delete runs regardless of what happens below — on a Service create
+	// failure, a readiness timeout, a forward error, or success alike. It
+	// never changes the response returned to the caller; a failed delete is
+	// only logged.
+	defer d.delete(ctx, name, workspaceID)
 	if _, err := withRetry(ctx, d.config.retry, func() (*corev1.Service, error) {
 		created, err := d.client.CoreV1().Services(d.config.namespace).Create(ctx, svc, metav1.CreateOptions{})
 		if apierrors.IsAlreadyExists(err) {
@@ -70,15 +73,18 @@ func (d *k8sDeployer) RunOnEphemeral(
 		}
 		return created, err
 	}); err != nil {
-		d.delete(ctx, name)
 		return 0, nil, fmt.Errorf("creating ephemeral pyt service %s/%s: %w", d.config.namespace, name, err)
 	}
-	// Delete runs regardless of what happens below — on a readiness timeout,
-	// a forward error, or success alike. It never changes the response
-	// returned to the caller; a failed delete is only logged.
-	defer d.delete(ctx, name)
 
-	if err := d.waitReady(ctx, name); err != nil {
+	readyStart := time.Now()
+	err := d.waitReady(ctx, name)
+	// Emitted on both outcomes: the success:false series makes readiness
+	// timeouts visible and clusters at the configured readiness timeout.
+	d.stat.NewTaggedStat("processor_pyt_readiness_wait_time", stats.TimerType, stats.Tags{
+		"workspaceId": workspaceID,
+		"success":     strconv.FormatBool(err == nil),
+	}).Since(readyStart)
+	if err != nil {
 		return 0, nil, err
 	}
 
@@ -103,17 +109,19 @@ func (d *k8sDeployer) buildResources(name, workspaceID string) (*appsv1.Deployme
 	labels[LabelManagedBy] = LabelManagedByValue
 	labels[LabelPurpose] = LabelPurposeValue
 	labels[LabelWorkspaceID] = strings.ToLower(workspaceID)
+	// The run name makes the Deployment selector, pod labels, and Service
+	// selector unique per run. Concurrent runs (same workspace, same generic
+	// spec) otherwise carry identical labels, so each run's Service would
+	// select all runs' pods and route a request to a pod that another run
+	// deletes the moment it finishes.
+	labels[LabelRunName] = name
 
-	// WORKSPACE_ID is per-run, so it is injected programmatically on top of the
-	// config-provided env (prod injects it per workspace the same way). The
-	// config layer lowercases map keys and envVars uppercases them back, so
-	// delete the only collision form before setting ours.
-	env := maps.Clone(d.config.env.Load())
-	if env == nil {
-		env = map[string]any{}
-	}
-	delete(env, "workspace_id")
-	env["WORKSPACE_ID"] = workspaceID
+	// Set by the deployer on top of the config-provided env, which can't
+	// override them. WORKSPACE_ID is per-run (prod injects it per workspace the
+	// same way). PYT_MODE tells pyt it is a test pod: the deployer is the only
+	// thing that creates them, so no config can leave one without a mode or
+	// give it the wrong one.
+	ownEnv := map[string]string{"WORKSPACE_ID": workspaceID, "PYT_MODE": "test"}
 
 	// the test pod runs the untrusted code, so it must schedule the same way (Kata nodepool selector +
 	// toleration) and carry the same sandbox hardening (non-root, read-only
@@ -154,15 +162,11 @@ func (d *k8sDeployer) buildResources(name, workspaceID string) (*appsv1.Deployme
 				{Name: "prom", ContainerPort: pytMetricsPort, Protocol: corev1.ProtocolTCP},
 			},
 			LivenessProbe: &corev1.Probe{
-				ProbeHandler: corev1.ProbeHandler{
-					HTTPGet: &corev1.HTTPGetAction{Path: "/health/live", Port: intstr.FromInt32(pytContainerPort)},
-				},
+				HTTPGet:             &corev1.HTTPGetAction{Path: "/health/live", Port: intstr.FromInt32(pytContainerPort)},
 				InitialDelaySeconds: 10, PeriodSeconds: 30, TimeoutSeconds: 10, FailureThreshold: 3,
 			},
 			ReadinessProbe: &corev1.Probe{
-				ProbeHandler: corev1.ProbeHandler{
-					HTTPGet: &corev1.HTTPGetAction{Path: "/health/ready", Port: intstr.FromInt32(pytContainerPort)},
-				},
+				HTTPGet:             &corev1.HTTPGetAction{Path: "/health/ready", Port: intstr.FromInt32(pytContainerPort)},
 				InitialDelaySeconds: 5, PeriodSeconds: 10, TimeoutSeconds: 5, FailureThreshold: 3,
 			},
 			// Limits are mandatory here, not an optimization: the container
@@ -178,12 +182,12 @@ func (d *k8sDeployer) buildResources(name, workspaceID string) (*appsv1.Deployme
 					corev1.ResourceMemory: d.config.memoryLimit,
 				},
 			},
-			Env:          envVars(env),
+			Env:          envVars(d.config.env.Load(), ownEnv),
 			VolumeMounts: []corev1.VolumeMount{{Name: "tmp", MountPath: "/tmp"}},
 		}},
 		Volumes: []corev1.Volume{{
-			Name:         "tmp",
-			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			Name:     "tmp",
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		}},
 	}
 	if d.config.runtimeClass != "" {
@@ -214,7 +218,7 @@ func (d *k8sDeployer) buildResources(name, workspaceID string) (*appsv1.Deployme
 
 	replicas := int32(1)
 	dep := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: d.config.namespace, Labels: labels},
+		Name: name, Namespace: d.config.namespace, Labels: labels,
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
@@ -225,7 +229,7 @@ func (d *k8sDeployer) buildResources(name, workspaceID string) (*appsv1.Deployme
 		},
 	}
 	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: d.config.namespace, Labels: labels},
+		Name: name, Namespace: d.config.namespace, Labels: labels,
 		Spec: corev1.ServiceSpec{
 			Selector: svcSelector,
 			Ports: []corev1.ServicePort{{
@@ -248,11 +252,15 @@ func (d *k8sDeployer) buildResources(name, workspaceID string) (*appsv1.Deployme
 // would silently mangle env names ("LOG_LEVEL" arrives as "log_level").
 // pytransformer's env is uppercase snake-case throughout, so uppercasing
 // restores the intended names regardless of the case the operator wrote.
-func envVars(env map[string]any) []corev1.EnvVar {
-	upper := make(map[string]string, len(env))
+//
+// own is set after the uppercasing, so it wins over a config key of the same
+// name whatever case that key arrived in.
+func envVars(env map[string]any, own map[string]string) []corev1.EnvVar {
+	upper := make(map[string]string, len(env)+len(own))
 	for name, value := range env {
 		upper[strings.ToUpper(name)] = fmt.Sprint(value)
 	}
+	maps.Copy(upper, own)
 	names := slices.Sorted(maps.Keys(upper))
 	vars := make([]corev1.EnvVar, 0, len(names))
 	for _, name := range names {
@@ -267,7 +275,11 @@ func (d *k8sDeployer) waitReady(ctx context.Context, name string) error {
 	ctx, cancel := context.WithTimeout(ctx, d.config.readinessTimeout.Load())
 	defer cancel()
 
-	ticker := time.NewTicker(readinessPollInterval)
+	// The floor guards against misconfigured reloadable values: NewTicker
+	// panics on a non-positive interval, and anything shorter than 250ms
+	// would only hot-poll the k8s API.
+	interval := max(d.config.readinessPollInterval.Load(), 250*time.Millisecond)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	var lastErr error
 	for {
@@ -296,8 +308,8 @@ func (d *k8sDeployer) waitReady(ctx context.Context, name string) error {
 // already has. It runs on its own bounded timeout, detached from ctx's
 // cancellation, so cleanup still gets a chance to run when ctx is already
 // done (deadline exceeded, caller gone).
-func (d *k8sDeployer) delete(ctx context.Context, name string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
+func (d *k8sDeployer) delete(ctx context.Context, name, workspaceID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.config.deleteTimeout.Load())
 	defer cancel()
 
 	var errs []error
@@ -312,6 +324,8 @@ func (d *k8sDeployer) delete(ctx context.Context, name string) {
 		errs = append(errs, fmt.Errorf("deleting service %s/%s: %w", d.config.namespace, name, err))
 	}
 	if len(errs) > 0 {
+		d.stat.NewTaggedStat("processor_pyt_cleanup_failure_count", stats.CountType,
+			stats.Tags{"workspaceId": workspaceID}).Increment()
 		d.log.Errorn("cleaning up ephemeral pyt deployment; the reaper will collect any orphan",
 			logger.NewStringField("namespace", d.config.namespace),
 			logger.NewStringField("name", name),
@@ -335,6 +349,25 @@ func newInClusterClientset(conf *config.Config) (kubernetes.Interface, error) {
 }
 
 func restConfig(conf *config.Config) (*rest.Config, error) {
+	cfg, err := loadRestConfig(conf)
+	if err != nil {
+		return nil, err
+	}
+	// client-go's default rate limit (5 QPS, burst 10) is sized for CLI use,
+	// and the limiter is shared by every RunOnEphemeral call on this client.
+	// All Forward traffic funnels through the node-0 processor, and each
+	// in-flight run creates, polls, and deletes objects, so a handful of
+	// concurrent runs exhausts the default budget — queued requests then fail
+	// with "client rate limiter Wait returned an error: rate: Wait(n=1) would
+	// exceed context deadline" before ever reaching the apiserver.
+	cfg.QPS = float32(conf.GetIntVar(10, 1, "Processor.pytDeployer.k8sClientQPS"))
+	cfg.Burst = conf.GetIntVar(20, 1, "Processor.pytDeployer.k8sClientBurst")
+	return cfg, nil
+}
+
+// loadRestConfig builds the raw client config: in-cluster by default, falling
+// back to a kubeconfig file for local dev.
+func loadRestConfig(conf *config.Config) (*rest.Config, error) {
 	if conf.GetBoolVar(true, "Processor.pytDeployer.inCluster", "K8S_IN_CLUSTER") {
 		cfg, err := rest.InClusterConfig()
 		if err != nil {

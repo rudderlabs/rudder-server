@@ -54,6 +54,7 @@ type Handle struct {
 	Reporting                  reporter
 	transientSources           transientsource.Service
 	rsourcesService            rsources.JobService
+	rsourcesSyncSettings       rsources.SyncSettingDelegate
 	transformerFeaturesService transformerFeaturesService.FeaturesService
 	debugger                   destinationdebugger.DestinationDebugger
 	adaptiveLimit              func(int64) int64
@@ -65,7 +66,7 @@ type Handle struct {
 	netClientTimeout                   time.Duration
 	transformerTimeout                 time.Duration
 	enableBatching                     bool
-	noOfWorkers                        int
+	defaultNoOfWorkers                 int // handle for overriding the default value in tests
 	eventOrderKeyThreshold             config.ValueLoader[int]
 	eventOrderDisabledStateDuration    config.ValueLoader[time.Duration]
 	eventOrderHalfEnabledStateDuration config.ValueLoader[time.Duration]
@@ -76,44 +77,51 @@ type Handle struct {
 	saveDestinationResponse            bool
 	saveDestinationResponseOverride    config.ValueLoader[bool]
 	reportJobsdbPayload                config.ValueLoader[bool]
+	storeDeliveredWithWarningPayload   config.ValueLoader[bool]
+	// supportsDeliveredWithWarnings mirrors the destination definition's capability flag. Written
+	// by the backend-config subscriber and read by workers, hence atomic.
+	supportsDeliveredWithWarnings atomic.Bool
 
 	diagnosisTickerTime time.Duration
 
 	// state
 
-	logger                         logger.Logger
-	tracer                         stats.Tracer
-	telemetry                      *Diagnostic
-	netHandle                      NetHandle
-	customDestinationManager       customDestinationManager.DestinationManager
-	transformer                    transformer.Transformer
-	destinationsMapMu              sync.RWMutex
-	destinationsMap                map[string]*routerutils.DestinationWithSources // destinationID -> destination
-	connectionsMap                 map[types.SourceDest]types.ConnectionWithID
-	isBackendConfigInitialized     bool
-	backendConfigInitialized       chan bool
-	responseQ                      chan workerJobStatus
-	throttlingCosts                atomic.Pointer[types.EventTypeThrottlingCost]
-	batchSizeHistogramStat         stats.Measurement
-	batchInputCountStat            stats.Measurement
-	batchOutputCountStat           stats.Measurement
-	routerTransformInputCountStat  stats.Measurement
-	routerTransformOutputCountStat stats.Measurement
-	batchInputOutputDiffCountStat  stats.Measurement
-	routerResponseTransformStat    stats.Measurement
-	processRequestsHistogramStat   stats.Measurement
-	processRequestsCountStat       stats.Measurement
-	processJobsHistogramStat       stats.Measurement
-	processJobsCountStat           stats.Measurement
-	throttlingErrorStat            stats.Measurement
-	throttledStat                  stats.Measurement
-	isolationStrategy              isolation.Strategy
-	backgroundGroup                *errgroup.Group
-	backgroundCtx                  context.Context
-	backgroundCancel               context.CancelFunc
-	backgroundWait                 func() error
-	startEnded                     chan struct{}
-	newBarrierFn                   func() *eventorder.Barrier
+	logger                          logger.Logger
+	tracer                          stats.Tracer
+	telemetry                       *Diagnostic
+	netHandle                       NetHandle
+	customDestinationManager        customDestinationManager.DestinationManager
+	transformer                     transformer.Transformer
+	destinationsMapMu               sync.RWMutex
+	destinationsMap                 map[string]*routerutils.DestinationWithSources // destinationID -> destination
+	connectionsMap                  map[types.SourceDest]types.ConnectionWithID
+	isBackendConfigInitialized      bool
+	backendConfigInitialized        chan bool
+	responseQ                       chan workerJobStatus
+	throttlingCosts                 atomic.Pointer[types.EventTypeThrottlingCost]
+	batchSizeHistogramStat          stats.Measurement
+	batchInputCountStat             stats.Measurement
+	batchOutputCountStat            stats.Measurement
+	routerTransformInputCountStat   stats.Measurement
+	routerTransformOutputCountStat  stats.Measurement
+	batchInputOutputDiffCountStat   stats.Measurement
+	routerResponseTransformStat     stats.Measurement
+	processRequestsHistogramStat    stats.Measurement
+	processRequestsCountStat        stats.Measurement
+	processJobsHistogramStat        stats.Measurement
+	processJobsCountStat            stats.Measurement
+	throttlingErrorStat             stats.Measurement
+	throttledStat                   stats.Measurement
+	statusDowngradedStat            func(from, to int) stats.Counter
+	deliveryPayloadMaskingStat      func(reason string) stats.Counter
+	reportingSampleEventMaskingStat func(reason string) stats.Counter
+	isolationStrategy               isolation.Strategy
+	backgroundGroup                 *errgroup.Group
+	backgroundCtx                   context.Context
+	backgroundCancel                context.CancelFunc
+	backgroundWait                  func() error
+	startEnded                      chan struct{}
+	newBarrierFn                    func() *eventorder.Barrier
 
 	eventOrderingDisabledForWorkspace   func(workspaceID string) bool
 	eventOrderingDisabledForDestination func(destinationID string) bool
@@ -441,7 +449,6 @@ func (rt *Handle) stopIteration(err error, destinationID string) bool {
 func (rt *Handle) commitStatusList(workerJobStatuses *[]workerJobStatus) {
 	reportMetrics := make([]*utilTypes.PUReportedMetric, 0)
 	connectionDetailsMap := make(map[string]*utilTypes.ConnectionDetails)
-	transformedAtMap := make(map[string]string)
 	statusDetailsMap := make(map[string]*utilTypes.StatusDetail)
 	var completedJobsList []*jobsdb.JobT
 	var statusList []*jobsdb.JobStatusT
@@ -472,13 +479,12 @@ func (rt *Handle) commitStatusList(workerJobStatuses *[]workerJobStatus) {
 				SourceCategory:          parameters.SourceCategory,
 			}
 			connectionDetailsMap[key] = cd
-			transformedAtMap[key] = parameters.TransformAt
 		}
 		sd, ok := statusDetailsMap[key]
 		if !ok {
-			sampleEvent := workerJobStatus.payload
-			if rt.transientSources.Apply(parameters.SourceID) {
-				sampleEvent = routerutils.EmptyPayload
+			sampleEvent := routerutils.EmptyPayload
+			if !rt.transientSources.Apply(parameters.SourceID) {
+				sampleEvent = rt.maskReportingSampleEvent(workerJobStatus.payload)
 			}
 			sd = &utilTypes.StatusDetail{
 				Status:         workerJobStatus.status.JobState,
@@ -535,15 +541,9 @@ func (rt *Handle) commitStatusList(workerJobStatuses *[]workerJobStatus) {
 	// REPORTING - ROUTER - START
 	utilTypes.AssertSameKeys(connectionDetailsMap, statusDetailsMap)
 	for k, cd := range connectionDetailsMap {
-		var inPu string
-		if transformedAtMap[k] == "processor" {
-			inPu = utilTypes.DEST_TRANSFORMER
-		} else {
-			inPu = utilTypes.EVENT_FILTER
-		}
 		m := &utilTypes.PUReportedMetric{
 			ConnectionDetails: *cd,
-			PUDetails:         *utilTypes.CreatePUDetails(inPu, utilTypes.ROUTER, true, false),
+			PUDetails:         *utilTypes.CreatePUDetails(utilTypes.ROUTER, true, false),
 			StatusDetail:      statusDetailsMap[k],
 		}
 		if m.StatusDetail.Count != 0 {
@@ -751,6 +751,22 @@ func (rt *Handle) drainOrRetryLimitReached(createdAt time.Time, destID, sourceJo
 		return true, "retry limit reached"
 	}
 	return false, ""
+}
+
+// transformerProxyEnabled reports whether jobs for this destination type should be delivered
+// through the transformer proxy.
+//
+// The transformer's declaration wins: a destination it declares is proxied without consulting the
+// environment. Router.<DEST>.transformerProxy is the fallback for destinations it does not declare.
+//
+// It reads the features service on each call rather than caching, as RouterTransform and
+// Regulations do, so that upgrading the transformer to an image which newly declares (or stops
+// declaring) a destination takes effect on the next features poll rather than at the next restart.
+func (rt *Handle) transformerProxyEnabled() bool {
+	if rt.transformerFeaturesService.TransformerProxy(rt.destType) {
+		return true
+	}
+	return rt.reloadableConfig.transformerProxy.Load()
 }
 
 func (rt *Handle) retryLimitReached(status *jobsdb.JobStatusT) bool {

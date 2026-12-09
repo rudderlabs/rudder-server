@@ -47,6 +47,7 @@ func (rt *Handle) Setup(
 	jobsDB jobsdb.JobsDB,
 	transientSources transientsource.Service,
 	rsourcesService rsources.JobService,
+	rsourcesSyncSettings rsources.SyncSettingDelegate,
 	transformerFeaturesService transformerFeaturesService.FeaturesService,
 	debugger destinationdebugger.DestinationDebugger,
 	throttlerFactory throttler.Factory,
@@ -61,6 +62,7 @@ func (rt *Handle) Setup(
 
 	rt.transientSources = transientSources
 	rt.rsourcesService = rsourcesService
+	rt.rsourcesSyncSettings = rsourcesSyncSettings
 	rt.transformerFeaturesService = transformerFeaturesService
 
 	rt.jobsDB = jobsDB
@@ -99,8 +101,11 @@ func (rt *Handle) Setup(
 	if value, ok := destinationDefinition.Config["saveDestinationResponse"].(bool); ok {
 		rt.saveDestinationResponse = value
 	}
+	if value, ok := destinationDefinition.Config["supportsDeliveredWithWarnings"].(bool); ok {
+		rt.supportsDeliveredWithWarnings.Store(value)
+	}
 	rt.guaranteeUserEventOrder = getRouterConfigBool("guaranteeUserEventOrder", rt.destType, true)
-	rt.noOfWorkers = getRouterConfigInt("noOfWorkers", destType, 64)
+	rt.defaultNoOfWorkers = 64
 	rt.maxNoOfJobsPerChannel = getRouterConfigInt("maxNoOfJobsPerChannel", destType, 10000)
 	rt.noOfJobsPerChannel = getRouterConfigInt("noOfJobsPerChannel", destType, 1000)
 	if rt.noOfJobsPerChannel > rt.maxNoOfJobsPerChannel { // if noOfJobsPerChannel is more than max, set it as the new max
@@ -123,6 +128,7 @@ func (rt *Handle) Setup(
 	rt.eventOrderHalfEnabledStateDuration = config.GetReloadableDurationVar(10, time.Minute, getRouterConfigKeys("eventOrderHalfEnabledStateDuration", destType)...)
 	rt.deliveryThrottlerTimeout = config.GetReloadableDurationVar(5, time.Minute, getRouterConfigKeys("deliveryThrottlerTimeout", destType)...)
 	rt.reportJobsdbPayload = config.GetReloadableBoolVar(true, getRouterConfigKeys("reportJobsdbPayload", destType)...)
+	rt.storeDeliveredWithWarningPayload = config.GetReloadableBoolVar(false, getRouterConfigKeys("storeDeliveredWithWarningPayload", destType)...)
 	rt.saveDestinationResponseOverride = config.GetReloadableBoolVar(false, getRouterConfigKeys("saveDestinationResponseOverride", destType)...)
 
 	statTags := stats.Tags{"destType": rt.destType}
@@ -133,6 +139,25 @@ func (rt *Handle) Setup(
 	rt.routerTransformInputCountStat = stats.Default.NewTaggedStat("router_transform_num_input_jobs", stats.CountType, statTags)
 	rt.routerTransformOutputCountStat = stats.Default.NewTaggedStat("router_transform_num_output_jobs", stats.CountType, statTags)
 	rt.batchInputOutputDiffCountStat = stats.Default.NewTaggedStat("router_batch_input_output_diff_jobs", stats.CountType, statTags)
+	rt.statusDowngradedStat = func(from, to int) stats.Counter {
+		return stats.Default.NewTaggedStat("router_status_downgraded_count", stats.CountType, stats.Tags{
+			"destType": rt.destType,
+			"from":     strconv.Itoa(from),
+			"to":       strconv.Itoa(to),
+		})
+	}
+	rt.deliveryPayloadMaskingStat = func(reason string) stats.Counter {
+		return stats.Default.NewTaggedStat("router_delivery_payload_masking", stats.CountType, stats.Tags{
+			"destType": rt.destType,
+			"reason":   reason,
+		})
+	}
+	rt.reportingSampleEventMaskingStat = func(reason string) stats.Counter {
+		return stats.Default.NewTaggedStat("router_reporting_sample_event_masking", stats.CountType, stats.Tags{
+			"destType": rt.destType,
+			"reason":   reason,
+		})
+	}
 	rt.processJobsHistogramStat = stats.Default.NewTaggedStat("router_process_jobs_hist", stats.HistogramType, statTags)
 	rt.processJobsCountStat = stats.Default.NewTaggedStat("router_process_jobs_count", stats.CountType, statTags)
 	rt.processRequestsHistogramStat = stats.Default.NewTaggedStat("router_process_requests_hist", stats.HistogramType, statTags)
@@ -182,7 +207,7 @@ func (rt *Handle) Setup(
 		return eventorder.NewBarrier(eventorder.WithMetadata(map[string]string{
 			"destType":         rt.destType,
 			"batching":         strconv.FormatBool(rt.enableBatching),
-			"transformerProxy": strconv.FormatBool(rt.reloadableConfig.transformerProxy.Load()),
+			"transformerProxy": strconv.FormatBool(rt.transformerProxyEnabled()),
 		}),
 			eventorder.WithEventOrderKeyThreshold(rt.eventOrderKeyThreshold),
 			eventorder.WithDisabledStateDuration(rt.eventOrderDisabledStateDuration),
@@ -335,6 +360,8 @@ func (rt *Handle) setupReloadableVars() {
 	rt.reloadableConfig.sourcesRetryTimeWindow = config.GetReloadableDurationVar(1, time.Minute, getRouterConfigKeys("RSources.retryTimeWindow", rt.destType)...)
 	rt.reloadableConfig.maxDSQuerySize = config.GetReloadableIntVar(10, 1, getRouterConfigKeys("maxDSQuery", rt.destType)...)
 	rt.reloadableConfig.transformerProxy = config.GetReloadableBoolVar(false, getRouterConfigKeys("transformerProxy", rt.destType)...)
+	rt.reloadableConfig.disableEventDeliveryUploadMasking = config.GetReloadableBoolVar(false, getRouterConfigKeys("disableEventDeliveryUploadMasking", rt.destType)...)
+	rt.reloadableConfig.enableReportingSampleEventMasking = config.GetReloadableBoolVar(true, getRouterConfigKeys("enableReportingSampleEventMasking", rt.destType)...)
 	rt.reloadableConfig.skipRtAbortAlertForTransformation = config.GetReloadableBoolVar(false, getRouterConfigKeys("skipRtAbortAlertForTf", rt.destType)...)
 	rt.reloadableConfig.skipRtAbortAlertForDelivery = config.GetReloadableBoolVar(false, getRouterConfigKeys("skipRtAbortAlertForDelivery", rt.destType)...)
 	rt.reloadableConfig.jobQueryBatchSize = config.GetReloadableIntVar(10000, 1, getRouterConfigKeys("jobQueryBatchSize", rt.destType)...)
@@ -350,9 +377,9 @@ func (rt *Handle) setupReloadableVars() {
 	rt.reloadableConfig.failingJobsPenaltySleep = config.GetReloadableDurationVar(2000, time.Millisecond, getRouterConfigKeys("failingJobsPenaltySleep", rt.destType)...)
 	rt.reloadableConfig.failingJobsPenaltyThreshold = config.GetReloadableFloat64Var(0.6, getRouterConfigKeys("failingJobsPenaltyThreshold", rt.destType)...)
 	rt.reloadableConfig.oauthV2ExpirationTimeDiff = config.GetReloadableDurationVar(5, time.Minute, getRouterConfigKeys("oauth.expirationTimeDiff", rt.destType)...)
-	rt.reloadableConfig.enableDynamicBufferSizeCalculator = config.GetReloadableBoolVar(true, getHierarchicalRouterConfigKeys(rt.destType, "enableDynamicBufferSizeCalculator", "enableExperimentalBufferSizeCalculator")...)
-	rt.reloadableConfig.dynamicBufferSizeScalingFactor = config.GetReloadableFloat64Var(2.0, getHierarchicalRouterConfigKeys(rt.destType, "dynamicBufferSizeScalingFactor", "experimentalBufferSizeScalingFactor")...)
-	rt.reloadableConfig.dynamicBufferSizeMinimum = config.GetReloadableIntVar(500, 1, getHierarchicalRouterConfigKeys(rt.destType, "dynamicBufferSizeMinimum", "experimentalBufferSizeMinimum")...)
+	rt.reloadableConfig.dynamicBufferSizeScalingFactor = config.GetReloadableFloat64Var(2.0, getRouterConfigKeys("dynamicBufferSizeScalingFactor", rt.destType)...)
+	rt.reloadableConfig.dynamicBufferSizeMinimum = config.GetReloadableIntVar(500, 1, getRouterConfigKeys("dynamicBufferSizeMinimum", rt.destType)...)
+	rt.reloadableConfig.dynamicBufferSizeLowThroughput = config.GetReloadableIntVar(5, 1, getRouterConfigKeys("dynamicBufferSizeLowThroughput", rt.destType)...)
 	rt.diagnosisTickerTime = config.GetDurationVar(60, time.Second, "Diagnostics.routerTimePeriod", "Diagnostics.routerTimePeriodInS")
 	rt.netClientTimeout = config.GetDurationVar(10, time.Second,
 		"Router."+rt.destType+".httpTimeout",
@@ -474,6 +501,9 @@ func (rt *Handle) backendConfigSubscriber() {
 
 						if value, ok := destination.DestinationDefinition.Config["saveDestinationResponse"].(bool); ok {
 							rt.saveDestinationResponse = value
+						}
+						if value, ok := destination.DestinationDefinition.Config["supportsDeliveredWithWarnings"].(bool); ok {
+							rt.supportsDeliveredWithWarnings.Store(value)
 						}
 
 						// Config key "throttlingCost" is expected to have the eventType as the first key and the call type

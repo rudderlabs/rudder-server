@@ -19,6 +19,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/bytesize"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/rudder-go-kit/stats/metric"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
@@ -44,7 +45,8 @@ type worker struct {
 	rt     *Handle // handle to router
 	logger logger.Logger
 
-	workLoopThroughput stats.Histogram // stat to record throughput of the worker's processing loop
+	workLoopThroughput stats.Histogram            // stat to record throughput of the worker's processing loop
+	maxJobsPerCall     metric.SimpleMovingAverage // average of the most jobs a transformer call carried per batch in the work loop
 
 	ctx          context.Context    // context for the worker
 	cancelFunc   context.CancelFunc // cancel function for the worker context
@@ -96,6 +98,7 @@ func (w *worker) acceptWorkerJob(workerJob workerJob) *types.RouterJobT {
 			WorkspaceId:   job.WorkspaceId,
 			PartitionID:   job.PartitionID,
 			CustomVal:     job.CustomVal,
+			DrainReason:   abortReason,
 		}
 		// Enhancing job parameter with the drain reason.
 		job.Parameters = routerutils.EnhanceJSON(job.Parameters, "stage", "router")
@@ -228,6 +231,7 @@ func (w *worker) workLoop() {
 		process:                  w.process,
 		acceptWorkerJob:          w.acceptWorkerJob,
 		throughputStat:           w.workLoopThroughput,
+		maxJobsPerCall:           w.maxJobsPerCall,
 	}
 	wl.runLoop() // start the worker loop
 }
@@ -369,7 +373,7 @@ func (w *worker) process(destinationJobs []types.DestinationJobT) {
 
 	ctx := context.TODO() // TODO: use w.ctx and handle graceful shutdown scenario
 
-	transformerProxy := w.rt.reloadableConfig.transformerProxy.Load()
+	transformerProxy := w.rt.transformerProxyEnabled()
 
 	traces := make(map[string]stats.TraceSpan)
 	defer func() {
@@ -504,7 +508,7 @@ func (w *worker) process(destinationJobs []types.DestinationJobT) {
 						for i, val := range result {
 							w.logger.Debugn(`responseTransform status`,
 								obskit.DestinationType(w.rt.destType),
-								logger.NewBoolField("transformerProxy", w.rt.reloadableConfig.transformerProxy.Load()))
+								logger.NewBoolField("transformerProxy", w.rt.transformerProxyEnabled()))
 							errorAt = routerutils.ERROR_AT_DEL
 							endpointPath := val.EndpointPath
 							if endpointPath == "" {
@@ -525,7 +529,7 @@ func (w *worker) process(destinationJobs []types.DestinationJobT) {
 								attemptedJobs += len(destinationJob.JobMetadataArray)
 								resp := w.proxyRequest(ctx, destinationJob, val)
 								// Record the new transformer_outgoing_request metrics
-								w.recordTransformerOutgoingRequestMetrics(val, destinationJob, resp.ProxyRequestStatusCode, time.Since(rdlTime))
+								w.recordTransformerOutgoingRequestMetrics(val, destinationJob, resp.DeliveryStatusCode(), time.Since(rdlTime))
 
 								maps.Copy(dontBatchDirectives, resp.DontBatchDirectives)
 								respStatusCodes, respBodyTemps, respContentType = resp.RespStatusCodes, resp.RespBodys, resp.RespContentType
@@ -546,6 +550,16 @@ func (w *worker) process(destinationJobs []types.DestinationJobT) {
 								attemptedJobs += len(destinationJob.JobMetadataArray)
 								resp := w.rt.netHandle.SendPost(sendCtx, val)
 								cancel()
+								if resp.CompressedPayloadSize > 0 {
+									tags := stats.Tags{
+										"destType":     w.rt.destType,
+										"endpointPath": val.EndpointPath,
+										"workspaceID":  destinationJob.JobMetadataArray[0].WorkspaceID,
+									}
+									stats.Default.NewTaggedStat("router_delivery_uncompressed_payload_size_bytes", stats.HistogramType, tags).Observe(float64(resp.UncompressedPayloadSize))
+									stats.Default.NewTaggedStat("router_delivery_compressed_payload_size_bytes", stats.HistogramType, tags).Observe(float64(resp.CompressedPayloadSize))
+									stats.Default.NewTaggedStat("router_delivery_compression_duration_seconds", stats.HistogramType, tags).Observe(resp.CompressionDuration.Seconds())
+								}
 								respStatusCode, respBodyTemp, respContentType = resp.StatusCode, string(resp.ResponseBody), resp.ResponseContentType
 
 								// Record the new transformer_outgoing_request metrics
@@ -793,7 +807,7 @@ func (w *worker) proxyRequest(ctx context.Context, destinationJob types.Destinat
 		})
 	}
 	proxyReqparams := &transformer.ProxyRequestParams{
-		DestName: w.rt.destType,
+		DestType: w.rt.destType,
 		ResponseData: transformer.ProxyRequestPayload{
 			PostParametersT:    val,
 			Metadata:           m,
@@ -802,7 +816,7 @@ func (w *worker) proxyRequest(ctx context.Context, destinationJob types.Destinat
 		},
 		Destination: &destinationJob.Destination,
 		Connection:  destinationJob.Connection,
-		Adapter:     transformer.NewTransformerProxyAdapter(w.rt.transformerFeaturesService.TransformerProxyVersion(), w.rt.logger),
+		Adapter:     transformer.NewTransformerProxyAdapter(w.rt.transformerFeaturesService.TransformerProxyVersion()),
 	}
 	rtlTime := time.Now()
 
@@ -817,6 +831,20 @@ func (w *worker) hydrateRespStatusCodes(destinationJob types.DestinationJobT, re
 		if _, ok := respStatusCodes[metadata.JobID]; !ok {
 			respStatusCodes[metadata.JobID] = http.StatusInternalServerError
 			respBodys[metadata.JobID] = "Response for this job is expected but not found"
+		}
+	}
+}
+
+// gateDeliveredWithWarning downgrades 296 (Delivered with Warning) to 200 when
+// the destination definition has not enabled support for this status.
+func (w *worker) gateDeliveredWithWarning(destinationJob types.DestinationJobT, respStatusCodes map[int64]int) {
+	if w.rt.supportsDeliveredWithWarnings.Load() {
+		return
+	}
+	for _, metadata := range destinationJob.JobMetadataArray {
+		if respStatusCodes[metadata.JobID] == utilTypes.DeliveredWithWarningCode {
+			respStatusCodes[metadata.JobID] = http.StatusOK
+			w.rt.statusDowngradedStat(utilTypes.DeliveredWithWarningCode, http.StatusOK).Count(1)
 		}
 	}
 }
@@ -838,6 +866,7 @@ func (w *worker) updateFailedJobOrderKeys(failedJobOrderKeys map[eventorder.Barr
 
 func (w *worker) prepareRouterJobResponses(destinationJob types.DestinationJobT, respStatusCodes map[int64]int, respBodys map[int64]string, errorAt string) []*JobResponse {
 	w.hydrateRespStatusCodes(destinationJob, respStatusCodes, respBodys)
+	w.gateDeliveredWithWarning(destinationJob, respStatusCodes)
 
 	// Failure - Save response body
 	// Success - Skip saving response body
@@ -932,7 +961,7 @@ func (w *worker) allowRouterAbortedAlert(errorAt string) bool {
 	case routerutils.ERROR_AT_TF:
 		return !w.rt.reloadableConfig.skipRtAbortAlertForTransformation.Load()
 	case routerutils.ERROR_AT_DEL:
-		return !w.rt.reloadableConfig.transformerProxy.Load() && !w.rt.reloadableConfig.skipRtAbortAlertForDelivery.Load()
+		return !w.rt.transformerProxyEnabled() && !w.rt.reloadableConfig.skipRtAbortAlertForDelivery.Load()
 	default:
 		return true
 	}
@@ -984,13 +1013,23 @@ func (w *worker) postStatusOnResponseQ(respStatusCode int, destinationJob *types
 		if respStatusCode == utilTypes.FilterEventCode {
 			status.JobState = jobsdb.Filtered.State
 		}
+		// For 296 (Delivered with Warning) report the transformed delivery body actually sent to
+		// the destination, so the warnings UX can surface it. Gated by a per-destType opt-in flag
+		// (default off); every other success code keeps reporting the router input payload unchanged.
+		payload := inputPayload
+		if respStatusCode == utilTypes.DeliveredWithWarningCode && w.rt.storeDeliveredWithWarningPayload.Load() {
+			payload = destinationJob.Message
+			status.ErrorResponse = misc.UpdateJSONWithNewKeyVal(status.ErrorResponse, "payloadStage", "delivery")
+		}
+		// Non-296 success responses intentionally omit a payloadStage marker (e.g. "router_input"):
+		// it isn't surfaced in the UI, so we skip setting it for now.
 		w.logger.Debugn("sending success status to response")
 		w.rt.responseQ <- workerJobStatus{
 			userID:     destinationJobMetadata.UserID,
 			worker:     w,
 			job:        destinationJobMetadata.JobT,
 			status:     status,
-			payload:    inputPayload,
+			payload:    payload,
 			statTags:   destinationJob.StatTags,
 			parameters: destinationJobMetadata.Parameters,
 		}
@@ -1116,6 +1155,7 @@ func (w *worker) sendEventDeliveryStat(destinationJobMetadata *types.JobMetadata
 func (w *worker) sendDestinationResponseToConfigBackend(payload json.RawMessage, destinationJobMetadata *types.JobMetadataT, status *jobsdb.JobStatusT, sourceIDs []string) {
 	// Sending destination response to config backend
 	if status.ErrorCode != fmt.Sprint(types.RouterUnMarshalErrorCode) {
+		payload = w.maskDeliveryPayload(payload)
 		deliveryStatus := destinationdebugger.DeliveryStatusT{
 			DestinationID: destinationJobMetadata.DestinationID,
 			SourceID:      strings.Join(sourceIDs, ","),
@@ -1144,7 +1184,7 @@ func (w *worker) ReserveSlot() *reservedSlot {
 
 func (w *worker) trackStuckDelivery() chan struct{} {
 	var d time.Duration
-	if w.rt.reloadableConfig.transformerProxy.Load() {
+	if w.rt.transformerProxyEnabled() {
 		d = (w.rt.transformerTimeout + w.rt.netClientTimeout) * 2
 	} else {
 		d = w.rt.netClientTimeout * 2
@@ -1207,7 +1247,7 @@ func (w *worker) recordTransformerOutgoingRequestMetrics(
 
 	labels := deliveryMetricLabels{
 		DestType:         w.rt.destType,
-		TransformerProxy: w.rt.reloadableConfig.transformerProxy.Load(),
+		TransformerProxy: w.rt.transformerProxyEnabled(),
 		EndpointPath:     postParams.EndpointPath,
 		StatusCode:       respStatus,
 		RequestMethod:    postParams.RequestMethod,

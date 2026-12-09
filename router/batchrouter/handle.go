@@ -37,9 +37,12 @@ import (
 	routerutils "github.com/rudderlabs/rudder-server/router/utils"
 	destinationdebugger "github.com/rudderlabs/rudder-server/services/debugger/destination"
 	"github.com/rudderlabs/rudder-server/services/diagnostics"
+	oauthv2 "github.com/rudderlabs/rudder-server/services/oauth/v2"
 	"github.com/rudderlabs/rudder-server/services/rsources"
 	"github.com/rudderlabs/rudder-server/services/transientsource"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
 	"github.com/rudderlabs/rudder-server/utils/workerpool"
@@ -49,25 +52,37 @@ import (
 
 const module = "batch_router"
 
+type asyncManagerFactory func(
+	*config.Config,
+	logger.Logger,
+	stats.Stats,
+	*backendconfig.DestinationT,
+	backendconfig.BackendConfig,
+	oauthv2.SecretVersionProvider,
+) (asynccommon.AsyncDestinationManager, error)
+
 type Handle struct {
 	destType string
 	// dependencies
 
-	conf               *config.Config
-	logger             logger.Logger
-	netHandle          *http.Client
-	jobsDB             jobsdb.JobsDB
-	reporting          types.Reporting
-	backendConfig      backendconfig.BackendConfig
-	fileManagerFactory filemanager.Factory
-	transientSources   transientsource.Service
-	rsourcesService    rsources.JobService
-	warehouseClient    *client.Warehouse
-	debugger           destinationdebugger.DestinationDebugger
-	Diagnostics        diagnostics.DiagnosticsI
-	adaptiveLimit      func(int64) int64
-	isolationStrategy  isolation.Strategy
-	now                func() time.Time
+	conf                 *config.Config
+	logger               logger.Logger
+	netHandle            *http.Client
+	jobsDB               jobsdb.JobsDB
+	reporting            types.Reporting
+	backendConfig        backendconfig.BackendConfig
+	fileManagerFactory   filemanager.Factory
+	transientSources     transientsource.Service
+	rsourcesService      rsources.JobService
+	rsourcesSyncSettings rsources.SyncSettingDelegate
+	warehouseClient      *client.Warehouse
+	debugger             destinationdebugger.DestinationDebugger
+	Diagnostics          diagnostics.DiagnosticsI
+	adaptiveLimit        func(int64) int64
+	isolationStrategy    isolation.Strategy
+	now                  func() time.Time
+	asyncManagerFactory  asyncManagerFactory
+	secretVersions       secretVersions
 
 	// configuration
 
@@ -77,6 +92,7 @@ type Handle struct {
 	maxFailedCountForSourcesJob  config.ValueLoader[int]
 	asyncUploadTimeout           config.ValueLoader[time.Duration]
 	asyncUploadWorkerTimeout     config.ValueLoader[time.Duration]
+	invalidManagerRetryInterval  config.ValueLoader[time.Duration]
 	retryTimeWindow              config.ValueLoader[time.Duration]
 	sourcesRetryTimeWindow       config.ValueLoader[time.Duration]
 	schemaGenerationWorkers      config.ValueLoader[int]
@@ -96,6 +112,7 @@ type Handle struct {
 	datePrefixOverride           config.ValueLoader[string]
 	customDatePrefix             config.ValueLoader[string]
 	maxImportingQueryIterations  config.ValueLoader[int]
+	writeImportIDRefs            config.ValueLoader[bool]
 
 	drainer routerutils.Drainer
 
@@ -113,13 +130,16 @@ type Handle struct {
 	destinationsMap          map[string]*routerutils.DestinationWithSources // destinationID -> destination
 	connectionWHNamespaceMap map[string]string                              // connectionIdentifier -> warehouseConnectionIdentifier(+namepsace)
 	uploadIntervalMap        map[string]time.Duration
+	asyncDestinations        map[string]*asyncDestination // destinationID -> destination, used by async workers only
 
 	encounteredMergeRuleMapMu sync.Mutex
 	encounteredMergeRuleMap   map[string]map[string]bool
 
 	limiter struct {
-		read   kitsync.Limiter
-		upload kitsync.Limiter
+		read        kitsync.Limiter
+		upload      kitsync.Limiter
+		asyncUpload kitsync.Limiter // uploads of async workers at the same time
+		asyncPoll   kitsync.Limiter // polls of async workers at the same time
 	}
 
 	batchRequestsMetricMu sync.RWMutex
@@ -132,13 +152,14 @@ type Handle struct {
 
 	diagnosisTicker          *time.Ticker
 	uploadedRawDataJobsCache map[string]map[string]bool
-	asyncDestinationStruct   map[string]*asynccommon.AsyncDestinationStruct
 
-	asyncPollTimeStat           stats.Measurement
-	asyncFailedJobsTimeStat     stats.Measurement
-	asyncSuccessfulJobCount     stats.Measurement
-	asyncFailedJobCount         stats.Measurement
-	asyncAbortedJobCount        stats.Measurement
+	asyncDestinationStruct map[string]*asynccommon.AsyncDestinationStruct
+
+	// asyncWorkerEnabled is true when each destination of this async type is served by its own async worker, which
+	// fetches, uploads and polls its own batches. The upload and poll loops don't run then.
+	asyncWorkerEnabled bool
+	asyncCalls         *asyncCallTracker
+
 	asyncGetImportingIterations stats.Measurement
 }
 
@@ -148,7 +169,11 @@ func (brt *Handle) mainLoop(ctx context.Context) {
 		brt.now = timeutil.Now
 	}
 
-	pool := workerpool.New(ctx, func(partition string) workerpool.Worker { return newWorker(partition, brt.logger, brt) }, brt.logger)
+	newWorkerFn := func(partition string) workerpool.Worker { return newWorker(partition, brt.logger, brt) }
+	if brt.asyncWorkerEnabled {
+		newWorkerFn = brt.asyncWorkerSupplier(ctx)
+	}
+	pool := workerpool.New(ctx, newWorkerFn, brt.logger)
 	defer pool.Shutdown()
 	pingFrequency := time.Duration(0)
 	for {
@@ -364,6 +389,13 @@ func (brt *Handle) upload(provider string, batchJobs *BatchedJobs, isWarehouse b
 
 	brt.logger.Debugn("BRT: Logged to local file", logger.NewStringField("gzipFilePath", gzipFilePath))
 	useRudderStorage := isWarehouse && misc.IsConfiguredToUseRudderObjectStorage(batchJobs.Connection.Destination.Config)
+	if err := testconfig.CheckDestinationStorage(brt.conf, stats.Default, &batchJobs.Connection.Destination, provider, useRudderStorage); err != nil {
+		return UploadResult{
+			Error:          err,
+			LocalFilePaths: []string{gzipFilePath},
+		}
+	}
+	dialer := privateip.NewFileManagerDialer(brt.conf, provider)
 	uploader, err := brt.fileManagerFactory(&filemanager.Settings{
 		Provider: provider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
@@ -372,7 +404,8 @@ func (brt *Handle) upload(provider string, batchJobs *BatchedJobs, isWarehouse b
 			UseRudderStorage: useRudderStorage,
 			WorkspaceID:      batchJobs.Connection.Destination.WorkspaceID,
 		}),
-		Conf: brt.conf,
+		Conf:   brt.conf,
+		Dialer: dialer,
 	})
 	if err != nil {
 		return UploadResult{
@@ -494,7 +527,7 @@ func (brt *Handle) resolveDatePrefixOverride(workspaceID, destinationID string) 
 }
 
 // pingWarehouse notifies the warehouse about a new data upload (staging files)
-func (brt *Handle) pingWarehouse(batchJobs *BatchedJobs, output UploadResult) (err error) {
+func (brt *Handle) pingWarehouse(ctx context.Context, batchJobs *BatchedJobs, output UploadResult) (err error) {
 	schemaMap := brt.generateSchemaMap(batchJobs)
 	var sampleParameters routerutils.JobParameters
 	err = jsonrs.Unmarshal(batchJobs.Jobs[0].Parameters, &sampleParameters)
@@ -525,7 +558,7 @@ func (brt *Handle) pingWarehouse(batchJobs *BatchedJobs, output UploadResult) (e
 		payload.TimeWindow = batchJobs.TimeWindow
 	}
 
-	err = brt.warehouseClient.Process(context.TODO(), payload)
+	err = brt.warehouseClient.Process(ctx, payload)
 	if err != nil {
 		brt.logger.Errorn("BRT: Failed to route staging file", obskit.Error(err))
 		return err
@@ -592,10 +625,12 @@ func (brt *Handle) updateJobStatus(batchJobs *BatchedJobs, isWarehouse bool, err
 			brt.logger.Debugn("BRT: Outgoing traffic disabled", obskit.SourceID(batchJobs.Connection.Source.ID), logger.NewStringField("date", time.Now().Format("01-02-2006")))
 			batchJobState = jobsdb.Succeeded.State
 			errorResp = fmt.Appendf(nil, `{"success":"%s"}`, errOccurred.Error()) // skipcq: GO-R4002
-		case errors.Is(errOccurred, filemanager.ErrInvalidServiceProvider):
+		case errors.Is(errOccurred, filemanager.ErrInvalidServiceProvider), errors.Is(errOccurred, testconfig.ErrBlocked), errors.Is(errOccurred, privateip.ErrDenied):
 			brt.logger.Warnn("BRT: Destination error", logger.NewStringField("destinationDisplayName", batchJobs.Connection.Destination.DestinationDefinition.DisplayName), obskit.Error(errOccurred), obskit.DestinationID(batchJobs.Connection.Destination.ID), logger.NewStringField("date", time.Now().Format("01-02-2006")))
 			batchJobState = jobsdb.Aborted.State
-			errorResp = fmt.Appendf(nil, `{"reason":"%s"}`, errOccurred.Error()) // skipcq: GO-R4002
+			errorResp, _ = jsonrs.Marshal(struct {
+				Reason string `json:"reason"`
+			}{Reason: errOccurred.Error()})
 		default:
 			brt.logger.Errorn("BRT: Error uploading to object storage", obskit.Error(errOccurred), obskit.SourceID(batchJobs.Connection.Source.ID))
 			if batchJobs.JobState != "" {
@@ -617,11 +652,19 @@ func (brt *Handle) updateJobStatus(batchJobs *BatchedJobs, isWarehouse bool, err
 
 	var statusList []*jobsdb.JobStatusT
 
+	// warehouseServiceFailedSince is captured under the same lock that sets it, and the
+	// abort check below uses this local copy rather than re-reading the field. The field is
+	// shared by every destination of this destType, and any warehouse batch that is not a
+	// ping failure zeroes it, so a concurrent success could otherwise reset it between the
+	// write and the read - leaving the check to compare against the zero time.Time, which is
+	// ~2000 years in the past and trivially exceeds any retry window.
+	var warehouseServiceFailedSince time.Time
 	if isWarehouse && notifyWarehouseErr {
 		brt.warehouseServiceFailedTimeMu.Lock()
 		if brt.warehouseServiceFailedTime.IsZero() {
 			brt.warehouseServiceFailedTime = time.Now()
 		}
+		warehouseServiceFailedSince = brt.warehouseServiceFailedTime
 		brt.warehouseServiceFailedTimeMu.Unlock()
 	} else if isWarehouse {
 		brt.warehouseServiceFailedTimeMu.Lock()
@@ -632,7 +675,6 @@ func (brt *Handle) updateJobStatus(batchJobs *BatchedJobs, isWarehouse bool, err
 	var err error
 	reportMetrics := make([]*types.PUReportedMetric, 0)
 	connectionDetailsMap := make(map[string]*types.ConnectionDetails)
-	transformedAtMap := make(map[string]string)
 	statusDetailsMap := make(map[string]*types.StatusDetail)
 	jobStateCounts := make(map[string]int)
 	jobIDConnectionDetailsMap := make(map[int64]jobsdb.ConnectionID)
@@ -663,15 +705,13 @@ func (brt *Handle) updateJobStatus(batchJobs *BatchedJobs, isWarehouse bool, err
 			}
 			if notifyWarehouseErr && isWarehouse {
 				// change job state to abort state after warehouse service is continuously failing more than warehouseServiceMaxRetryTimeinHr time
-				brt.warehouseServiceFailedTimeMu.RLock()
-				if time.Since(brt.warehouseServiceFailedTime) > brt.warehouseServiceMaxRetryTime.Load() {
+				if brt.warehouseServiceRetryLimitReached(warehouseServiceFailedSince) {
 					job.Parameters = misc.UpdateJSONWithNewKeyVal(job.Parameters, "stage", "batch_router")
 					job.Parameters = misc.UpdateJSONWithNewKeyVal(job.Parameters, "reason", errOccurred.Error())
 					failedMessage = &types.FailedMessage{MessageID: parameters.MessageID, ReceivedAt: parameters.ParseReceivedAtTime()}
 					jobState = jobsdb.Aborted.State
 					errorCode = routerutils.DRAIN_ERROR_CODE
 				}
-				brt.warehouseServiceFailedTimeMu.RUnlock()
 			}
 		case jobsdb.Aborted.State:
 			job.Parameters = misc.UpdateJSONWithNewKeyVal(job.Parameters, "stage", "batch_router")
@@ -718,7 +758,6 @@ func (brt *Handle) updateJobStatus(batchJobs *BatchedJobs, isWarehouse bool, err
 					SourceCategory:          parameters.SourceCategory,
 				}
 				connectionDetailsMap[key] = cd
-				transformedAtMap[key] = parameters.TransformAt
 			}
 			sd, ok := statusDetailsMap[key]
 			if !ok {
@@ -767,15 +806,9 @@ func (brt *Handle) updateJobStatus(batchJobs *BatchedJobs, isWarehouse bool, err
 			terminalPU = false
 		}
 		for k, cd := range connectionDetailsMap {
-			var inPu string
-			if transformedAtMap[k] == "processor" {
-				inPu = types.DEST_TRANSFORMER
-			} else {
-				inPu = types.EVENT_FILTER
-			}
 			m := &types.PUReportedMetric{
 				ConnectionDetails: *cd,
-				PUDetails:         *types.CreatePUDetails(inPu, types.BATCH_ROUTER, terminalPU, false),
+				PUDetails:         *types.CreatePUDetails(types.BATCH_ROUTER, terminalPU, false),
 				StatusDetail:      statusDetailsMap[k],
 			}
 			if m.StatusDetail.Count != 0 {
@@ -884,6 +917,21 @@ func (brt *Handle) splitBatchJobsOnTimeWindow(batchJobs BatchedJobs) map[time.Ti
 		splitBatches[timeWindow].Jobs = append(splitBatches[timeWindow].Jobs, job)
 	}
 	return splitBatches
+}
+
+// warehouseServiceRetryLimitReached reports whether the warehouse service has been failing
+// for longer than warehouseServiceMaxRetryTime, and the jobs waiting on it should therefore be
+// aborted rather than retried.
+//
+// failedSince is the moment the current run of warehouse-service failures started, captured by
+// the caller under warehouseServiceFailedTimeMu. A zero failedSince means no failure start was
+// recorded, which must never abort: the zero time.Time is year 1, so comparing it against any
+// retry window would discard jobs on their first attempt.
+func (brt *Handle) warehouseServiceRetryLimitReached(failedSince time.Time) bool {
+	if failedSince.IsZero() {
+		return false
+	}
+	return time.Since(failedSince) > brt.warehouseServiceMaxRetryTime.Load()
 }
 
 func (brt *Handle) retryLimitReached(status *jobsdb.JobStatusT) bool {

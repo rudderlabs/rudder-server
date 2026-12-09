@@ -14,6 +14,7 @@ import (
 type OAuthToken struct {
 	ExpirationDate string          `json:"expirationDate"`
 	Secret         json.RawMessage `json:"secret"`
+	SecretVersion  int             `json:"secretVersion"`
 }
 
 func (at *OAuthToken) IsEmpty() bool {
@@ -46,6 +47,15 @@ type OAuthTokenParams struct {
 	WorkspaceID   string
 	DestType      string
 	DestinationID string
+	// SecretVersion is the account's secretVersion in the caller's view of the workspace config, 0 when unknown
+	SecretVersion int
+}
+
+// SecretVersionProvider returns an account's secretVersion in the latest workspace config, 0 when unknown.
+// Implementations must be safe for concurrent use. Pass a nil interface, not a typed nil pointer, to leave
+// the handler without a provider.
+type SecretVersionProvider interface {
+	SecretVersion(accountID string) int
 }
 
 type OauthTokenRequestBody struct {
@@ -63,8 +73,9 @@ type StatusRequestParams struct {
 }
 
 type OAuthInterceptorResponse struct {
-	StatusCode int    `json:"statusCode"`         // This is non-zero when the OAuth interceptor, upon completing its functions, intends to pass on the status code to the caller.
-	Response   string `json:"response,omitempty"` // This is non-empty when the OAuth interceptor, upon completing its functions, intends to pass on the response body to the caller.
+	StatusCode int    `json:"statusCode"`          // This is non-zero when the OAuth interceptor, upon completing its functions, intends to pass on the status code to the caller.
+	Response   string `json:"response,omitempty"`  // This is non-empty when the OAuth interceptor, upon completing its functions, intends to pass on the response body to the caller.
+	ErrorType  string `json:"errorType,omitempty"` // This is non-empty when the failure carries an error type (e.g. common.RefTokenInvalidGrant), letting callers act on the specific error rather than inferring it from the status code.
 }
 
 type TransportResponse struct {

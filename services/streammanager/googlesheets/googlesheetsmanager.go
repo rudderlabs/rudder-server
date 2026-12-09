@@ -18,11 +18,15 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/api/sheets/v4"
 
+	kitconfig "github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 type Config struct {
@@ -59,12 +63,24 @@ type GoogleSheetsProducer struct {
 
 // NewProducer creates a producer based on destination config
 func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*GoogleSheetsProducer, error) {
+	return newProducer(kitconfig.Default, stats.Default, destination, o)
+}
+
+func newProducer(conf *kitconfig.Config, stat stats.Stats, destination *backendconfig.DestinationT, o common.Opts) (*GoogleSheetsProducer, error) {
+	if err := testconfig.CheckField(conf, stat, testconfig.DestOf(destination), destination.Config, testconfig.TestConfigField); err != nil {
+		return nil, fmt.Errorf("[GoogleSheets] invalid destination config :: %w", err)
+	}
 	var config Config
 	if err := mapstructure.Decode(destination.Config, &config); err != nil {
 		return nil, fmt.Errorf("[GoogleSheets] error  :: error in GoogleSheets while parsing destination config:: %w", err)
 	}
 
-	opts, err := prepareClientOptions(&config)
+	transport, err := privateip.NewTransport(conf, destination.DestinationDefinition.Name)
+	if err != nil {
+		return nil, fmt.Errorf("[GoogleSheets] error :: creating transport :: %w", err)
+	}
+
+	opts, err := prepareClientOptions(&config, transport)
 	if err != nil {
 		return nil, fmt.Errorf("[GoogleSheets] error :: preparing client options :: %w", err)
 	}
@@ -281,15 +297,16 @@ func handleServiceError(err error) (statusCode int, responseMessage string) {
 		return 504, responseMessage
 	}
 
-	var serviceErr *googleapi.Error
-	if errors.As(err, &serviceErr) {
+	if serviceErr, ok := errors.AsType[*googleapi.Error](err); ok {
 		return serviceErr.Code, serviceErr.Message
 	}
 	return statusCode, responseMessage
 }
 
-func newOAuth2Client(config *Config) (*http.Client, error) {
-	ctx := context.Background()
+// newOAuth2Client returns a client sending both the API requests and the token requests, which go to the token URI
+// from the credentials, through transport.
+func newOAuth2Client(config *Config, transport *http.Transport) (*http.Client, error) {
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Transport: transport})
 	jwtConfig, err := google.JWTConfigFromJSON([]byte(config.Credentials), sheets.SpreadsheetsScope)
 	if err != nil {
 		return nil, fmt.Errorf("[GoogleSheets] error :: parsing credentials :: %w", err)
@@ -298,7 +315,7 @@ func newOAuth2Client(config *Config) (*http.Client, error) {
 	return oauth2Client, nil
 }
 
-func testClientOptions(config *Config) []option.ClientOption {
+func testClientOptions(config *Config, transport *http.Transport) []option.ClientOption {
 	token := &oauth2.Token{
 		AccessToken:  config.TestConfig.AccessToken,
 		RefreshToken: config.TestConfig.RefreshToken,
@@ -310,23 +327,23 @@ func testClientOptions(config *Config) []option.ClientOption {
 	}
 	client := oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(token))
 	trans := client.Transport.(*oauth2.Transport)
-	trans.Base = &http.Transport{TLSClientConfig: tlsConfig}
+	trans.Base = &http.Transport{TLSClientConfig: tlsConfig, DialContext: transport.DialContext}
 	return []option.ClientOption{option.WithEndpoint(config.TestConfig.Endpoint), option.WithHTTPClient(client)}
 }
 
-func realClientOptions(config *Config) ([]option.ClientOption, error) {
-	oauth2Client, err := newOAuth2Client(config)
+func realClientOptions(config *Config, transport *http.Transport) ([]option.ClientOption, error) {
+	oauth2Client, err := newOAuth2Client(config, transport)
 	if err != nil {
 		return nil, err
 	}
 	return []option.ClientOption{option.WithHTTPClient(oauth2Client)}, nil
 }
 
-func prepareClientOptions(config *Config) ([]option.ClientOption, error) {
+func prepareClientOptions(config *Config, transport *http.Transport) ([]option.ClientOption, error) {
 	if config.TestConfig.Endpoint != "" { // test configuration
-		return testClientOptions(config), nil
+		return testClientOptions(config, transport), nil
 	}
-	return realClientOptions(config)
+	return realClientOptions(config, transport)
 }
 
 func (*GoogleSheetsProducer) Close() error {

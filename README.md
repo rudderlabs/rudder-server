@@ -50,9 +50,9 @@
 
 ---
 
-As the leading open source Customer Data Platform (CDP), [**RudderStack**](https://www.rudderstack.com/) provides data pipelines that make it easy to collect data from every application, website and SaaS platform, then activate it in your warehouse and business tools.
+[**RudderStack**](https://www.rudderstack.com/) is a warehouse-native customer data platform, and rudder-server, its data plane, is source available under the Elastic License 2.0. It provides data pipelines that make it easy to collect data from every application, website and SaaS platform, then activate it in your warehouse and business tools.
 
-With RudderStack, you can build customer data pipelines that connect your whole customer data stack and then make them smarter by triggering enrichment and activation in customer tools based on analysis in your data warehouse. It's easy-to-use SDKs and event source integrations, Cloud Extract integrations, transformations, and expansive library of destination and warehouse integrations makes building customer data pipelines for both event streaming and cloud-to-warehouse ELT simple.
+With RudderStack, you can build customer data pipelines that connect your whole customer data stack and then make them smarter by triggering enrichment and activation in customer tools based on analysis in your data warehouse. Its SDKs, event source integrations, transformations and library of destination and warehouse integrations make it simple to build event streaming pipelines into your warehouse and tools.
 
 <p align="center">
   <a href="https://www.rudderstack.com/">
@@ -73,7 +73,7 @@ With RudderStack, you can build customer data pipelines that connect your whole 
 
 - **Privacy and Security**: You can collect and store your customer data without sending everything to a third-party vendor. With RudderStack, you get fine-grained control over what data to forward to which analytical tool.
 
-- **Unlimited Events**: Event volume-based pricing of most of the commercial systems is broken. With RudderStack Open Source, you can collect as much data as possible without worrying about overrunning your event budgets.
+- **Unlimited Events**: With self-hosted RudderStack, you run the data plane in your own infrastructure and collect as many events as it can process, with no event budget to manage.
 
 - **Segment API-compatible**: RudderStack is fully compatible with the Segment API. So you don't need to change your app if you are using Segment; just integrate the RudderStack SDKs into your app and your events will keep flowing to the destinations (including data warehouses) as before.
 

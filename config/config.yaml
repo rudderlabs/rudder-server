@@ -90,6 +90,8 @@ JobsDB:
     enableWriterQueue: false
     maxOpenConnections: 64
 Router:
+  disableEventDeliveryUploadMasking: false
+  enableReportingSampleEventMasking: true
   jobQueryBatchSize: 10000
   updateStatusBatchSize: 1000
   readSleep: 1000ms
@@ -175,7 +177,7 @@ Warehouse:
   clickhouse:
     maxParallelLoads: 3
     queryDebugLogs: false
-    blockSize: 1000
+    commitEvery: 1000
     poolSize: 10
     disableNullable: false
     enableArraySupport: false

@@ -4,9 +4,11 @@ GO=go
 LDFLAGS?=-s -w
 TESTFILE=_testok
 MOUNT_PATH=/local
+# Registry prefix for Docker Hub images, e.g. the ECR pull-through cache "<registry>/docker-hub/" (set by CI)
+DOCKER_HUB_PREFIX?=
 
 # go tools versions
-GOLANGCI=github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.9.0
+GOLANGCI=github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
 gofumpt=mvdan.cc/gofumpt@v0.9.1
 govulncheck=golang.org/x/vuln/cmd/govulncheck@latest
 gci=github.com/daixiang0/gci@v0.13.7
@@ -59,6 +61,17 @@ endif
 	$(TEST_CMD) $(TEST_OPTIONS) ./$(package)/... && touch $(TESTFILE) || true
 
 test-warehouse: test-warehouse-integration test-teardown
+
+test-async-destination-integration:
+	$(eval TEST_PATTERN = $(if $(run),$(run),Integration))
+	$(eval TEST_CMD = SLOW=1 go test)
+	$(eval TEST_OPTIONS = -v -p 8 -timeout 30m -count 1 -run $(TEST_PATTERN) -coverprofile=profile.out -covermode=atomic -coverpkg=./...)
+ifeq ($(RACE_ENABLED), true)
+	$(eval TEST_OPTIONS := $(TEST_OPTIONS) -race)
+endif
+	$(TEST_CMD) $(TEST_OPTIONS) ./$(package)/... && touch $(TESTFILE) || true
+
+test-async-destination: test-async-destination-integration test-teardown
 
 test-teardown:
 	@if [ -f "$(TESTFILE)" ]; then \
@@ -130,7 +143,7 @@ bench-kafka:
 .PHONY: generate-openapi-spec
 generate-openapi-spec: install-tools
 	docker run --rm \
-	  -v ${PWD}:${MOUNT_PATH} openapitools/openapi-generator-cli:v7.3.0 generate \
+	  -v ${PWD}:${MOUNT_PATH} $(DOCKER_HUB_PREFIX)openapitools/openapi-generator-cli:v7.3.0 generate \
 	  -i ${MOUNT_PATH}/gateway/openapi.yaml \
 	  -g html2 \
 	  -o ${MOUNT_PATH}/gateway/openapi
@@ -139,10 +152,3 @@ generate-openapi-spec: install-tools
 sec: ## Run security checks
 	$(GO) run $(gitleaks) detect .
 	$(GO) run $(govulncheck) ./...
-
-.PHONY: bench-multi-threading
-bench-multi-threading:
-	go test -v -tags=threading_benchmark -count 1 \
-		-run TestThreadingBenchmark \
-		./integration_test/pytransformer_contract \
-		-timeout=15m
