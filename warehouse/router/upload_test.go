@@ -45,6 +45,10 @@ func (m *mockSchemaRepo) Insert(context.Context, *model.WHSchema) error {
 	return nil
 }
 
+func (m *mockSchemaRepo) InsertTable(context.Context, *model.WHSchema, string, model.TableSchema) error {
+	return nil
+}
+
 type mockFetchSchemaRepo struct{}
 
 func (m *mockFetchSchemaRepo) FetchSchema(context.Context) (model.Schema, error) {
