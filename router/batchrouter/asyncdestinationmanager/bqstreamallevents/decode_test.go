@@ -28,6 +28,28 @@ func TestDestConfig_Decode(t *testing.T) {
 			wantError: false,
 		},
 		{
+			name: "Workload identity federation",
+			input: map[string]any{
+				"project":                              "test-project",
+				"namespace":                            "test-namespace",
+				"authMethod":                           "workloadIdentityFederation",
+				"workloadIdentityProjectNumber":        "123456789012",
+				"workloadIdentityPoolId":               "aws-pool",
+				"workloadIdentityProviderId":           "aws-provider",
+				"workloadIdentityTargetServiceAccount": "rudderstack@test-project.iam.gserviceaccount.com",
+			},
+			expected: destConfig{
+				ProjectID:                            "test-project",
+				Namespace:                            "test_namespace",
+				AuthMethod:                           "workloadIdentityFederation",
+				WorkloadIdentityProjectNumber:        "123456789012",
+				WorkloadIdentityPoolID:               "aws-pool",
+				WorkloadIdentityProviderID:           "aws-provider",
+				WorkloadIdentityTargetServiceAccount: "rudderstack@test-project.iam.gserviceaccount.com",
+			},
+			wantError: false,
+		},
+		{
 			name: "Invalid Input",
 			input: map[string]any{
 				"project": 123, // Invalid type

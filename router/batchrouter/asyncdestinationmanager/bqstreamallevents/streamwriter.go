@@ -5,17 +5,27 @@ import (
 	"errors"
 	"fmt"
 
+	"cloud.google.com/go/bigquery"
 	managedwriter "cloud.google.com/go/bigquery/storage/managedwriter"
 	"cloud.google.com/go/bigquery/storage/managedwriter/adapt"
 	"google.golang.org/api/option"
 
+	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/googleutil"
 
+	"github.com/rudderlabs/rudder-server/utils/misc"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
-func NewTableStreamWriterFactory(maxInflightRequests int, maxInflightBytes int64) StreamWriterFactory {
-	return &streamWriterFactoryImpl{maxInflightRequests: maxInflightRequests, maxInflightBytes: maxInflightBytes}
+// NewTableStreamWriterFactory returns a factory for the destination's table stream writers. The workspace ID
+// is the session name of the AWS role assumed for workload identity federation.
+func NewTableStreamWriterFactory(conf *config.Config, workspaceID string, maxInflightRequests int, maxInflightBytes int64) StreamWriterFactory {
+	return &streamWriterFactoryImpl{
+		conf:                conf,
+		workspaceID:         workspaceID,
+		maxInflightRequests: maxInflightRequests,
+		maxInflightBytes:    maxInflightBytes,
+	}
 }
 
 // NewTableStreamWriter creates a managed stream for the table, with bounded
@@ -28,12 +38,12 @@ func NewTableStreamWriterFactory(maxInflightRequests int, maxInflightBytes int64
 // with NotFound long after the table exists again. A fresh connection
 // resolves the new table generation immediately.
 func (s *streamWriterFactoryImpl) NewTableStreamWriter(ctx context.Context, destConf destConfig, tableName string, tableSchema whutils.ModelTableSchema) (*tableStreamWriter, error) {
-	credBytes := []byte(destConf.Credentials)
-	if err := googleutil.CompatibleServiceAccountJSON(credBytes); err != nil {
-		return nil, fmt.Errorf("incompatible credentials: %w", err)
+	authOption, err := s.authOption(ctx, destConf)
+	if err != nil {
+		return nil, err
 	}
 
-	client, err := managedwriter.NewClient(ctx, destConf.ProjectID, option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes))
+	client, err := managedwriter.NewClient(ctx, destConf.ProjectID, authOption)
 	if err != nil {
 		return nil, fmt.Errorf("creating managedwriter client: %w", err)
 	}
@@ -65,6 +75,37 @@ func (s *streamWriterFactoryImpl) NewTableStreamWriter(ctx context.Context, dest
 		return nil, fmt.Errorf("creating managed stream: %w", err)
 	}
 	return &tableStreamWriter{writer: &streamWriterImpl{stream: stream, client: client}, descriptor: descriptor}, nil
+}
+
+// authOption authenticates the Storage Write API client.
+//
+// With authMethod "workloadIdentityFederation", no credentials are used: RudderStack's federation role is assumed with
+// the workspace ID as the session name and exchanged through the customer's workload identity pool. The customer's
+// target service account is impersonated when set; otherwise the federated token is used directly.
+//
+// Otherwise (authMethod "serviceAccountKey" or absent) `credentials` must be a service account key.
+func (s *streamWriterFactoryImpl) authOption(ctx context.Context, destConf destConfig) (option.ClientOption, error) {
+	if destConf.AuthMethod == googleutil.AuthMethodWorkloadIdentityFederation {
+		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(s.conf)
+		ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
+			ProjectNumber:        destConf.WorkloadIdentityProjectNumber,
+			PoolID:               destConf.WorkloadIdentityPoolID,
+			ProviderID:           destConf.WorkloadIdentityProviderID,
+			TargetServiceAccount: destConf.WorkloadIdentityTargetServiceAccount,
+			WorkspaceID:          s.workspaceID,
+			RoleARN:              roleARN,
+			Region:               region,
+		}, []string{bigquery.Scope})
+		if err != nil {
+			return nil, fmt.Errorf("workload identity federation: %w", err)
+		}
+		return option.WithTokenSource(ts), nil
+	}
+	credBytes := []byte(destConf.Credentials)
+	if err := googleutil.CompatibleServiceAccountJSON(credBytes); err != nil {
+		return nil, fmt.Errorf("incompatible credentials: %w", err)
+	}
+	return option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes), nil
 }
 
 // AppendRows appends the given data to the stream.

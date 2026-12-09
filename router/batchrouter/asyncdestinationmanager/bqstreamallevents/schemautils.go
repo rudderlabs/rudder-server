@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/rudderlabs/rudder-go-kit/googleutil"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 
 	bigqueryintegration "github.com/rudderlabs/rudder-server/warehouse/integrations/bigquery"
@@ -54,9 +55,20 @@ func invalidGrantError(err error) bool {
 }
 
 // shouldAbort classifies an error as terminal (abort the jobs) vs retryable.
-func shouldAbort(err error) bool {
-	switch status.Code(err) {
-	case codes.PermissionDenied, codes.Unauthenticated, codes.FailedPrecondition, codes.Unimplemented, codes.DataLoss:
+//
+// With workload identity federation, the token is obtained through AWS STS, Google STS and, optionally, service
+// account impersonation on every refresh. A failure in that chain is retried rather than aborted: it is often
+// transient, and when it comes from a customer-side misconfiguration (pool, provider, attribute condition or
+// impersonation grant) the jobs succeed once it is fixed. The service account key checks don't apply to it.
+func shouldAbort(authMethod string, err error) bool {
+	if authMethod == googleutil.AuthMethodWorkloadIdentityFederation {
+		if credentialFetchFailed(err) {
+			return false
+		}
+		return status.Code(err) == codes.PermissionDenied || abortCode(err)
+	}
+	switch {
+	case status.Code(err) == codes.PermissionDenied, status.Code(err) == codes.Unauthenticated, abortCode(err):
 		return true
 	default:
 		// Credential failures from the REST client and our own checks carry no gRPC
@@ -69,4 +81,21 @@ func shouldAbort(err error) bool {
 		e, ok := errors.AsType[*url.Error](err)
 		return ok && strings.HasPrefix(e.Err.Error(), "failed to parse private key")
 	}
+}
+
+// abortCode reports whether the gRPC status code is terminal regardless of the authentication method.
+func abortCode(err error) bool {
+	switch status.Code(err) {
+	case codes.FailedPrecondition, codes.Unimplemented, codes.DataLoss:
+		return true
+	default:
+		return false
+	}
+}
+
+// credentialFetchFailed reports whether gRPC could not attach credentials to the request because fetching the
+// access token failed client-side, before the request reached BigQuery.
+func credentialFetchFailed(err error) bool {
+	s, ok := status.FromError(err)
+	return ok && s.Code() == codes.Unauthenticated && strings.Contains(s.Message(), "per-RPC creds failed")
 }

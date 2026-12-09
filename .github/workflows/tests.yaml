@@ -365,8 +365,8 @@ jobs:
       - run: go version
       - run: go mod download
       - name: Set AWS Credentials
-        # the google pubsub test uses them to assume the workload identity federation test role
-        if: matrix.package == 'services'
+        # the google pubsub and bigquery stream (all events) tests use them to assume the workload identity federation test role
+        if: matrix.package == 'services' || matrix.package == 'router'
         run: |
           echo "Setting AWS Credentials..."
           echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_REDSHIFT_GINKGO_ACCESS_KEY_ID }}" >> $GITHUB_ENV
