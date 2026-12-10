@@ -6,6 +6,7 @@ import (
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -27,38 +28,32 @@ import (
 	utilTypes "github.com/rudderlabs/rudder-server/utils/types"
 )
 
-func (brt *Handle) getImportingJobs(ctx context.Context, augmentQueryParams func(*jobsdb.GetQueryParams), limit int) (jobsdb.JobsResult, error) {
-	var jobsResult jobsdb.JobsResult
-	// we need to get all importing jobs based on limit, overcoming dsLimits (no payload size limit is applied here)
-	var stop bool
+// getImportingJobs returns all importing jobs of a destination, reading past the dataset limit of a single query
+func (brt *Handle) getImportingJobs(ctx context.Context, destinationID string) ([]*jobsdb.JobT, error) {
+	var jobs []*jobsdb.JobT
 	var moreToken any
 	var iterations int
-
-	for !stop {
-		jobsLimit := limit - len(jobsResult.Jobs)
+	for {
 		queryParams := jobsdb.GetQueryParams{
 			CustomValFilters: []string{brt.destType},
-			JobsLimit:        jobsLimit,
+			ParameterFilters: []jobsdb.ParameterFilterT{{Name: "destination_id", Value: destinationID}},
+			JobsLimit:        math.MaxInt,
 		}
-		augmentQueryParams(&queryParams)
 		r, err := misc.QueryWithRetriesAndNotify(ctx, brt.jobdDBQueryRequestTimeout.Load(), brt.jobdDBMaxRetries.Load(), func(ctx context.Context) (*jobsdb.MoreJobsResult, error) {
-			return brt.jobsDB.GetImporting(
-				ctx,
-				queryParams,
-				moreToken,
-			)
+			return brt.jobsDB.GetImporting(ctx, queryParams, moreToken)
 		}, brt.sendQueryRetryStats)
 		if err != nil {
-			return jobsdb.JobsResult{}, err
+			return nil, err
 		}
-		jobsResult.Jobs = append(jobsResult.Jobs, r.Jobs...)
+		jobs = append(jobs, r.Jobs...)
 		moreToken = r.More
 		iterations++
-		stop = len(jobsResult.Jobs) == limit || // stop when we have enough jobs
-			(len(r.Jobs) == 0 && !r.DSLimitsReached) // or we are confident there are no more jobs to fetch
+		if len(r.Jobs) == 0 && !r.DSLimitsReached {
+			break
+		}
 	}
 	brt.asyncGetImportingIterations.Observe(float64(iterations))
-	return jobsResult, nil
+	return jobs, nil
 }
 
 func (brt *Handle) updateJobStatuses(ctx context.Context, destinationID string, allJobs, completedJobs []*jobsdb.JobT, statusList []*jobsdb.JobStatusT) error {
