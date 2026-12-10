@@ -4846,3 +4846,91 @@ func TestDestConfig_Decode(t *testing.T) {
 		})
 	}
 }
+
+// transformPayload is a job's payload as the transformer produces it for Snowpipe Streaming, with the given number of
+// columns.
+func transformPayload(columns int) []byte {
+	var cols, data strings.Builder
+	for i := range columns {
+		if i > 0 {
+			cols.WriteByte(',')
+			data.WriteByte(',')
+		}
+		fmt.Fprintf(&cols, `"COL_%d":"string"`, i)
+		fmt.Fprintf(&data, `"COL_%d":"value <%d> & \"quoted\" é"`, i, i)
+	}
+	return fmt.Appendf(nil, `{"metadata":{"table":"TRACKS","columns":{%s,"ID":"int"}},"data":{%s,"ID":12345678901234567890}}`,
+		cols.String(), data.String())
+}
+
+func TestTransform(t *testing.T) {
+	m := &Manager{}
+
+	t.Run("copies the payload as stored", func(t *testing.T) {
+		payload := transformPayload(5)
+		line, err := m.Transform(&jobsdb.JobT{JobID: 42, EventPayload: payload})
+		require.NoError(t, err)
+		require.Equal(t, `{"message":`+string(payload)+`,"metadata":{"job_id":42}}`, line)
+
+		old, err := common.GetMarshalledData(string(payload), 42)
+		require.NoError(t, err)
+		require.JSONEq(t, strings.Replace(old, "12345678901234567000", "12345678901234567890", 1), line,
+			"the same line as before, but for the rounding of the large number the old decoding did")
+		require.NotContains(t, line, "\n")
+
+		var decoded hpEventLine
+		require.NoError(t, jsonrs.Unmarshal([]byte(line), &decoded))
+		require.Equal(t, "TRACKS", decoded.Message.Metadata.Table)
+		require.EqualValues(t, 42, decoded.Metadata.JobID)
+		require.Contains(t, string(decoded.Message.Data), `"ID":12345678901234567890`, "large integers are kept exactly")
+	})
+
+	t.Run("trims surrounding whitespace", func(t *testing.T) {
+		line, err := m.Transform(&jobsdb.JobT{JobID: 7, EventPayload: []byte(" \t{\"data\":{\"A\":1}} ")})
+		require.NoError(t, err)
+		require.Equal(t, `{"message":{"data":{"A":1}},"metadata":{"job_id":7}}`, line)
+	})
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "payload over several lines", payload: "{\n  \"data\": {\"A\": 1}\n}"},
+		{name: "null payload", payload: "null"},
+		{name: "invalid payload", payload: `{"data":`},
+		{name: "array payload", payload: `[1,2]`},
+		{name: "empty payload", payload: ``},
+	} {
+		t.Run("falls back to the generic encoding: "+tc.name, func(t *testing.T) {
+			line, err := m.Transform(&jobsdb.JobT{JobID: 9, EventPayload: []byte(tc.payload)})
+			old, oldErr := common.GetMarshalledData(tc.payload, 9)
+			require.Equal(t, old, line)
+			require.Equal(t, oldErr != nil, err != nil)
+		})
+	}
+}
+
+func BenchmarkTransform(b *testing.B) {
+	m := &Manager{}
+	for _, columns := range []int{10, 50} {
+		job := &jobsdb.JobT{JobID: 123456789, EventPayload: transformPayload(columns)}
+		b.Run(fmt.Sprintf("columns=%d/generic", columns), func(b *testing.B) {
+			b.SetBytes(int64(len(job.EventPayload)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := common.GetMarshalledData(string(job.EventPayload), job.JobID); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("columns=%d/copy", columns), func(b *testing.B) {
+			b.SetBytes(int64(len(job.EventPayload)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := m.Transform(job); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
