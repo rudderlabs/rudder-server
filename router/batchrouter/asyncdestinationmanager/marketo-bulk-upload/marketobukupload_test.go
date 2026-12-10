@@ -136,7 +136,7 @@ func TestMarketoBulkUploader_Upload(t *testing.T) {
 			ImportLeads(gomock.Any(), "email").
 			Return("test-import-123", nil)
 
-		result := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+		result := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: &backendconfig.DestinationT{
 				ID: "test-dest-1",
 				DestinationDefinition: backendconfig.DestinationDefinitionT{
@@ -144,7 +144,6 @@ func TestMarketoBulkUploader_Upload(t *testing.T) {
 				},
 			},
 			FileName:        tempFile.Name(),
-			FailedJobIDs:    []int64{},
 			ImportingJobIDs: []int64{},
 		})
 
@@ -162,7 +161,7 @@ func TestMarketoBulkUploader_Upload(t *testing.T) {
 				Message:    "Internal Server Error",
 			})
 
-		result := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+		result := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: &backendconfig.DestinationT{
 				ID: "test-dest-1",
 				DestinationDefinition: backendconfig.DestinationDefinitionT{
@@ -170,7 +169,6 @@ func TestMarketoBulkUploader_Upload(t *testing.T) {
 				},
 			},
 			FileName:        tempFile.Name(),
-			FailedJobIDs:    []int64{},
 			ImportingJobIDs: []int64{},
 		})
 
@@ -201,7 +199,7 @@ func TestMarketoBulkUploader_PersistedUploadMetadata(t *testing.T) {
 	}
 	file := writeMarketoJobs(t, jobs)
 	api.EXPECT().ImportLeads(gomock.Any(), "").Return("import-123", nil)
-	output := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+	output := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 		Destination: &backendconfig.DestinationT{
 			ID: "marketo-persisted-metadata",
 			DestinationDefinition: backendconfig.DestinationDefinitionT{
@@ -333,7 +331,7 @@ func TestMarketoBulkUploader_PersistedStatsAcrossManagers(t *testing.T) {
 		marketoJob(3, map[string]any{"email": "three@example.com", "firstName": "Lin", "lastName": "Three"}),
 	})
 	api.EXPECT().ImportLeads(gomock.Any(), "").Return("original-import", nil)
-	output := newUploader(originalConfig).Upload(context.Background(), &common.AsyncDestinationStruct{
+	output := newUploader(originalConfig).Upload(context.Background(), &common.AsyncUploadInput{
 		Destination: &backendconfig.DestinationT{
 			ID:                    "marketo-restarted-stats",
 			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "MARKETO_BULK_UPLOAD"},
@@ -397,9 +395,9 @@ func TestMarketoBulkUploader_MultipleImportsOnOneManager(t *testing.T) {
 		marketoJob(3, map[string]any{"email": "three@example.com"}),
 	})
 	api.EXPECT().ImportLeads(gomock.Any(), "").Return("import-A", nil)
-	outputA := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{Destination: destination, FileName: fileA})
+	outputA := uploader.Upload(context.Background(), &common.AsyncUploadInput{Destination: destination, FileName: fileA})
 	api.EXPECT().ImportLeads(gomock.Any(), "").Return("import-B", nil)
-	outputB := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{Destination: destination, FileName: fileB})
+	outputB := uploader.Upload(context.Background(), &common.AsyncUploadInput{Destination: destination, FileName: fileB})
 	require.Equal(t, []int64{1, 2}, outputA.ImportingJobIDs)
 	require.Equal(t, []int64{3}, outputB.ImportingJobIDs)
 
@@ -446,7 +444,7 @@ func TestMarketoBulkUploader_QueuedThenComplete(t *testing.T) {
 		DestinationConfig: mbu.MarketoConfig{FieldsMapping: map[string]string{"email": "email"}},
 	})
 	api.EXPECT().ImportLeads(gomock.Any(), "").Return("queued-import", nil)
-	output := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+	output := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 		Destination: &backendconfig.DestinationT{
 			ID: "marketo-queued", DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "MARKETO_BULK_UPLOAD"},
 		},
@@ -625,7 +623,7 @@ func TestMarketoBulkUploader_GetUploadStats(t *testing.T) {
 			AnyTimes()
 
 		// Persist the upload metadata on the importing statuses, as the batch router does.
-		output := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: &backendconfig.DestinationT{
 				ID: "test-dest-1",
 				DestinationDefinition: backendconfig.DestinationDefinitionT{
@@ -633,7 +631,6 @@ func TestMarketoBulkUploader_GetUploadStats(t *testing.T) {
 				},
 			},
 			FileName:        tempFile.Name(),
-			FailedJobIDs:    []int64{},
 			ImportingJobIDs: []int64{},
 		})
 

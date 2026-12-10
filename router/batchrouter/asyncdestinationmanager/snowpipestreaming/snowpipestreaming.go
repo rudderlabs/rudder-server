@@ -179,7 +179,7 @@ func (m *Manager) Transform(job *jobsdb.JobT) (string, error) {
 // It reads events from the file, groups them by table, and sends them to Snowpipe.
 // It returns the IDs of the importing and failed jobs.
 // In case of failure, it aborts the jobs and returns the aborted job IDs.
-func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationStruct) common.AsyncUploadOutput {
+func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
 	m.logger.Infon("Uploading data to snowpipe streaming destination")
 
 	// Don't use Manager context here: it may be cancelled while polling/upload is in flight.
@@ -188,27 +188,27 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 	ctx := context.Background()
 
 	var destConf destConfig
-	err := destConf.Decode(asyncDest.Destination.Config)
+	err := destConf.Decode(input.Destination.Config)
 	if err != nil {
 		m.logger.Warnn("Failed to decode destination config",
 			obskit.Error(err),
 		)
-		return m.abortJobs(asyncDest, fmt.Errorf("failed to decode destination config: %w", err).Error())
+		return m.abortJobs(input, fmt.Errorf("failed to decode destination config: %w", err).Error())
 	}
 
-	events, err := m.eventsFromFile(asyncDest.FileName, asyncDest.Count)
+	events, err := m.eventsFromFile(input.FileName, len(input.ImportingJobIDs))
 	if err != nil {
 		m.logger.Warnn("Failed to read events from file",
 			obskit.Error(err),
 		)
-		return m.abortJobs(asyncDest, fmt.Errorf("failed to read events from file: %w", err).Error())
+		return m.abortJobs(input, fmt.Errorf("failed to read events from file: %w", err).Error())
 	}
 	m.logger.Infon("Read events from file",
 		logger.NewIntField("events", int64(len(events))),
-		logger.NewIntField("size", int64(asyncDest.Size)),
+		logger.NewIntField("size", int64(input.Size)),
 	)
 
-	discardsChannel, err := m.initializeChannelWithSchema(ctx, asyncDest.Destination.ID, &destConf, discardsTable(), discardsSchema())
+	discardsChannel, err := m.initializeChannelWithSchema(ctx, input.Destination.ID, &destConf, discardsTable(), discardsSchema())
 	if err != nil {
 		m.logger.Warnn("Failed to prepare discards channel",
 			logger.NewStringField("table", discardsTable()),
@@ -216,9 +216,9 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 		)
 
 		if errors.Is(err, errAbort) {
-			return m.abortJobs(asyncDest, fmt.Errorf("failed to prepare discards channel: %w", err).Error())
+			return m.abortJobs(input, fmt.Errorf("failed to prepare discards channel: %w", err).Error())
 		}
-		return m.failedJobs(asyncDest, fmt.Errorf("failed to prepare discards channel: %w", err).Error())
+		return m.failedJobs(input, fmt.Errorf("failed to prepare discards channel: %w", err).Error())
 	}
 	m.logger.Infon("Prepared discards channel")
 
@@ -271,7 +271,7 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 	channelStatuses, _, err := m.getBulkStatus(ctx, channelCacheIDs)
 	if err != nil {
 		m.logger.Warnn("Failed to get bulk status", obskit.Error(err))
-		return m.failedJobs(asyncDest, fmt.Errorf("failed to get bulk status: %w", err).Error())
+		return m.failedJobs(input, fmt.Errorf("failed to get bulk status: %w", err).Error())
 	}
 
 	for _, info := range uploadInfos {
@@ -282,7 +282,7 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 		fields = append(fields, jobIDRangeFields(info.jobIDs)...)
 		log := m.logger.Withn(fields...)
 
-		imInfo, discardImInfo, err := m.sendEventsToSnowpipe(ctx, asyncDest.Destination.ID, &destConf, info, channelStatuses)
+		imInfo, discardImInfo, err := m.sendEventsToSnowpipe(ctx, input.Destination.ID, &destConf, info, channelStatuses)
 		if err != nil {
 			log.Warnn("Failed to send events to Snowpipe", obskit.Error(err))
 
@@ -345,7 +345,7 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 			m.logger.Warnn("Failed to marshal import id",
 				obskit.Error(err),
 			)
-			return m.abortJobs(asyncDest, fmt.Errorf("failed to marshal import id: %w", err).Error())
+			return m.abortJobs(input, fmt.Errorf("failed to marshal import id: %w", err).Error())
 		}
 	}
 
@@ -384,7 +384,7 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 		AbortJobIDs:            abortedJobIDs,
 		AbortReason:            abortReason,
 		AbortCount:             len(abortedJobIDs),
-		DestinationID:          asyncDest.Destination.ID,
+		DestinationID:          input.Destination.ID,
 	}
 }
 
@@ -709,23 +709,23 @@ func schemaFromEvents(events []*event) whutils.ModelTableSchema {
 	return columnsMap
 }
 
-func (m *Manager) abortJobs(asyncDest *common.AsyncDestinationStruct, abortReason string) common.AsyncUploadOutput {
-	m.stats.jobs.aborted.Count(len(asyncDest.ImportingJobIDs))
+func (m *Manager) abortJobs(input *common.AsyncUploadInput, abortReason string) common.AsyncUploadOutput {
+	m.stats.jobs.aborted.Count(len(input.ImportingJobIDs))
 	return common.AsyncUploadOutput{
-		AbortJobIDs:   asyncDest.ImportingJobIDs,
-		AbortCount:    len(asyncDest.ImportingJobIDs),
+		AbortJobIDs:   input.ImportingJobIDs,
+		AbortCount:    len(input.ImportingJobIDs),
 		AbortReason:   abortReason,
-		DestinationID: asyncDest.Destination.ID,
+		DestinationID: input.Destination.ID,
 	}
 }
 
-func (m *Manager) failedJobs(asyncDest *common.AsyncDestinationStruct, failedReason string) common.AsyncUploadOutput {
-	m.stats.jobs.failed.Count(len(asyncDest.ImportingJobIDs))
+func (m *Manager) failedJobs(input *common.AsyncUploadInput, failedReason string) common.AsyncUploadOutput {
+	m.stats.jobs.failed.Count(len(input.ImportingJobIDs))
 	return common.AsyncUploadOutput{
-		FailedJobIDs:  asyncDest.ImportingJobIDs,
-		FailedCount:   len(asyncDest.ImportingJobIDs),
+		FailedJobIDs:  input.ImportingJobIDs,
+		FailedCount:   len(input.ImportingJobIDs),
 		FailedReason:  failedReason,
-		DestinationID: asyncDest.Destination.ID,
+		DestinationID: input.Destination.ID,
 	}
 }
 

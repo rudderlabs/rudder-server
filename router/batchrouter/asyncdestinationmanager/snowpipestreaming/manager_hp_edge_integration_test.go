@@ -290,7 +290,7 @@ func TestManagerV2IntegrationEdgeCases(t *testing.T) {
 		dest := newDestination("HP_EDGE_NO_SUCH_ROLE")
 		m := newManager(live.conf, &dest, nil)
 		file, jobIDs := writeBatch(t, event(801))
-		out := m.Upload(ctx, &common.AsyncDestinationStruct{ImportingJobIDs: jobIDs, FileName: file, Count: len(jobIDs), Destination: &dest})
+		out := m.Upload(ctx, &common.AsyncUploadInput{ImportingJobIDs: jobIDs, FileName: file, Destination: &dest})
 		t.Logf("aborted=%v (%s) failed=%v (%s)", out.AbortJobIDs, out.AbortReason, out.FailedJobIDs, out.FailedReason)
 		require.Equal(t, jobIDs, out.AbortJobIDs)
 	})

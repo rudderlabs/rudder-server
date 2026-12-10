@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"slices"
 	"time"
@@ -176,23 +175,21 @@ func (w *asyncWorker) Stop() {}
 func (w *asyncWorker) loadImports() error {
 	brt := w.brt
 	defer brt.asyncDestinationTimer("async_find_import_time", w.destinationID).RecordDuration()()
-	res, err := brt.getImportingJobs(w.ctx, func(gqp *jobsdb.GetQueryParams) {
-		gqp.ParameterFilters = []jobsdb.ParameterFilterT{{Name: "destination_id", Value: w.destinationID}}
-	}, math.MaxInt)
+	jobs, err := brt.getImportingJobs(w.ctx, w.destinationID)
 	if err != nil {
 		if w.ctx.Err() != nil {
 			return err
 		}
 		panic(fmt.Errorf("finding the imports in progress of %s destination %s: %w", brt.destType, w.destinationID, err))
 	}
-	for _, imp := range asyncImportsOf(res.Jobs) {
+	for _, imp := range asyncImportsOf(jobs) {
 		w.addImport(imp)
 	}
 	w.importsLoaded = true
 	if len(w.imports) > 0 {
 		w.logger.Infon("Found imports in progress",
 			logger.NewIntField("imports", int64(len(w.imports))),
-			logger.NewIntField("jobs", int64(len(res.Jobs))),
+			logger.NewIntField("jobs", int64(len(jobs))),
 		)
 	}
 	return nil
@@ -324,12 +321,11 @@ func (w *asyncWorker) upload(dest *asyncDestination, batch *asyncBatch) asynccom
 	defer brt.asyncDestinationTimer("async_manager_upload_time", w.destinationID).RecordDuration()()
 	defer brt.asyncCalls.start(w.destinationID, asyncCallUpload, time.Now())()
 	// an upload isn't safe to repeat, so it continues during shutdown until its statuses are written
-	out := dest.manager.Upload(context.WithoutCancel(w.ctx), &asynccommon.AsyncDestinationStruct{
+	out := dest.manager.Upload(context.WithoutCancel(w.ctx), &asynccommon.AsyncUploadInput{
 		ImportingJobIDs: jobIDs(batch.jobs),
 		Size:            batch.size,
 		CreatedAt:       batch.createdAt,
 		FileName:        batch.fileName,
-		Count:           len(batch.jobs),
 		Destination:     &dest.Destination,
 		PartFileNumber:  w.partFileNumber,
 		SourceJobRunID:  w.sourceJobRunID,

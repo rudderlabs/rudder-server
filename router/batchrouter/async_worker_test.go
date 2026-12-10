@@ -57,11 +57,11 @@ func (m *fakeAsyncManager) Transform(job *jobsdb.JobT) (string, error) {
 	return asynccommon.GetMarshalledData(string(job.EventPayload), job.JobID)
 }
 
-func (m *fakeAsyncManager) Upload(ctx context.Context, s *asynccommon.AsyncDestinationStruct) asynccommon.AsyncUploadOutput {
-	jobIDs := slices.Clone(s.ImportingJobIDs)
+func (m *fakeAsyncManager) Upload(ctx context.Context, input *asynccommon.AsyncUploadInput) asynccommon.AsyncUploadOutput {
+	jobIDs := slices.Clone(input.ImportingJobIDs)
 	m.env.mu.Lock()
 	m.env.uploads[m.destinationID] = append(m.env.uploads[m.destinationID], jobIDs)
-	m.env.partNumbers = append(m.env.partNumbers, s.PartFileNumber)
+	m.env.partNumbers = append(m.env.partNumbers, input.PartFileNumber)
 	upload := m.env.upload
 	m.env.mu.Unlock()
 	if upload != nil {
@@ -114,7 +114,6 @@ func newAsyncWorkerTestEnv(t *testing.T, pg *postgres.Resource, destinations int
 	misc.Init()
 	config.Reset()
 	t.Cleanup(config.Reset)
-	config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.enabled", true)
 	config.Set("BatchRouter."+asyncWorkerTestDestType+".pollStatusLoopSleep", "10ms")
 	config.Set("BatchRouter.asyncUploadTimeout", "200ms")
 	config.Set("BatchRouter.maxEventsInABatch", 10)
@@ -531,50 +530,36 @@ func TestAsyncWorker(t *testing.T) {
 	})
 
 	for _, refs := range []bool{false, true} {
-		for _, enable := range []bool{false, true} {
-			t.Run(fmt.Sprintf("switching async workers during an import (on: %t, import ID references: %t) doesn't upload its jobs again", enable, refs), func(t *testing.T) {
-				env := newAsyncWorkerTestEnv(t, pg, 1)
-				config.Set("BatchRouter.writeImportIdRefs", refs)
-				config.Set("BatchRouter.asyncUploadWorkerTimeout", "1h")
-				setEnabled := func(enabled bool) {
-					config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.enabled", enabled)
-				}
-				dest := env.dests[0]
-				env.importAll()
-				env.pollWith(asynccommon.PollStatusResponse{StatusCode: http.StatusOK, InProgress: true})
-				env.storeJobs(dest, 10)
-				setEnabled(!enable)
-				brt, stop := env.setup()
-				if enable { // what the upload loop writes: running it would be a data race with the goroutines that fill its batch
-					res, err := env.db.GetUnprocessed(t.Context(), jobsdb.GetQueryParams{CustomValFilters: []string{asyncWorkerTestDestType}, JobsLimit: 10})
-					require.NoError(t, err)
-					brt.setMultipleJobStatus(setMultipleJobStatusParams{
-						asyncJobMetadata: newAsyncJobMetadata(res.Jobs),
-						AsyncOutput:      env.upload(t.Context(), dest, jobIDs(res.Jobs)),
-						Attempted:        true,
-					})
-				} else {
-					brt.Start()
-				}
-				env.requireJobsInState(dest, jobsdb.Importing.State, 10)
-				require.Eventually(t, func() bool { return env.pollsOf(dest) > 0 }, 30*time.Second, 10*time.Millisecond)
-				stop()
-				uploads := len(env.uploadsOf(dest))
-
-				var importIDs []string
-				env.set(func() {
-					env.poll = func(_ context.Context, _ string, input asynccommon.AsyncPoll) asynccommon.PollStatusResponse {
-						env.set(func() { importIDs = append(importIDs, input.ImportId) })
-						return asynccommon.PollStatusResponse{StatusCode: http.StatusOK, Complete: true}
-					}
-				})
-				setEnabled(enable)
-				env.start()
-				env.requireJobsInState(dest, jobsdb.Succeeded.State, 10)
-				require.Len(t, env.uploadsOf(dest), uploads)
-				env.set(func() { require.Equal(t, []string{"import-1"}, importIDs) })
+		t.Run(fmt.Sprintf("an import whose statuses were written before start is finished without uploading its jobs again (import ID references: %t)", refs), func(t *testing.T) {
+			env := newAsyncWorkerTestEnv(t, pg, 1)
+			config.Set("BatchRouter.writeImportIdRefs", refs)
+			dest := env.dests[0]
+			env.importAll()
+			env.storeJobs(dest, 10)
+			brt, stop := env.setup()
+			res, err := env.db.GetUnprocessed(t.Context(), jobsdb.GetQueryParams{CustomValFilters: []string{asyncWorkerTestDestType}, JobsLimit: 10})
+			require.NoError(t, err)
+			brt.setMultipleJobStatus(setMultipleJobStatusParams{
+				asyncJobMetadata: newAsyncJobMetadata(res.Jobs),
+				AsyncOutput:      env.upload(t.Context(), dest, jobIDs(res.Jobs)),
+				Attempted:        true,
 			})
-		}
+			env.requireJobsInState(dest, jobsdb.Importing.State, 10)
+			stop()
+			uploads := len(env.uploadsOf(dest))
+
+			var importIDs []string
+			env.set(func() {
+				env.poll = func(_ context.Context, _ string, input asynccommon.AsyncPoll) asynccommon.PollStatusResponse {
+					env.set(func() { importIDs = append(importIDs, input.ImportId) })
+					return asynccommon.PollStatusResponse{StatusCode: http.StatusOK, Complete: true}
+				}
+			})
+			env.start()
+			env.requireJobsInState(dest, jobsdb.Succeeded.State, 10)
+			require.Len(t, env.uploadsOf(dest), uploads)
+			env.set(func() { require.Equal(t, []string{"import-1"}, importIDs) })
+		})
 	}
 
 	t.Run("an import finishes with a partial outcome, and failed jobs are retried before newer jobs", func(t *testing.T) {
@@ -626,10 +611,9 @@ func TestAsyncWorker(t *testing.T) {
 	})
 
 	for _, refs := range []bool{false, true} {
-		for _, enabled := range []bool{false, true} {
-			t.Run(fmt.Sprintf("the outcome of an import is read with the per-job importing parameters of its upload (async workers on: %t, import ID references: %t)", enabled, refs), func(t *testing.T) {
+		for _, startedBefore := range []bool{false, true} {
+			t.Run(fmt.Sprintf("the outcome of an import is read with the per-job importing parameters of its upload (statuses written before start: %t, import ID references: %t)", startedBefore, refs), func(t *testing.T) {
 				env := newAsyncWorkerTestEnv(t, pg, 1)
-				config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.enabled", enabled)
 				config.Set("BatchRouter.writeImportIdRefs", refs)
 				dest := env.dests[0]
 				tables := map[int64]string{}      // job ID -> table returned by the upload
@@ -667,10 +651,9 @@ func TestAsyncWorker(t *testing.T) {
 					}
 				})
 				env.storeJobs(dest, 10)
-				if enabled {
+				if !startedBefore {
 					env.start()
 				} else {
-					// what the upload loop writes: running it would be a data race with the goroutines that fill its batch
 					brt, _ := env.setup()
 					res, err := env.db.GetUnprocessed(t.Context(), jobsdb.GetQueryParams{CustomValFilters: []string{asyncWorkerTestDestType}, JobsLimit: 10})
 					require.NoError(t, err)

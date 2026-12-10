@@ -228,7 +228,7 @@ func TestSalesforceBulk_Upload_NullTraitsBecomeNASentinelInCSV(t *testing.T) {
 	})
 	mockAPI.EXPECT().CloseJob("sf-job-null").Return(nil)
 
-	result := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+	result := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 		Destination:     &backendconfig.DestinationT{ID: "test-dest-null-e2e"},
 		FileName:        tempFile.Name(),
 		ImportingJobIDs: []int64{125, 126},
@@ -297,7 +297,7 @@ func TestSalesforceBulk_Upload(t *testing.T) {
 		mockAPI.EXPECT().CloseJob(gomock.Any()).Return(nil)
 		uploader := salesforcebulkupload.NewUploader(config.New(), logger.NOP, stats.NOP, mockAPI, &backendconfig.DestinationT{})
 
-		result := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+		result := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: &backendconfig.DestinationT{
 				ID: "test-dest-1",
 			},
@@ -328,7 +328,7 @@ func TestSalesforceBulk_Upload(t *testing.T) {
 		mockAPI.EXPECT().CloseJob(gomock.Any()).Return(nil)
 		uploader := salesforcebulkupload.NewUploader(config.New(), logger.NOP, statsStore, mockAPI, dest)
 
-		result := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+		result := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination:     dest,
 			FileName:        tempFile.Name(),
 			ImportingJobIDs: []int64{1, 2},
@@ -356,7 +356,7 @@ func TestSalesforceBulk_Upload(t *testing.T) {
 
 		uploader := salesforcebulkupload.NewUploader(config.New(), logger.NOP, stats.NOP, mockAPI, &backendconfig.DestinationT{})
 
-		result := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+		result := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: &backendconfig.DestinationT{
 				ID: "test-dest-1",
 			},
@@ -383,7 +383,7 @@ func TestSalesforceBulk_Upload(t *testing.T) {
 
 		uploader := salesforcebulkupload.NewUploader(config.New(), logger.NOP, stats.NOP, mockAPI, &backendconfig.DestinationT{})
 
-		result := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+		result := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: &backendconfig.DestinationT{
 				ID: "test-dest-1",
 			},

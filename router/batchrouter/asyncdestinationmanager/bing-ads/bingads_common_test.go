@@ -124,12 +124,10 @@ func runUploadAndPoll(t *testing.T, uploader common.AsyncDestinationManager, des
 	uploadFile := writeUploadDataFile(t, uploader, jobs)
 
 	t.Log("Uploading bulk file")
-	uploadOutput := uploader.Upload(ctx, &common.AsyncDestinationStruct{
+	uploadOutput := uploader.Upload(ctx, &common.AsyncUploadInput{
 		ImportingJobIDs: importingJobIDs,
-		FailedJobIDs:    []int64{},
 		FileName:        uploadFile,
 		Destination:     destination,
-		Manager:         uploader,
 	})
 	require.Zerof(t, uploadOutput.FailedCount, "upload reported failures: %s", uploadOutput.FailedReason)
 	require.Equal(t, len(importingJobIDs), uploadOutput.ImportingCount)

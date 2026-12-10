@@ -140,7 +140,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 		require.NoError(t, err)
 
 		sm := NewManager(config.New(), logger.NOP, statsStore, destination)
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 		})
@@ -162,7 +162,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 		require.NoError(t, err)
 
 		sm := NewManager(config.New(), logger.NOP, statsStore, destination)
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/invalid_records.txt",
@@ -188,7 +188,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 		sm.integrationManagerCreator = func(ctx context.Context, cfg destConfig) (IntegrationManager, error) {
 			return nil, fmt.Errorf("failed to create integration manager")
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -211,7 +211,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 			}
 			return output, nil
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -234,7 +234,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 			}
 			return output, nil
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -260,7 +260,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 			}
 			return output, nil
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -286,7 +286,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 			}
 			return output, nil
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -319,7 +319,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -342,7 +342,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 			}
 			return output, nil
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -367,7 +367,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 			}
 			return output, nil
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -389,7 +389,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				},
 			}, nil
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -425,7 +425,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -461,7 +461,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 			}
 			return output, nil
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -494,7 +494,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -538,7 +538,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -572,7 +572,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"users": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -608,7 +608,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -649,7 +649,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -695,7 +695,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -722,7 +722,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -754,7 +754,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -791,7 +791,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -816,7 +816,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_duplicate_records.txt",
@@ -895,10 +895,9 @@ func TestBQStreamAllEvents(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, f.Sync())
 
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    f.Name(),
-			Count:       3,
 		})
 		require.ElementsMatch(t, []int64{1001, 1002, 1003, 1004}, output.SucceededJobIDs)
 		require.Equal(t, int64(3), appendCalls.Load())
@@ -931,7 +930,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 		}
 
 		for range 10 {
-			output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+			output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1},
 				Destination:     destination,
 				FileName:        "testdata/successful_records.txt",
@@ -959,7 +958,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 			},
 		}
 
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -994,7 +993,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 			},
 		}
 
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -1019,7 +1018,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -1061,7 +1060,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -1101,7 +1100,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -1140,7 +1139,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -1172,7 +1171,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 				"products": noOpStreamWriterFn,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",

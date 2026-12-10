@@ -172,7 +172,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 		require.NoError(t, err)
 
 		sm := New(config.New(), logger.NOP, statsStore, destination)
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 		})
@@ -194,7 +194,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 		require.NoError(t, err)
 
 		sm := New(config.New(), logger.NOP, statsStore, destination)
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/invalid_records.txt",
@@ -285,10 +285,9 @@ func TestSnowpipeStreaming(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, f.Sync())
 
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    f.Name(),
-			Count:       3,
 		})
 
 		require.Equal(t, []int64{1001}, output.ImportingJobIDs)
@@ -367,10 +366,9 @@ func TestSnowpipeStreaming(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, f.Sync())
 
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    f.Name(),
-			Count:       3,
 		})
 
 		require.Equal(t, []int64{1001, 1003}, output.ImportingJobIDs)
@@ -460,10 +458,9 @@ func TestSnowpipeStreaming(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, f.Sync())
 
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    f.Name(),
-			Count:       2,
 		})
 
 		require.Empty(t, output.ImportingJobIDs)
@@ -553,10 +550,9 @@ func TestSnowpipeStreaming(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, f.Sync())
 
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    f.Name(),
-			Count:       3,
 		})
 
 		require.Equal(t, []int64{1001}, output.ImportingJobIDs)
@@ -675,10 +671,9 @@ func TestSnowpipeStreaming(t *testing.T) {
 		writeEvent(1008, 80)  // overflow → failed
 		require.NoError(t, f.Sync())
 
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    f.Name(),
-			Count:       8,
 		})
 
 		require.Equal(t, []int64{1001, 1002, 1004, 1005}, output.ImportingJobIDs)
@@ -731,7 +726,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				"enableIceberg": true,
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     dest,
 			FileName:        "testdata/successful_records.txt",
@@ -775,7 +770,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			ImportingJobIDs: []int64{1},
 			Destination:     destination,
 			FileName:        "testdata/successful_records.txt",
@@ -825,7 +820,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_records.txt",
 		})
@@ -893,7 +888,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_records.txt",
 		})
@@ -976,7 +971,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_records.txt",
 		})
@@ -1050,7 +1045,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_records.txt",
 		})
@@ -1124,7 +1119,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_records.txt",
 		})
@@ -1221,7 +1216,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_records.txt",
 		})
@@ -1318,7 +1313,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_records.txt",
 		})
@@ -1415,7 +1410,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_records.txt",
 		})
@@ -1472,7 +1467,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_sort_records.txt",
 		})
@@ -1545,7 +1540,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_sort_records.txt",
 		})
@@ -1606,7 +1601,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_records.txt",
 		})
@@ -1665,7 +1660,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_records.txt",
 		})
@@ -1738,7 +1733,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_sort_records.txt",
 		})
@@ -1800,7 +1795,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_duplicate_records.txt",
 		})
@@ -1865,7 +1860,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_sort_records.txt",
 		})
@@ -1940,7 +1935,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_sort_records.txt",
 		})
@@ -2030,7 +2025,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_sort_records.txt",
 		})
@@ -2153,7 +2148,7 @@ func TestSnowpipeStreaming(t *testing.T) {
 				},
 			},
 		}
-		output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := sm.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination: destination,
 			FileName:    "testdata/successful_sort_records.txt",
 		})
@@ -4587,7 +4582,7 @@ func TestSnowpipeStreamingLogSummaries(t *testing.T) {
 				}
 				// Wrap the raw mock so CreateChannel's cold-cache logs are included.
 				sm.api = newApiAdapter(sm.logger, stats.NOP, mock, destination)
-				output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{Destination: destination, FileName: file.Name(), Count: tableCount})
+				output := sm.Upload(context.Background(), &common.AsyncUploadInput{Destination: destination, FileName: file.Name()})
 				require.Equal(t, tableCount, output.ImportingCount)
 				require.Len(t, createdTables, tableCount)
 				require.Equal(t, tableCount, fake.createTableCalls)
@@ -4646,7 +4641,7 @@ func TestSnowpipeStreamingDiscardLogLevel(t *testing.T) {
 	_, err = fmt.Fprintln(file, `{"message":{"metadata":{"table":"PRODUCTS","columns":{"ID":"int","PRICE":"string","RECEIVED_AT":"datetime"}},"data":{"ID":1,"PRICE":"not-a-number","RECEIVED_AT":"2023-05-12T04:36:50.199Z"}},"metadata":{"job_id":1001}}`)
 	require.NoError(t, err)
 	require.NoError(t, file.Close())
-	output := sm.Upload(context.Background(), &common.AsyncDestinationStruct{Destination: destination, FileName: file.Name(), Count: 1})
+	output := sm.Upload(context.Background(), &common.AsyncUploadInput{Destination: destination, FileName: file.Name()})
 	require.Equal(t, 1, output.ImportingCount)
 	require.Len(t, log.entriesFor("debug", "Inserting events into discards table"), 1)
 	require.Empty(t, log.entriesFor("info", "Inserting events into discards table"))

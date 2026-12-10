@@ -36,7 +36,7 @@ type (
 		// append error).
 		//
 		// NOTE: Manager has no Close/Cleanup, so the writers cached here are never torn down when the
-		// Manager itself is discarded — handle_lifecycle.go's refreshDestination
+		// Manager itself is discarded — refreshAsyncManager (async_destination.go)
 		// builds a new Manager on every destination RevisionID change (common in
 		// multi-tenant) and Shutdown() simply drops it, in both cases leaking the
 		// open streams/connections. Fixing it needs a Close() that drains and closes every cached writer, wired into the refresh/teardown path; the interface gap in common.AsyncDestinationManager is broader than this PR.

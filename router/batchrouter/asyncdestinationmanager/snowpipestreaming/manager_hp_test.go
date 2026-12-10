@@ -457,10 +457,9 @@ func tableEvent(table string, jobID int64) testEvent {
 }
 
 func upload(m *ManagerV2, file string, jobIDs []int64) common.AsyncUploadOutput {
-	return m.Upload(context.Background(), &common.AsyncDestinationStruct{
+	return m.Upload(context.Background(), &common.AsyncUploadInput{
 		ImportingJobIDs: jobIDs,
 		FileName:        file,
-		Count:           len(jobIDs),
 		Destination:     testHPDestination,
 	})
 }
@@ -1626,7 +1625,7 @@ func uploadTo(t *testing.T, m *ManagerV2, destination *backendconfig.Destination
 	t.Helper()
 	e := tableEvent(table, jobID)
 	file, jobIDs := writeBatch(t, e)
-	out := m.Upload(context.Background(), &common.AsyncDestinationStruct{ImportingJobIDs: jobIDs, FileName: file, Count: 1, Destination: destination})
+	out := m.Upload(context.Background(), &common.AsyncUploadInput{ImportingJobIDs: jobIDs, FileName: file, Destination: destination})
 	require.Equal(t, jobIDs, out.ImportingJobIDs, out.FailedReason+out.AbortReason)
 }
 
@@ -3784,7 +3783,7 @@ type recordingManager struct {
 
 func (r recordingManager) Transform(*jobsdb.JobT) (string, error) { return "", nil }
 
-func (r recordingManager) Upload(context.Context, *common.AsyncDestinationStruct) common.AsyncUploadOutput {
+func (r recordingManager) Upload(context.Context, *common.AsyncUploadInput) common.AsyncUploadOutput {
 	*r.calls = append(*r.calls, r.name+".Upload")
 	return common.AsyncUploadOutput{}
 }
@@ -3802,37 +3801,35 @@ func (r recordingManager) GetUploadStats(common.GetUploadStatsInput) common.GetU
 func TestDispatcher(t *testing.T) {
 	var calls []string
 	conf := config.New()
-	conf.Set("BatchRouter.SNOWPIPE_STREAMING.asyncWorker.enabled", true)
 	d, ok := NewManager(conf, logger.NOP, stats.NOP, testHPDestination).(*Dispatcher)
 	require.True(t, ok)
 	d.v1 = recordingManager{name: "v1", calls: &calls}
 	d.v2 = recordingManager{name: "v2", calls: &calls}
 
 	ctx := context.Background()
-	d.Upload(ctx, &common.AsyncDestinationStruct{})
+	d.Upload(ctx, &common.AsyncUploadInput{})
 	conf.Set("SnowpipeStreaming.dest-1.highPerformance.enabled", true)
-	d.Upload(ctx, &common.AsyncDestinationStruct{})
+	d.Upload(ctx, &common.AsyncUploadInput{})
 	conf.Set("SnowpipeStreaming.dest-1.highPerformance.enabled", false)
 	conf.Set("SnowpipeStreaming.highPerformance.enabled", true)
-	d.Upload(ctx, &common.AsyncDestinationStruct{})
+	d.Upload(ctx, &common.AsyncUploadInput{})
 	require.Equal(t, []string{"v1.Upload", "v2.Upload", "v1.Upload"}, calls, "the destination setting wins over the global one")
 
 	// The workspace setting wins over the global one, and the destination setting over both.
 	calls = nil
 	wsConf := config.New()
-	wsConf.Set("BatchRouter.SNOWPIPE_STREAMING.asyncWorker.enabled", true)
 	wd, ok := NewManager(wsConf, logger.NOP, stats.NOP, testHPDestination).(*Dispatcher)
 	require.True(t, ok)
 	wd.v1 = recordingManager{name: "v1", calls: &calls}
 	wd.v2 = recordingManager{name: "v2", calls: &calls}
 	wsConf.Set("SnowpipeStreaming.highPerformance.enabled", true)
 	wsConf.Set("SnowpipeStreaming.ws-1.highPerformance.enabled", false)
-	wd.Upload(ctx, &common.AsyncDestinationStruct{})
+	wd.Upload(ctx, &common.AsyncUploadInput{})
 	wsConf.Set("SnowpipeStreaming.highPerformance.enabled", false)
 	wsConf.Set("SnowpipeStreaming.ws-1.highPerformance.enabled", true)
-	wd.Upload(ctx, &common.AsyncDestinationStruct{})
+	wd.Upload(ctx, &common.AsyncUploadInput{})
 	wsConf.Set("SnowpipeStreaming.dest-1.highPerformance.enabled", false)
-	wd.Upload(ctx, &common.AsyncDestinationStruct{})
+	wd.Upload(ctx, &common.AsyncUploadInput{})
 	require.Equal(t, []string{"v1.Upload", "v2.Upload", "v1.Upload"}, calls, "the workspace setting wins over the global one, the destination one over both")
 
 	// Polls follow the imports' version, not the flag.
@@ -3860,40 +3857,16 @@ func TestDispatcherIcebergFollowsTheFlag(t *testing.T) {
 
 	var calls []string
 	conf := config.New()
-	conf.Set("BatchRouter.SNOWPIPE_STREAMING.asyncWorker.enabled", true)
 	d, ok := NewManager(conf, logger.NOP, stats.NOP, &destination).(*Dispatcher)
 	require.True(t, ok)
 	d.v1 = recordingManager{name: "v1", calls: &calls}
 	d.v2 = recordingManager{name: "v2", calls: &calls}
 
 	ctx := context.Background()
-	d.Upload(ctx, &common.AsyncDestinationStruct{})
+	d.Upload(ctx, &common.AsyncUploadInput{})
 	conf.Set("SnowpipeStreaming.dest-1.highPerformance.enabled", true)
-	d.Upload(ctx, &common.AsyncDestinationStruct{})
+	d.Upload(ctx, &common.AsyncUploadInput{})
 	require.Equal(t, []string{"v1.Upload", "v2.Upload"}, calls)
-}
-
-// The high-performance path needs the async worker: without it, uploads stay on the classic path, while imports
-// already started on the high-performance path still finish there.
-func TestDispatcherNeedsAsyncWorker(t *testing.T) {
-	var calls []string
-	conf := config.New()
-	conf.Set("SnowpipeStreaming.highPerformance.enabled", true)
-	d, ok := NewManager(conf, logger.NOP, stats.NOP, testHPDestination).(*Dispatcher)
-	require.True(t, ok)
-	d.v1 = recordingManager{name: "v1", calls: &calls}
-	d.v2 = recordingManager{name: "v2", calls: &calls}
-	warnings := &warnCounter{Logger: logger.NOP}
-	d.logger = warnings
-
-	ctx := context.Background()
-	d.Upload(ctx, &common.AsyncDestinationStruct{})
-	d.Poll(ctx, common.AsyncPoll{ImportId: `[{"channelId":"c","offset":"1","table":"T","version":2}]`})
-	d.GetUploadStats(common.GetUploadStatsInput{FailedJobParameters: `[{"table":"T","version":2}]`})
-	d.Upload(ctx, &common.AsyncDestinationStruct{})
-	d.Upload(ctx, &common.AsyncDestinationStruct{})
-	require.Equal(t, []string{"v1.Upload", "v2.Poll", "v2.GetUploadStats", "v1.Upload", "v1.Upload"}, calls)
-	require.EqualValues(t, 1, warnings.n.Load(), "warned once, not on every upload")
 }
 
 // Schemas and the SQL session.

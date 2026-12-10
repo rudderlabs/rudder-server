@@ -586,7 +586,7 @@ func (u *uploadResult) output(destinationID string) (common.AsyncUploadOutput, e
 //     discards channel, before any rows.
 //  4. Rows are appended in parallel, uploadConcurrency lanes at a time, each lane on its own channel, with one import
 //     per lane.
-func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestinationStruct) common.AsyncUploadOutput {
+func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncUploadInput) common.AsyncUploadOutput {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 	// batchrouter uploads only once the previous batch settled, so its rejections no longer matter. They are kept until
@@ -619,7 +619,7 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 		return m.abortJobs(asyncDest, err.Error())
 	}
 	steps := newStepTimer(m.stats.uploadStep)
-	events, uuidTS, err := m.readBatch(asyncDest.FileName, asyncDest.Count)
+	events, uuidTS, err := m.readBatch(asyncDest.FileName, len(asyncDest.ImportingJobIDs))
 	if err != nil {
 		return m.abortJobs(asyncDest, fmt.Errorf("reading events from file: %w", err).Error())
 	}
@@ -1488,7 +1488,7 @@ func seenBefore[K comparable](set map[K]struct{}, key K) bool {
 	return false
 }
 
-func (m *ManagerV2) abortJobs(asyncDest *common.AsyncDestinationStruct, reason string) common.AsyncUploadOutput {
+func (m *ManagerV2) abortJobs(asyncDest *common.AsyncUploadInput, reason string) common.AsyncUploadOutput {
 	m.stats.jobs.aborted.Count(len(asyncDest.ImportingJobIDs))
 	return common.AsyncUploadOutput{
 		AbortJobIDs:   asyncDest.ImportingJobIDs,
