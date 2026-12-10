@@ -3095,6 +3095,29 @@ func BenchmarkReadEvents(b *testing.B) {
 	}
 }
 
+// BenchmarkReadEventsDistinctColumns measures reading a batch file whose events each have their own columns, as events
+// with different properties have: no two lines share their columns, so each line's columns are decoded.
+func BenchmarkReadEventsDistinctColumns(b *testing.B) {
+	data := realisticTableData(50_000, 1)
+	columns := lo.Keys(realisticBatchColumns)
+	path, _ := writeBatch(b, lo.Map(data, func(d map[string]any, i int) testEvent {
+		eventColumns := make(map[string]string, 21)
+		for j := range 20 {
+			eventColumns[columns[(i+j)%len(columns)]] = "string"
+		}
+		eventColumns[fmt.Sprintf("PROPERTY_%d", i)] = "string"
+		return testEvent{table: "TRACKS", jobID: int64(i + 1), columns: eventColumns, data: d}
+	})...)
+	m := newChunkTestManager(b, &discardingAPI{}, 0)
+	b.ReportAllocs()
+	for b.Loop() {
+		read, _, err := m.readBatch(path, len(data))
+		if err != nil || len(read) != len(data) {
+			b.Fatal(err, len(read))
+		}
+	}
+}
+
 // realisticBatchColumns are the columns of the tables of [writeRealisticBatch], with their type in each table's schema.
 var realisticBatchColumns = map[string]string{
 	"ID": "string", "ANONYMOUS_ID": "string", "USER_ID": "string", "EVENT": "string", "EVENT_TEXT": "string",
