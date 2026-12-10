@@ -48,20 +48,19 @@ const (
 	MARKETO_FAILED_HEADER  = "Import Failure Reason"
 )
 
-func (b *MarketoBulkUploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
-	destination := asyncDestStruct.Destination
+func (b *MarketoBulkUploader) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
+	destination := input.Destination
 	destinationID := destination.ID
-	filePath := asyncDestStruct.FileName
+	filePath := input.FileName
 	destType := destination.DestinationDefinition.Name
-	failedJobIDs := asyncDestStruct.FailedJobIDs
-	importingJobIDs := asyncDestStruct.ImportingJobIDs
+	importingJobIDs := input.ImportingJobIDs
 
-	input, err := readJobsFromFile(filePath)
+	jobs, err := readJobsFromFile(filePath)
 	if err != nil {
 		return common.AsyncUploadOutput{
-			FailedJobIDs:  append(failedJobIDs, importingJobIDs...),
+			FailedJobIDs:  importingJobIDs,
 			FailedReason:  err.Error(),
-			FailedCount:   len(failedJobIDs) + len(importingJobIDs),
+			FailedCount:   len(importingJobIDs),
 			DestinationID: destinationID,
 		}
 	}
@@ -72,20 +71,21 @@ func (b *MarketoBulkUploader) Upload(_ context.Context, asyncDestStruct *common.
 		"destID":   destinationID,
 	})
 	dataHashToJobId := make(map[string]int64)
-	csvFilePath, headerRowOrder, insertedJobIDs, overflowedJobIDs, err := createCSVFile(destinationID, b.destinationConfig, input, dataHashToJobId)
+	csvFilePath, headerRowOrder, insertedJobIDs, overflowedJobIDs, err := createCSVFile(destinationID, b.destinationConfig, jobs, dataHashToJobId)
 
 	b.logger.Infon("Number of jobs in the batch",
 		logger.NewIntField("jobCount", int64(len(insertedJobIDs))))
 
 	if err != nil {
 		return common.AsyncUploadOutput{
-			FailedJobIDs:  append(failedJobIDs, importingJobIDs...),
+			FailedJobIDs:  importingJobIDs,
 			FailedReason:  fmt.Sprintf("BRT: Error in Creating CSV File: %v", err),
-			FailedCount:   len(failedJobIDs) + len(importingJobIDs),
+			FailedCount:   len(importingJobIDs),
 			DestinationID: destinationID,
 		}
 	}
 	importingJobIDs = insertedJobIDs
+	var failedJobIDs []int64
 	failedJobIDs = append(failedJobIDs, overflowedJobIDs...)
 
 	defer func() { _ = os.Remove(csvFilePath) }() // Clean up the temporary file

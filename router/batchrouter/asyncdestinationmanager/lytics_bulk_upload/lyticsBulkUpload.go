@@ -78,20 +78,20 @@ func (u *LyticsServiceImpl) UploadBulkFile(data *HttpRequestData, filePath strin
 	return nil
 }
 
-func (u *LyticsBulkUploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
-	destination := asyncDestStruct.Destination
-	filePath := asyncDestStruct.FileName
+func (u *LyticsBulkUploader) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
+	destination := input.Destination
+	filePath := input.FileName
 	destConfig, err := jsonrs.Marshal(destination.Config)
 	if err != nil {
 		eventsAbortedStat := u.statsFactory.NewTaggedStat("failed_job_count", stats.CountType, map[string]string{
 			"module":   "batch_router",
 			"destType": u.destName,
 		})
-		eventsAbortedStat.Count(len(asyncDestStruct.ImportingJobIDs))
+		eventsAbortedStat.Count(len(input.ImportingJobIDs))
 		return common.AsyncUploadOutput{
-			AbortCount:    len(asyncDestStruct.ImportingJobIDs),
-			DestinationID: asyncDestStruct.Destination.ID,
-			AbortJobIDs:   asyncDestStruct.ImportingJobIDs,
+			AbortCount:    len(input.ImportingJobIDs),
+			DestinationID: input.Destination.ID,
+			AbortJobIDs:   input.ImportingJobIDs,
 			AbortReason:   fmt.Sprintf("%s %v", "Error while marshalling destination config", err.Error()),
 		}
 	}
@@ -102,18 +102,18 @@ func (u *LyticsBulkUploader) Upload(_ context.Context, asyncDestStruct *common.A
 	streamTraitsMapping := convertGjsonToStreamTraitMapping(gjson.Get(destConfigJson, "streamTraitsMapping"))
 	if err != nil {
 		return common.AsyncUploadOutput{
-			FailedJobIDs:  append(asyncDestStruct.FailedJobIDs, asyncDestStruct.ImportingJobIDs...),
+			FailedJobIDs:  input.ImportingJobIDs,
 			FailedReason:  fmt.Sprintf("failed to convert streamTraitsMapping: %v", err.Error()),
-			FailedCount:   len(asyncDestStruct.FailedJobIDs) + len(asyncDestStruct.ImportingJobIDs),
+			FailedCount:   len(input.ImportingJobIDs),
 			DestinationID: destination.ID,
 		}
 	}
 	actionFiles, err := u.createCSVFile(filePath, streamTraitsMapping)
 	if err != nil {
 		return common.AsyncUploadOutput{
-			FailedJobIDs:  append(asyncDestStruct.FailedJobIDs, asyncDestStruct.ImportingJobIDs...),
+			FailedJobIDs:  input.ImportingJobIDs,
 			FailedReason:  fmt.Sprintf("got error while transforming the file. %v", err.Error()),
-			FailedCount:   len(asyncDestStruct.FailedJobIDs) + len(asyncDestStruct.ImportingJobIDs),
+			FailedCount:   len(input.ImportingJobIDs),
 			DestinationID: destination.ID,
 		}
 	}
@@ -145,16 +145,16 @@ func (u *LyticsBulkUploader) Upload(_ context.Context, asyncDestStruct *common.A
 		err = os.Remove(actionFiles.CSVFilePath)
 		if err != nil {
 			return common.AsyncUploadOutput{
-				FailedJobIDs:  append(asyncDestStruct.FailedJobIDs, asyncDestStruct.ImportingJobIDs...),
+				FailedJobIDs:  input.ImportingJobIDs,
 				FailedReason:  fmt.Sprintf("Error in removing zip file: %v", err.Error()),
-				FailedCount:   len(asyncDestStruct.FailedJobIDs) + len(asyncDestStruct.ImportingJobIDs),
+				FailedCount:   len(input.ImportingJobIDs),
 				DestinationID: destination.ID,
 			}
 		} else {
 			return common.AsyncUploadOutput{
 				FailedJobIDs:  failedJobs,
 				FailedReason:  fmt.Sprintf("error in uploading the bulk file: %v", errorDuringUpload.Error()),
-				FailedCount:   len(asyncDestStruct.FailedJobIDs) + len(asyncDestStruct.ImportingJobIDs),
+				FailedCount:   len(input.ImportingJobIDs),
 				DestinationID: destination.ID,
 			}
 		}
@@ -170,9 +170,9 @@ func (u *LyticsBulkUploader) Upload(_ context.Context, asyncDestStruct *common.A
 
 	return common.AsyncUploadOutput{
 		ImportingJobIDs: successJobs,
-		FailedJobIDs:    append(asyncDestStruct.FailedJobIDs, failedJobs...),
+		FailedJobIDs:    failedJobs,
 		ImportingCount:  len(successJobs),
-		FailedCount:     len(asyncDestStruct.FailedJobIDs) + len(failedJobs),
+		FailedCount:     len(failedJobs),
 		DestinationID:   destination.ID,
 	}
 }

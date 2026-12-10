@@ -102,9 +102,8 @@ func TestBingAdsAudience(t *testing.T) {
 
 			setupRudderTmpDir(t)
 
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1, 2, 3, 4},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
 			}
@@ -118,7 +117,7 @@ func TestBingAdsAudience(t *testing.T) {
 			}
 
 			// making upload function call
-			received := bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := bulkUploader.Upload(t.Context(), &input)
 			received.ImportingParameters = json.RawMessage{}
 
 			require.Equal(t, expected, received)
@@ -131,9 +130,8 @@ func TestBingAdsAudience(t *testing.T) {
 			f.bingAdsService.EXPECT().GetBulkUploadUrl().Return(nil, fmt.Errorf("Error in getting bulk upload url"))
 			f.bingAdsService.EXPECT().GetBulkUploadUrl().Return(nil, fmt.Errorf("Error in getting bulk upload url"))
 
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1, 2, 3, 4},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
 			}
@@ -150,7 +148,7 @@ func TestBingAdsAudience(t *testing.T) {
 				ImportingParameters: json.RawMessage(importParameters),
 			}
 			setupRudderTmpDir(t)
-			received := bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := bulkUploader.Upload(t.Context(), &input)
 			require.Equal(t, expected, received)
 		})
 
@@ -162,9 +160,8 @@ func TestBingAdsAudience(t *testing.T) {
 
 			f.bingAdsService.EXPECT().GetBulkUploadUrl().Return(nil, fmt.Errorf("unable to get bulk upload url, check your credentials"))
 
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1, 2, 3, 4},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
 			}
@@ -181,7 +178,7 @@ func TestBingAdsAudience(t *testing.T) {
 			}
 
 			setupRudderTmpDir(t)
-			received := bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := bulkUploader.Upload(t.Context(), &input)
 			require.Equal(t, expected, received)
 		})
 
@@ -202,9 +199,8 @@ func TestBingAdsAudience(t *testing.T) {
 
 			setupRudderTmpDir(t)
 
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1, 2, 3, 4},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
 			}
@@ -219,7 +215,7 @@ func TestBingAdsAudience(t *testing.T) {
 				DestinationID:       destination.ID,
 				ImportingParameters: json.RawMessage(importParameters),
 			}
-			received := bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := bulkUploader.Upload(t.Context(), &input)
 
 			require.Equal(t, expected, received)
 		})
@@ -493,9 +489,8 @@ func TestBingAdsAudience(t *testing.T) {
 
 			setupRudderTmpDir(t)
 
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1, 2, 3, 4},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
 			}
@@ -508,7 +503,7 @@ func TestBingAdsAudience(t *testing.T) {
 			}
 
 			// making upload function call
-			received := bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := bulkUploader.Upload(t.Context(), &input)
 			received.ImportingParameters = json.RawMessage{}
 
 			require.Equal(t, expected, received)

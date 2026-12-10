@@ -272,26 +272,26 @@ func (*YandexMetricaBulkUploader) Transform(job *jobsdb.JobT) (string, error) {
 	return common.GetMarshalledData(gjson.GetBytes(job.EventPayload, "body.JSON").String(), job.JobID)
 }
 
-func (ym *YandexMetricaBulkUploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
+func (ym *YandexMetricaBulkUploader) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
 	startTime := time.Now()
-	destination := asyncDestStruct.Destination
-	filePath := asyncDestStruct.FileName
+	destination := input.Destination
+	filePath := input.FileName
 	destConfig, err := jsonrs.Marshal(destination.Config)
 	if err != nil {
-		return ym.generateErrorOutput("Error while marshalling destination config. ", err, asyncDestStruct.ImportingJobIDs)
+		return ym.generateErrorOutput("Error while marshalling destination config. ", err, input.ImportingJobIDs)
 	}
 	destConfigJson := string(destConfig)
 	// extract counterId from destConfigJson as a string value
 	counterId := gjson.Get(destConfigJson, "counterId").String()
 	goalId := gjson.Get(destConfigJson, "goalId").String()
 	destType := destination.DestinationDefinition.Name
-	importingJobIDs := asyncDestStruct.ImportingJobIDs
+	importingJobIDs := input.ImportingJobIDs
 	file, err := os.Open(filePath)
 	if err != nil {
 		return ym.generateErrorOutput("opening file:", err, importingJobIDs)
 	}
 	defer file.Close()
-	var input []common.AsyncJob
+	var asyncJobs []common.AsyncJob
 	decoder := jsonrs.NewDecoder(file)
 
 	for decoder.More() {
@@ -300,10 +300,10 @@ func (ym *YandexMetricaBulkUploader) Upload(_ context.Context, asyncDestStruct *
 		if err != nil {
 			return ym.generateErrorOutput("unmarshalling Job for Yandex Metrica destination:", err, importingJobIDs)
 		}
-		input = append(input, tempJob)
+		asyncJobs = append(asyncJobs, tempJob)
 	}
 	ympayload, err := jsonrs.Marshal(common.AsyncUploadT{
-		Input:    input,
+		Input:    asyncJobs,
 		Config:   destination.Config,
 		DestType: strings.ToLower(destType),
 	})
@@ -360,9 +360,9 @@ func (ym *YandexMetricaBulkUploader) Upload(_ context.Context, asyncDestStruct *
 	if resp.StatusCode != http.StatusOK { // error scenario
 		return ym.generateErrorOutput("got non 200 response from the destination", errors.New(string(bodyBytes)), importingJobIDs)
 	}
-	eventsSuccessStat.Count(len(asyncDestStruct.ImportingJobIDs))
+	eventsSuccessStat.Count(len(input.ImportingJobIDs))
 	return common.AsyncUploadOutput{
-		SucceededJobIDs: asyncDestStruct.ImportingJobIDs,
+		SucceededJobIDs: input.ImportingJobIDs,
 		SuccessResponse: string(bodyBytes),
 		DestinationID:   ym.destination.ID,
 	}

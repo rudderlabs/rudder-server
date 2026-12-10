@@ -81,9 +81,8 @@ func TestLyticsBulkUpload(t *testing.T) {
 				BulkApi: "https://bulk.lytics.io/collect/bulk/test?timestamp_field=timestamp",
 			}
 			bulkUploader := common.SimpleAsyncDestinationManager{UploaderAndTransformer: lyticsBulkUpload.NewLyticsBulkUploader(logger.NOP, stats.NOP, "LYTICS_BULK_UPLOAD", destination.Config["lyticsApiKey"].(string), LyticsServiceImpl.BulkApi, f.lyticsService)}
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1, 2, 3, 4},
-				FailedJobIDs:    []int64{},
 				FileName:        "",
 				Destination:     &destination,
 			}
@@ -95,7 +94,7 @@ func TestLyticsBulkUpload(t *testing.T) {
 				ImportingCount:      0,
 				FailedCount:         4,
 			}
-			received := bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := bulkUploader.Upload(t.Context(), &input)
 			require.Equal(t, expected, received)
 		})
 
@@ -112,10 +111,9 @@ func TestLyticsBulkUpload(t *testing.T) {
 				UploaderAndTransformer: lyticsBulkUpload.NewLyticsBulkUploader(logger.NOP, stats.NOP, "LYTICS_BULK_UPLOAD", destination.Config["lyticsApiKey"].(string), LyticsServiceImpl.BulkApi, f.lyticsService),
 			}
 
-			// Set up the AsyncDestinationStruct with test data
-			asyncDestination := common.AsyncDestinationStruct{
+			// Set up the AsyncUploadInput with test data
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1, 2, 3},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
 			}
@@ -143,7 +141,7 @@ func TestLyticsBulkUpload(t *testing.T) {
 			}
 
 			// Call the Upload method and capture the result
-			received := bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := bulkUploader.Upload(t.Context(), &input)
 
 			// Assert that the received output matches the expected output
 			require.Equal(t, expected, received)
@@ -162,10 +160,9 @@ func TestLyticsBulkUpload(t *testing.T) {
 				UploaderAndTransformer: lyticsBulkUpload.NewLyticsBulkUploader(logger.NOP, stats.NOP, "LYTICS_BULK_UPLOAD", destination.Config["lyticsApiKey"].(string), LyticsServiceImpl.BulkApi, f.lyticsService),
 			}
 
-			// Set up the AsyncDestinationStruct with test data
-			asyncDestination := common.AsyncDestinationStruct{
+			// Set up the AsyncUploadInput with test data
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1, 2, 3},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
 			}
@@ -185,14 +182,13 @@ func TestLyticsBulkUpload(t *testing.T) {
 			// Define the expected AsyncUploadOutput
 			expected := common.AsyncUploadOutput{
 				ImportingJobIDs:     []int64{1, 2, 3},
-				FailedJobIDs:        []int64{},
 				ImportingParameters: nil,
 				ImportingCount:      3,
 				FailedCount:         0,
 			}
 
 			// Call the Upload method and capture the result
-			received := bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := bulkUploader.Upload(t.Context(), &input)
 
 			// Assert that the received output matches the expected output
 			require.Equal(t, expected, received)

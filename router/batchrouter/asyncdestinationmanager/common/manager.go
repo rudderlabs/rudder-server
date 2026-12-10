@@ -18,14 +18,13 @@ func (*InvalidManager) Transform(job *jobsdb.JobT) (string, error) {
 	return "", errors.New("invalid job")
 }
 
-func (*InvalidManager) Upload(_ context.Context, asyncDestStruct *AsyncDestinationStruct) AsyncUploadOutput {
-	abortedJobIDs := append(asyncDestStruct.ImportingJobIDs, asyncDestStruct.FailedJobIDs...)
+func (*InvalidManager) Upload(_ context.Context, input *AsyncUploadInput) AsyncUploadOutput {
 	return AsyncUploadOutput{
-		AbortJobIDs: abortedJobIDs,
+		AbortJobIDs: input.ImportingJobIDs,
 		// AbortReason:   `{"error":"BingAds could not be initialized. Please check account settings."}`,
-		AbortReason:   `{"error":"` + fmt.Sprintf("%s could not be initialized. Please check account settings.", asyncDestStruct.Destination.Name) + `"}`,
-		DestinationID: asyncDestStruct.Destination.ID,
-		AbortCount:    len(abortedJobIDs),
+		AbortReason:   `{"error":"` + fmt.Sprintf("%s could not be initialized. Please check account settings.", input.Destination.Name) + `"}`,
+		DestinationID: input.Destination.ID,
+		AbortCount:    len(input.ImportingJobIDs),
 	}
 }
 

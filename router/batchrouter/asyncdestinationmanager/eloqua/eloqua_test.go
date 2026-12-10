@@ -84,9 +84,8 @@ func TestEloqua(t *testing.T) {
 	t.Run("When uploading the file", func(t *testing.T) {
 		t.Run("TestEloquaUploadWrongFilepath", func(t *testing.T) {
 			f := newEloquaFixture(t)
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023},
-				FailedJobIDs:    []int64{},
 				FileName:        "",
 				Destination:     &destination,
 			}
@@ -98,14 +97,13 @@ func TestEloqua(t *testing.T) {
 				ImportingCount:      0,
 				FailedCount:         10,
 			}
-			received := f.bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := f.bulkUploader.Upload(t.Context(), &input)
 			require.Equal(t, expected, received)
 		})
 		t.Run("TestEloquaErrorWhileFetchingFields", func(t *testing.T) {
 			f := newEloquaFixture(t)
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 				Destination:     &destination,
 			}
@@ -119,15 +117,14 @@ func TestEloqua(t *testing.T) {
 				ImportingCount:      0,
 				FailedCount:         10,
 			}
-			received := f.bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := f.bulkUploader.Upload(t.Context(), &input)
 			require.Equal(t, expected, received)
 		})
 
 		t.Run("TestEloquaErrorWhileCreatingImportDefinition", func(t *testing.T) {
 			f := newEloquaFixture(t)
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 				Destination:     &destination,
 			}
@@ -158,15 +155,14 @@ func TestEloqua(t *testing.T) {
 				ImportingCount:      0,
 				FailedCount:         10,
 			}
-			received := f.bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := f.bulkUploader.Upload(t.Context(), &input)
 			require.Equal(t, expected, received)
 		})
 
 		t.Run("TestEloquaErrorWhileUploadingData", func(t *testing.T) {
 			f := newEloquaFixture(t)
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 				Destination:     &destination,
 			}
@@ -201,15 +197,14 @@ func TestEloqua(t *testing.T) {
 				ImportingCount:      0,
 				FailedCount:         10,
 			}
-			received := f.bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := f.bulkUploader.Upload(t.Context(), &input)
 			require.Equal(t, expected, received)
 		})
 
 		t.Run("TestEloquaErrorWhileRunningSync", func(t *testing.T) {
 			f := newEloquaFixture(t)
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 				Destination:     &destination,
 			}
@@ -245,14 +240,13 @@ func TestEloqua(t *testing.T) {
 				ImportingCount:      0,
 				FailedCount:         10,
 			}
-			received := f.bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := f.bulkUploader.Upload(t.Context(), &input)
 			require.Equal(t, expected, received)
 		})
 		t.Run("TestEloquaSuccessfulIdentify", func(t *testing.T) {
 			f := newEloquaFixture(t)
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 				Destination:     &destination,
 			}
@@ -294,7 +288,7 @@ func TestEloqua(t *testing.T) {
 				ImportingCount:         9,
 				FailedCount:            1,
 			}
-			received := f.bulkUploader.Upload(t.Context(), &asyncDestination)
+			received := f.bulkUploader.Upload(t.Context(), &input)
 			require.Equal(t, expected, received)
 		})
 	})
@@ -479,7 +473,7 @@ func TestEloquaPersistedRejectionCorrelation(t *testing.T) {
 	f.eloquaService.EXPECT().CreateImportDefinition(gomock.Any(), "identify").Return(&eloqua.ImportDefinition{URI: "/contacts/imports/384"}, nil)
 	f.eloquaService.EXPECT().UploadData(gomock.Any(), gomock.Any()).Return(nil)
 	f.eloquaService.EXPECT().RunSync(gomock.Any()).Return("/syncs/384", nil)
-	output := f.bulkUploader.Upload(t.Context(), &common.AsyncDestinationStruct{
+	output := f.bulkUploader.Upload(t.Context(), &common.AsyncUploadInput{
 		ImportingJobIDs: []int64{1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023},
 		FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 		Destination:     &destination,
@@ -516,7 +510,7 @@ func TestEloquaPersistedRejectionCorrelation(t *testing.T) {
 	f.eloquaService.EXPECT().CreateImportDefinition(gomock.Any(), "identify").Return(&eloqua.ImportDefinition{URI: "/contacts/imports/385"}, nil)
 	f.eloquaService.EXPECT().UploadData(gomock.Any(), gomock.Any()).Return(nil)
 	f.eloquaService.EXPECT().RunSync(gomock.Any()).Return("/syncs/385", nil)
-	otherOutput := f.bulkUploader.Upload(t.Context(), &common.AsyncDestinationStruct{
+	otherOutput := f.bulkUploader.Upload(t.Context(), &common.AsyncUploadInput{
 		ImportingJobIDs: []int64{1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023},
 		FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 		Destination:     &destination,

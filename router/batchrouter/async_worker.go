@@ -321,12 +321,11 @@ func (w *asyncWorker) upload(dest *asyncDestination, batch *asyncBatch) asynccom
 	defer brt.asyncDestinationTimer("async_manager_upload_time", w.destinationID).RecordDuration()()
 	defer brt.asyncCalls.start(w.destinationID, asyncCallUpload, time.Now())()
 	// an upload isn't safe to repeat, so it continues during shutdown until its statuses are written
-	out := dest.manager.Upload(context.WithoutCancel(w.ctx), &asynccommon.AsyncDestinationStruct{
+	out := dest.manager.Upload(context.WithoutCancel(w.ctx), &asynccommon.AsyncUploadInput{
 		ImportingJobIDs: jobIDs(batch.jobs),
 		Size:            batch.size,
 		CreatedAt:       batch.createdAt,
 		FileName:        batch.fileName,
-		Count:           len(batch.jobs),
 		Destination:     &dest.Destination,
 		PartFileNumber:  w.partFileNumber,
 		SourceJobRunID:  w.sourceJobRunID,

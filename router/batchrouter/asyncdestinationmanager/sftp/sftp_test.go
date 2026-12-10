@@ -119,7 +119,7 @@ func TestSFTP(t *testing.T) {
 			fileManager := mock_sftp.NewMockFileManager(ctrl)
 			defaultManager := newDefaultManager(logger.NOP, stats.NOP, fileManager, destConfig{})
 			manager := common.SimpleAsyncDestinationManager{UploaderAndTransformer: defaultManager}
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        "dir/someWrongFilePath",
 				Destination:     &destinations[0],
@@ -130,7 +130,7 @@ func TestSFTP(t *testing.T) {
 				AbortJobIDs:   []int64{1014, 1015, 1016, 1017},
 				AbortCount:    4,
 			}
-			received := manager.Upload(context.Background(), &asyncDestination)
+			received := manager.Upload(context.Background(), &input)
 			require.Equal(t, expected, received)
 		})
 
@@ -140,7 +140,7 @@ func TestSFTP(t *testing.T) {
 			defaultManager := newDefaultManager(logger.NOP, stats.NOP, fileManager, destConfig{})
 			fileManager.EXPECT().Upload(gomock.Any(), gomock.Any()).Return(fmt.Errorf("root directory does not exists"))
 			manager := common.SimpleAsyncDestinationManager{UploaderAndTransformer: defaultManager}
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataRecord.txt"),
 				Destination:     &destinations[0],
@@ -151,7 +151,7 @@ func TestSFTP(t *testing.T) {
 				AbortJobIDs:   []int64{1014, 1015, 1016, 1017},
 				AbortCount:    4,
 			}
-			received := manager.Upload(context.Background(), &asyncDestination)
+			received := manager.Upload(context.Background(), &input)
 			require.Equal(t, expected, received)
 		})
 
@@ -163,7 +163,7 @@ func TestSFTP(t *testing.T) {
 			filePath := fmt.Sprintf("/tmp/testDir1/destination_id_1_someJobRunId_1/file_%d_%02d_%02d_%d_1.csv", now.Year(), now.Month(), now.Day(), now.Unix())
 			fileManager.EXPECT().Upload(gomock.Any(), filePath).Return(nil)
 			manager := common.SimpleAsyncDestinationManager{UploaderAndTransformer: defaultManager}
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        filePath,
 				Destination:     &destinations[0],
@@ -188,7 +188,7 @@ func TestSFTP(t *testing.T) {
 			_, err = tempFile.Write(data)
 			require.NoError(t, err)
 
-			received := manager.Upload(context.Background(), &asyncDestination)
+			received := manager.Upload(context.Background(), &input)
 			require.Equal(t, expected, received)
 		})
 	})
@@ -384,7 +384,7 @@ func TestSFTP(t *testing.T) {
 
 			now := time.Now()
 
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015},
 				FileName:        tempFile.Name(),
 				Destination:     &destinations[0],
@@ -394,7 +394,7 @@ func TestSFTP(t *testing.T) {
 			}
 
 			// Execute upload
-			result := manager.Upload(context.Background(), &asyncDestination)
+			result := manager.Upload(context.Background(), &input)
 
 			// Verify upload was successful
 			require.Equal(t, "destination_id_1", result.DestinationID)
@@ -459,7 +459,7 @@ func TestSFTP(t *testing.T) {
 
 			now := time.Now()
 
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1014, 1015},
 				FileName:        tempFile.Name(),
 				Destination:     &destinations[0],
@@ -469,7 +469,7 @@ func TestSFTP(t *testing.T) {
 			}
 
 			// Execute upload
-			result := manager.Upload(context.Background(), &asyncDestination)
+			result := manager.Upload(context.Background(), &input)
 
 			// Verify upload was successful
 			require.Equal(t, "destination_id_1", result.DestinationID)
