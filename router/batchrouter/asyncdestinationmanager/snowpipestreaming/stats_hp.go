@@ -127,8 +127,9 @@ func (s *hpStats) byTagValue(name, statType, tag, value string) stats.Measuremen
 	return m
 }
 
-// schemaCacheRefresh counts schema reads, by what triggered them: a namespace read (SHOW COLUMNS IN SCHEMA, SHOW COLUMNS
-// IN TABLE per table once it reached its row limit, or a failure), and per table a cold cache, an expired entry or an unknown column.
+// schemaCacheRefresh counts schema reads, by what triggered them: a namespace read (SHOW COLUMNS IN SCHEMA,
+// INFORMATION_SCHEMA.COLUMNS once SHOW reached its row limit, SHOW COLUMNS IN TABLE per table if that failed too, or a
+// failure), and per table a cold cache, an expired entry or an unknown column.
 func (s *hpStats) schemaCacheRefresh(trigger string) stats.Counter {
 	return s.byTagValue("snowpipe_streaming_schema_cache_refresh", stats.CountType, "trigger", trigger)
 }
