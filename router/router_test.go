@@ -563,6 +563,41 @@ func TestRouter(t *testing.T) {
 		})
 	})
 
+	t.Run("worker buffer grows once the batch loop reports batched calls", func(t *testing.T) {
+		c := setup(t)
+		config.Set("Router.enableDynamicBufferSizeCalculator", true)
+		router := &Handle{
+			Reporting: &reporting.NOOP{},
+		}
+		c.mockBackendConfig.EXPECT().AccessToken().AnyTimes()
+		router.Setup(
+			gaDestinationDefinition,
+			logger.NOP,
+			c.conf,
+			c.mockBackendConfig,
+			c.mockRouterJobsDB,
+			transientsource.NewEmptyService(),
+			rsources.NewNoOpService(),
+			rsources.NewStaticSyncSettingDelegate("", nil),
+			transformerFeaturesService.NewNoOpService(),
+			destinationdebugger.NewNoOpService(),
+			throttler.NewNoOpThrottlerFactory(),
+		)
+		stopRouter(t, router)
+		<-router.backendConfigInitialized
+
+		pw := newPartitionWorker(t.Context(), router, gaDestinationID)
+		defer pw.Stop()
+		w := pw.workers[0]
+		require.Equal(t, router.reloadableConfig.dynamicBufferSizeLowThroughput.Load(), w.workerBuffer.refreshCapacity(),
+			"no throughput and no batching yet")
+
+		// The batch loop writes to the worker's maxJobsPerCall, so the buffer calculator must read that same average.
+		w.maxJobsPerCall.Observe(4)
+		require.Equal(t, router.reloadableConfig.dynamicBufferSizeMinimum.Load(), w.workerBuffer.refreshCapacity(),
+			"batched calls lift the low-throughput limit")
+	})
+
 	t.Run("normal operation", func(t *testing.T) {
 		t.Run("should send failed and unprocessed jobs to ga destination", func(t *testing.T) {
 			c := setup(t)

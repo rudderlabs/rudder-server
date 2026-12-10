@@ -115,7 +115,6 @@ func TestBingAdsOfflineConversions(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 			expected := common.AsyncUploadOutput{
 				FailedReason:        "{\"error\":\"insert:error in uploading the bulk file: unable to get bulk upload url, check your credentials\"}",
@@ -146,7 +145,6 @@ func TestBingAdsOfflineConversions(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 			var parameters common.ImportParameters
 			parameters.ImportId = ""
@@ -180,7 +178,6 @@ func TestBingAdsOfflineConversions(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 			var parameters common.ImportParameters
 			parameters.ImportId = ""
@@ -225,7 +222,6 @@ func TestBingAdsOfflineConversions(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 			var parameters common.ImportParameters
 			parameters.ImportId = ""
@@ -450,7 +446,7 @@ func TestBingAdsOfflineConversions(t *testing.T) {
 				nil,
 			)
 
-			bingAdsUploader, err := newManagerInternal(logger.NOP, stats.NOP, &destination, oauthV2Service)
+			bingAdsUploader, err := newManagerInternal(logger.NOP, stats.NOP, &destination, oauthV2Service, mockbingads.ProtocolSOAP) //nolint:staticcheck // Verify the SOAP-default manager.
 			require.NoError(t, err)
 			require.NotNil(t, bingAdsUploader)
 		})

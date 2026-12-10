@@ -19,6 +19,8 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/warehouse/encoding"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/manager"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/maxcompute"
@@ -341,6 +343,16 @@ func (lt *loadTable) Validate(ctx context.Context) error {
 	return nil
 }
 
+// tempFilePath returns a unique path inside the connection testing folder.
+// It must not include any caller-supplied value (e.g. the destination type), since that would allow escaping the folder.
+func tempFilePath(tmpDirPath, loadFileType string) string {
+	return filepath.Join(
+		tmpDirPath,
+		connectionTestingFolder,
+		fmt.Sprintf("%s.%d.%s", warehouseutils.RandHex(), time.Now().Unix(), warehouseutils.GetLoadFileFormat(loadFileType)),
+	)
+}
+
 // CreateTempLoadFile creates a temporary load file.
 func CreateTempLoadFile(dest *backendconfig.DestinationT) (string, error) {
 	var (
@@ -356,19 +368,12 @@ func CreateTempLoadFile(dest *backendconfig.DestinationT) (string, error) {
 	if tmpDirPath, err = misc.GetTmpDir(); err != nil {
 		return "", fmt.Errorf("create tmp dir: %w", err)
 	}
-	filePath = fmt.Sprintf("%v/%v/%v.%v.%v.%v",
-		tmpDirPath,
-		connectionTestingFolder,
-		destinationType,
-		warehouseutils.RandHex(),
-		time.Now().Unix(),
-		warehouseutils.GetLoadFileFormat(loadFileType),
-	)
+	filePath = tempFilePath(tmpDirPath, loadFileType)
 	if err = os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
 		return "", fmt.Errorf("create directory: %w", err)
 	}
 
-	ef := encoding.NewFactory(config.Default)
+	ef := encoding.NewFactory(config.Default, encoding.WithLogger(pkgLogger))
 	fixtureSchema := tableSchemaMap
 	writer, err = ef.NewLoadFileWriter(loadFileType, filePath, fixtureSchema, destinationType)
 	if err != nil {
@@ -404,6 +409,9 @@ func uploadFile(ctx context.Context, dest *backendconfig.DestinationT, filePath 
 		prefixes        = []string{connectionTestingFolder, destinationType, warehouseutils.RandHex(), time.Now().Format("01-02-2006")}
 	)
 
+	// cleanup, regardless of whether the upload is attempted
+	defer misc.RemoveFilePaths(filePath)
+
 	if fm, err = createFileManager(dest); err != nil {
 		return filemanager.UploadedFile{}, err
 	}
@@ -412,8 +420,6 @@ func uploadFile(ctx context.Context, dest *backendconfig.DestinationT, filePath 
 		return filemanager.UploadedFile{}, fmt.Errorf("opening file: %w", err)
 	}
 
-	// cleanup
-	defer misc.RemoveFilePaths(filePath)
 	defer func() { _ = uploadFile.Close() }()
 
 	if output, err = fm.Upload(ctx, uploadFile, prefixes...); err != nil {
@@ -457,14 +463,7 @@ func downloadFile(ctx context.Context, dest *backendconfig.DestinationT, locatio
 		return fmt.Errorf("create tmp dir: %w", err)
 	}
 
-	filePath = fmt.Sprintf("%v/%v/%v.%v.%v.%v",
-		tmpDirPath,
-		connectionTestingFolder,
-		destinationType,
-		warehouseutils.RandHex(),
-		time.Now().Unix(),
-		warehouseutils.GetLoadFileFormat(loadFileType),
-	)
+	filePath = tempFilePath(tmpDirPath, loadFileType)
 	if err = os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
 		return fmt.Errorf("create directory: %w", err)
 	}
@@ -485,20 +484,26 @@ func downloadFile(ctx context.Context, dest *backendconfig.DestinationT, locatio
 
 func createFileManager(dest *backendconfig.DestinationT) (filemanager.FileManager, error) {
 	var (
-		destType = dest.DestinationDefinition.Name
-		conf     = dest.Config
-		provider = warehouseutils.ObjectStorageType(destType, conf, misc.IsConfiguredToUseRudderObjectStorage(conf))
+		destType         = dest.DestinationDefinition.Name
+		conf             = dest.Config
+		useRudderStorage = misc.IsConfiguredToUseRudderObjectStorage(conf)
+		provider         = warehouseutils.ObjectStorageType(destType, conf, useRudderStorage)
 	)
 
+	if err := testconfig.CheckDestinationStorage(config.Default, stats.Default, dest, provider, useRudderStorage); err != nil {
+		return nil, fmt.Errorf("creating file manager: %w", err)
+	}
+	dialer := privateip.NewFileManagerDialer(config.Default, provider)
 	fileManager, err := fileManagerFactory(&filemanager.Settings{
 		Provider: provider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
 			Provider:         provider,
 			Config:           conf,
-			UseRudderStorage: misc.IsConfiguredToUseRudderObjectStorage(conf),
+			UseRudderStorage: useRudderStorage,
 			WorkspaceID:      dest.WorkspaceID,
 		}),
-		Conf: config.Default,
+		Conf:   config.Default,
+		Dialer: dialer,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating file manager: %w", err)

@@ -758,7 +758,7 @@ func TestUploadJob_GetLoadFilesMetadata(t *testing.T) {
 	}{
 		{
 			name:              "query with upload ID",
-			expectedLoadFiles: 4,
+			expectedLoadFiles: 5,
 		},
 		{
 			name:              "query with upload ID and table name",
@@ -776,6 +776,16 @@ func TestUploadJob_GetLoadFilesMetadata(t *testing.T) {
 			limit:             1,
 			expectedLoadFiles: 1,
 		},
+		{
+			name:              "query with table name containing a quote",
+			tableName:         "test'table",
+			expectedLoadFiles: 1,
+		},
+		{
+			name:              "query with table name that tries to widen the filter",
+			tableName:         "test_table2' OR '1'='1",
+			expectedLoadFiles: 0,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -792,6 +802,8 @@ func TestUploadJob_GetLoadFilesMetadata(t *testing.T) {
 				logger: logger.NOP,
 			}
 			job.upload.ID = createUpload(t, ctx, db)
+			otherUploadID := createUpload(t, ctx, db)
+			require.NotEqual(t, job.upload.ID, otherUploadID)
 			loadFiles := []model.LoadFile{
 				{
 					UploadID:  job.upload.ID,
@@ -808,6 +820,18 @@ func TestUploadJob_GetLoadFilesMetadata(t *testing.T) {
 				{
 					UploadID:  job.upload.ID,
 					TableName: "test_table2",
+				},
+				{
+					UploadID:  job.upload.ID,
+					TableName: "test'table",
+				},
+				{
+					UploadID:  otherUploadID,
+					TableName: "test_table2",
+				},
+				{
+					UploadID:  otherUploadID,
+					TableName: "test'table",
 				},
 			}
 			err := repo.NewLoadFiles(db, conf).Insert(ctx, loadFiles)

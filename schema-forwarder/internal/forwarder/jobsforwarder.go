@@ -33,10 +33,11 @@ import (
 type JobsForwarder struct {
 	BaseForwarder
 
-	transformer    transformer.Transformer // transformer used to transform jobs to destination schema
-	sampler        *sampler[string]        // sampler used to decide how often payloads should be sampled
-	pulsarClient   *pulsar.Client          // pulsar client used to create producers
-	pulsarProducer pulsar.ProducerAdapter  // pulsar producer used to forward jobs to pulsar
+	transformer    transformer.Transformer    // transformer used to transform jobs to destination schema
+	sampler        *sampler[string]           // sampler used to decide how often payloads should be sampled
+	pulsarClient   *pulsar.Client             // pulsar client used to create producers
+	pulsarProducer pulsar.ProducerAdapter     // pulsar producer used to forward jobs to pulsar
+	compression    pulsarType.CompressionType // producer compression, from SchemaForwarder.compressionType
 
 	topic                string                              // topic to which jobs are forwarded
 	maxSampleSize        config.ValueLoader[int64]           // max payload size for the samples to include in the schema messages
@@ -59,6 +60,7 @@ func NewJobsForwarder(terminalErrFn func(error), schemaDB jobsdb.JobsDB, client 
 	forwarder.pulsarClient = client
 
 	forwarder.topic = config.GetStringVar("event-schema", "SchemaForwarder.pulsarTopic")
+	forwarder.compression = forwarder.compressionType()
 	forwarder.setupReloadableVars()
 
 	return &forwarder
@@ -78,6 +80,7 @@ func (jf *JobsForwarder) Start() error {
 	producer, err := jf.pulsarClient.NewProducer(pulsarType.ProducerOptions{
 		Topic:              jf.topic,
 		BatcherBuilderType: pulsarType.KeyBasedBatchBuilder,
+		CompressionType:    jf.compression,
 	})
 	if err != nil {
 		return err
@@ -85,6 +88,28 @@ func (jf *JobsForwarder) Start() error {
 	jf.pulsarProducer = producer
 	jf.start()
 	return nil
+}
+
+// compressionTypes are the accepted values of SchemaForwarder.compressionType.
+// Only snappy is offered: the key based batch builder creates a new compression provider for every key on every flush,
+// and snappy is the only codec that does not allocate large encoder state for it (lz4 ~0.5 MB, zlib ~1 MB, zstd MBs).
+var compressionTypes = map[string]pulsarType.CompressionType{
+	"none":   pulsarType.NoCompression,
+	"snappy": pulsarType.SNAPPY,
+}
+
+// compressionType returns the producer compression from SchemaForwarder.compressionType (default none).
+// An unknown value falls back to no compression, so that a config typo does not stop the server.
+func (jf *JobsForwarder) compressionType() pulsarType.CompressionType {
+	name := strings.ToLower(strings.TrimSpace(jf.conf.GetStringVar("none", "SchemaForwarder.compressionType")))
+	ct, ok := compressionTypes[name]
+	if !ok {
+		jf.log.Errorn("unknown schema forwarder compression type, using none",
+			logger.NewStringField("compressionType", name))
+		name, ct = "none", pulsarType.NoCompression
+	}
+	jf.log.Infon("schema forwarder compression", logger.NewStringField("compressionType", name))
+	return ct
 }
 
 // start starts forwarding jobs using the configured pulsar producer

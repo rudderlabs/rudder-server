@@ -41,6 +41,9 @@ import (
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
+// icebergExternalVolume is an external volume provisioned in the Snowflake account of the test credentials.
+const icebergExternalVolume = "S3_ICEBERG"
+
 func TestSnowpipeStreaming(t *testing.T) {
 	for _, key := range []string{
 		testhelper.TestKeyPairEncrypted,
@@ -230,6 +233,67 @@ func TestSnowpipeStreaming(t *testing.T) {
 		require.ElementsMatch(t, productReviewedRecords(source, destination), produceReviewedRecordsFromDB)
 		tracksRecordsFromDB := whth.RetrieveRecordsFromWarehouse(t, sm.DB.DB, fmt.Sprintf(`SELECT CONTEXT_DESTINATION_ID, CONTEXT_DESTINATION_TYPE, CONTEXT_IP, CONTEXT_PASSED_IP, CONTEXT_SOURCE_ID, CONTEXT_SOURCE_TYPE, EVENT, EVENT_TEXT, ID, ORIGINAL_TIMESTAMP, TO_CHAR(RECEIVED_AT, 'YYYY-MM-DD'), SENT_AT, TIMESTAMP, USER_ID, TO_CHAR(UUID_TS, 'YYYY-MM-DD') FROM %q.%q;`, namespace, "TRACKS"))
 		require.ElementsMatch(t, tracksRecords(source, destination), tracksRecordsFromDB)
+
+		cancel()
+		require.NoError(t, <-done)
+	})
+	t.Run("iceberg: integers beyond 32-bit range", func(t *testing.T) {
+		postgresContainer, gatewayPort := initializeTestEnvironment(t)
+		namespace := testhelper.RandSchema()
+		backendConfigServer, _, destination := setupBackendConfigTestServer(t, credentials, namespace, func(b *backendconfigtest.DestinationBuilder) {
+			b.WithConfigOption("enableIceberg", true).WithConfigOption("externalVolume", icebergExternalVolume)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error)
+		go func() {
+			defer close(done)
+			done <- runRudderServer(ctx, cancel, gatewayPort, postgresContainer, backendConfigServer.URL, transformerURL, snowpipeClientsURL, t.TempDir())
+		}()
+
+		url := fmt.Sprintf("http://localhost:%d", gatewayPort)
+		health.WaitUntilReady(ctx, t, url+"/health", 60*time.Second, 10*time.Millisecond, t.Name())
+
+		warehouse := whutils.ModelWarehouse{
+			Namespace:   namespace,
+			Destination: destination,
+		}
+
+		t.Log("Creating schema")
+		sm := snowflake.New(config.New(), logger.NOP, stats.NOP)
+		require.NoError(t, sm.Setup(ctx, warehouse, whutils.NewNoOpUploader()))
+		t.Cleanup(func() { sm.Cleanup(ctx) })
+		require.NoError(t, sm.CreateSchema(ctx))
+		t.Cleanup(func() { testhelper.DropSchema(t, sm.DB.DB, namespace) })
+
+		// Epoch-millisecond integers, e.g. the session id set by the JavaScript SDK, exceed the 32-bit Iceberg int range.
+		const sessionID, completedAt = int64(1796393341468), int64(1796391883663)
+		eventFormat := func(index int) string {
+			return fmt.Sprintf(`{"batch":[{"type":"track","messageId":"%[1]s","userId":"%[1]s","event":"Session Started","properties":{"completed_at":%[3]d}, "timestamp":"2020-02-02T00:23:09.544Z","sentAt":"2020-02-02T00:23:09.544Z","originalTimestamp":"2020-02-02T00:23:09.544Z","receivedAt":"2020-02-02T00:23:09.544Z", "context":{"ip":"14.5.67.21","sessionId":%[2]d}}]}`,
+				strconv.Itoa(index+1), sessionID, completedAt,
+			)
+		}
+		require.NoError(t, sendEvents(5, eventFormat, "writekey1", url))
+		requireGatewayJobsCount(t, ctx, postgresContainer.DB, "succeeded", 5)
+		requireBatchRouterJobsCount(t, ctx, postgresContainer.DB, "succeeded", 10)
+
+		numericColumns := whth.RetrieveRecordsFromWarehouse(t, sm.DB.DB, fmt.Sprintf(`SELECT table_name, column_name, numeric_precision FROM INFORMATION_SCHEMA.COLUMNS WHERE table_schema = '%s' AND column_name IN ('CONTEXT_SESSION_ID', 'COMPLETED_AT') ORDER BY table_name, column_name;`, namespace))
+		require.Equal(t, [][]string{
+			{"SESSION_STARTED", "COMPLETED_AT", "19"},
+			{"SESSION_STARTED", "CONTEXT_SESSION_ID", "19"},
+			{"TRACKS", "CONTEXT_SESSION_ID", "19"},
+		}, numericColumns)
+
+		sessionStartedRecords := whth.RetrieveRecordsFromWarehouse(t, sm.DB.DB, fmt.Sprintf(`SELECT USER_ID, CONTEXT_SESSION_ID, COMPLETED_AT FROM %q.%q ORDER BY USER_ID;`, namespace, "SESSION_STARTED"))
+		require.Equal(t, lo.Times(5, func(i int) []string {
+			return []string{strconv.Itoa(i + 1), strconv.FormatInt(sessionID, 10), strconv.FormatInt(completedAt, 10)}
+		}), sessionStartedRecords)
+		tracksRecordsFromDB := whth.RetrieveRecordsFromWarehouse(t, sm.DB.DB, fmt.Sprintf(`SELECT USER_ID, CONTEXT_SESSION_ID FROM %q.%q ORDER BY USER_ID;`, namespace, "TRACKS"))
+		require.Equal(t, lo.Times(5, func(i int) []string {
+			return []string{strconv.Itoa(i + 1), strconv.FormatInt(sessionID, 10)}
+		}), tracksRecordsFromDB)
 
 		cancel()
 		require.NoError(t, <-done)
@@ -1364,6 +1428,7 @@ func setupBackendConfigTestServer(
 	t testing.TB,
 	credentials *testhelper.TestCredentials,
 	namespace string,
+	destinationOpts ...func(*backendconfigtest.DestinationBuilder),
 ) (
 	*httptest.Server,
 	backendconfig.SourceT,
@@ -1371,7 +1436,7 @@ func setupBackendConfigTestServer(
 ) {
 	t.Helper()
 
-	destination := backendconfigtest.
+	destinationBuilder := backendconfigtest.
 		NewDestinationBuilder("SNOWPIPE_STREAMING").
 		WithID("destination1").
 		WithConfigOption("account", credentials.Account).
@@ -1383,8 +1448,11 @@ func setupBackendConfigTestServer(
 		WithConfigOption("privateKey", credentials.PrivateKey).
 		WithConfigOption("privateKeyPassphrase", credentials.PrivateKeyPassphrase).
 		WithConfigOption("namespace", namespace).
-		WithRevisionID("destination1").
-		Build()
+		WithRevisionID("destination1")
+	for _, opt := range destinationOpts {
+		opt(destinationBuilder)
+	}
+	destination := destinationBuilder.Build()
 
 	source := backendconfigtest.NewSourceBuilder().
 		WithID("source1").
@@ -1425,9 +1493,9 @@ func runRudderServer(
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.minIdleSleep", "1s")                     // default 2s
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.maxEventsInABatch", 10000)               // default 10000
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.maxPayloadSizeInBytes", 512*bytesize.KB) // default 10kb
-	config.Set("BatchRouter.SNOWPIPE_STREAMING.asyncUploadWorkerTimeout", "1s")         // default 10s
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.asyncUploadTimeout", "1s")               // default 30m
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.pollStatusLoopSleep", "1s")              // default 10s
+	config.Set("BatchRouter.SNOWPIPE_STREAMING.writeImportIdRefs", true)                // default false
 	config.Set("BatchRouter.isolationMode", "none")
 	config.Set("Warehouse.mode", "off")
 	config.Set("JobsDB.gw.pendingEvents.enabled", true)

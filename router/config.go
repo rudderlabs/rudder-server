@@ -43,14 +43,3 @@ func getPartitionRouterConfigKeys(key, destType, partition string) []string {
 	}
 	return append([]string{"Router." + destType + "." + partition + "." + key}, getRouterConfigKeys(key, destType)...)
 }
-
-func getHierarchicalRouterConfigKeys(destType string, keys ...string) []string {
-	orderedKeys := make([]string, 0, len(keys)*2)
-	for i := range keys {
-		orderedKeys = append(orderedKeys, "Router."+destType+"."+keys[i])
-	}
-	for i := range keys {
-		orderedKeys = append(orderedKeys, "Router."+keys[i])
-	}
-	return orderedKeys
-}

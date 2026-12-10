@@ -3,8 +3,8 @@ package sftp
 import (
 	"context"
 	"encoding/csv"
-	stdjson "encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,6 +20,7 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 var destinations = []backendconfig.DestinationT{
@@ -122,7 +123,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        "dir/someWrongFilePath",
 				Destination:     &destinations[0],
-				Manager:         manager,
 			}
 			expected := common.AsyncUploadOutput{
 				DestinationID: "destination_id_1",
@@ -144,7 +144,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataRecord.txt"),
 				Destination:     &destinations[0],
-				Manager:         manager,
 			}
 			expected := common.AsyncUploadOutput{
 				DestinationID: "destination_id_1",
@@ -164,23 +163,10 @@ func TestSFTP(t *testing.T) {
 			filePath := fmt.Sprintf("/tmp/testDir1/destination_id_1_someJobRunId_1/file_%d_%02d_%02d_%d_1.csv", now.Year(), now.Month(), now.Day(), now.Unix())
 			fileManager.EXPECT().Upload(gomock.Any(), filePath).Return(nil)
 			manager := common.SimpleAsyncDestinationManager{UploaderAndTransformer: defaultManager}
-			payload := make(map[int64]stdjson.RawMessage)
-			id := int64(1014)
-			sampleData := map[string]any{
-				"source_job_run_id": "someJobRunId_1",
-			}
-			rawMessage, _ := jsonrs.Marshal(sampleData)
-			payload[id] = rawMessage
-
-			id = int64(1016)
-			payload[id] = rawMessage
-
 			asyncDestination := common.AsyncDestinationStruct{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        filePath,
 				Destination:     &destinations[0],
-				Manager:         manager,
-				JobParameters:   payload,
 				CreatedAt:       now,
 				PartFileNumber:  1,
 				SourceJobRunID:  "someJobRunId_1",
@@ -402,7 +388,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015},
 				FileName:        tempFile.Name(),
 				Destination:     &destinations[0],
-				Manager:         manager,
 				CreatedAt:       now,
 				PartFileNumber:  1,
 				SourceJobRunID:  "someJobRunId_1",
@@ -478,7 +463,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015},
 				FileName:        tempFile.Name(),
 				Destination:     &destinations[0],
-				Manager:         manager,
 				CreatedAt:       now,
 				PartFileNumber:  1,
 				SourceJobRunID:  "someJobRunId_1",
@@ -728,5 +712,49 @@ func TestSFTP(t *testing.T) {
 			received := generateErrorOutput(errMsg, importingJobIds, destinationID)
 			require.Equal(t, expected, received)
 		})
+	})
+}
+
+func TestNewManagerBlocksPrivateIPs(t *testing.T) {
+	// A loopback listener that closes every connection: reachable unless private IPs are blocked.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+
+	destination := &backendconfig.DestinationT{
+		DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "SFTP"},
+		Config: map[string]any{
+			"host":       host,
+			"port":       port,
+			"authMethod": "passwordAuth",
+			"username":   "username",
+			"password":   "password",
+			"fileFormat": "csv",
+			"filePath":   "/tmp/{destinationID}_{jobRunID}/file.csv",
+		},
+	}
+
+	t.Run("blocked", func(t *testing.T) {
+		t.Setenv("RSERVER_ROUTER_SFTP_BLOCK_PRIVATE_IPS", "true")
+		_, err := NewManager(logger.NOP, stats.NOP, destination)
+		require.ErrorIs(t, err, privateip.ErrDenied)
+	})
+
+	t.Run("not blocked", func(t *testing.T) {
+		// the connection reaches the listener, which closes it before the SSH handshake
+		_, err := NewManager(logger.NOP, stats.NOP, destination)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, privateip.ErrDenied)
 	})
 }

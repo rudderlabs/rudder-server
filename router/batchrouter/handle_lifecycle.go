@@ -38,6 +38,8 @@ import (
 	"github.com/rudderlabs/rudder-server/services/transientsource"
 	"github.com/rudderlabs/rudder-server/utils/crash"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
 	"github.com/rudderlabs/rudder-server/warehouse/client"
@@ -62,7 +64,9 @@ func (brt *Handle) Setup(
 	if brt.now == nil {
 		brt.now = timeutil.Now
 	}
-	brt.asyncManagerFactory = asyncdestinationmanager.NewManager
+	if brt.asyncManagerFactory == nil {
+		brt.asyncManagerFactory = asyncdestinationmanager.NewManager
+	}
 
 	brt.netHandle = &http.Client{
 		Transport: &http.Transport{},
@@ -84,13 +88,16 @@ func (brt *Handle) Setup(
 	if brt.adaptiveLimit == nil {
 		brt.adaptiveLimit = func(limit int64) int64 { return limit }
 	}
-	defaultIsolationMode := isolation.ModeDestination
-	if config.IsSet("WORKSPACE_NAMESPACE") {
-		defaultIsolationMode = isolation.ModeWorkspace
+	isolationMode := isolation.ModeDestination // an async worker holds the batch and the import of a single destination
+	if !asynccommon.IsAsyncDestination(destType) {
+		defaultIsolationMode := isolation.ModeDestination
+		if config.IsSet("WORKSPACE_NAMESPACE") {
+			defaultIsolationMode = isolation.ModeWorkspace
+		}
+		isolationMode = isolation.Mode(config.GetStringVar(string(defaultIsolationMode), "BatchRouter.isolationMode"))
 	}
-	isolationMode := config.GetStringVar(string(defaultIsolationMode), "BatchRouter.isolationMode")
 	var err error
-	if brt.isolationStrategy, err = isolation.GetStrategy(isolation.Mode(isolationMode), destType, func(destinationID string) bool {
+	if brt.isolationStrategy, err = isolation.GetStrategy(isolationMode, destType, func(destinationID string) bool {
 		brt.configSubscriberMu.RLock()
 		defer brt.configSubscriberMu.RUnlock()
 		_, ok := brt.destinationsMap[destinationID]
@@ -125,7 +132,6 @@ func (brt *Handle) Setup(
 	brt.destinationsMap = map[string]*routerutils.DestinationWithSources{}
 	brt.connectionWHNamespaceMap = map[string]string{}
 	brt.encounteredMergeRuleMap = map[string]map[string]bool{}
-	brt.uploadIntervalMap = map[string]time.Duration{}
 	brt.dateFormatProvider = &storageDateFormatProvider{dateFormatsCache: make(map[string]string)}
 	diagnosisTickerTime := config.GetDurationVar(600, time.Second, "Diagnostics.batchRouterTimePeriod", "Diagnostics.batchRouterTimePeriodInS")
 	brt.diagnosisTicker = time.NewTicker(diagnosisTickerTime)
@@ -151,6 +157,29 @@ func (brt *Handle) Setup(
 			return time.After(limiterStatsPeriod)
 		}),
 	)
+
+	if asynccommon.IsAsyncDestination(destType) {
+		defaultPollLimit := 64
+		if destType == "KLAVIYO_BULK_UPLOAD" {
+			defaultPollLimit = 1 // its poll calls Klaviyo in a loop without a pause until the import completes
+		}
+		brt.limiter.asyncUpload = kitsync.NewReloadableLimiter(ctx, &limiterGroup, "brt_async_upload",
+			getReloadableBatchRouterConfigInt("asyncWorker.uploadLimit", brt.destType, 16),
+			stats.Default,
+			kitsync.WithLimiterTags(map[string]string{"destType": brt.destType}),
+			kitsync.WithLimiterStatsTriggerFunc(func() <-chan time.Time {
+				return time.After(limiterStatsPeriod)
+			}),
+		)
+		brt.limiter.asyncPoll = kitsync.NewReloadableLimiter(ctx, &limiterGroup, "brt_async_poll",
+			getReloadableBatchRouterConfigInt("asyncWorker.pollLimit", brt.destType, defaultPollLimit),
+			stats.Default,
+			kitsync.WithLimiterTags(map[string]string{"destType": brt.destType}),
+			kitsync.WithLimiterStatsTriggerFunc(func() <-chan time.Time {
+				return time.After(limiterStatsPeriod)
+			}),
+		)
+	}
 
 	brt.logger.Infon("BRT: Batch Router started", obskit.DestinationType(destType))
 	brt.crashRecover()
@@ -197,7 +226,6 @@ func (brt *Handle) setupReloadableVars() {
 	brt.maxFailedCountForJob = config.GetReloadableIntVar(128, 1, "BatchRouter."+brt.destType+".maxFailedCountForJob", "BatchRouter.maxFailedCountForJob")
 	brt.maxFailedCountForSourcesJob = config.GetReloadableIntVar(3, 1, "BatchRouter.RSources."+brt.destType+".maxFailedCountForJob", "BatchRouter.RSources.maxFailedCountForJob")
 	brt.asyncUploadTimeout = config.GetReloadableDurationVar(30, time.Minute, "BatchRouter."+brt.destType+".asyncUploadTimeout", "BatchRouter.asyncUploadTimeout")
-	brt.asyncUploadWorkerTimeout = config.GetReloadableDurationVar(10, time.Second, "BatchRouter."+brt.destType+".asyncUploadWorkerTimeout", "BatchRouter.asyncUploadWorkerTimeout")
 	brt.invalidManagerRetryInterval = config.GetReloadableDurationVar(15, time.Minute, "BatchRouter.invalidManagerRetryInterval")
 	brt.retryTimeWindow = config.GetReloadableDurationVar(180, time.Minute, "BatchRouter."+brt.destType+".retryTimeWindow", "BatchRouter."+brt.destType+".retryTimeWindowInMins", "BatchRouter.retryTimeWindow", "BatchRouter.retryTimeWindowInMins")
 	brt.sourcesRetryTimeWindow = config.GetReloadableDurationVar(1, time.Minute, "BatchRouter.RSources."+brt.destType+".retryTimeWindow", "BatchRouter.RSources."+brt.destType+".retryTimeWindowInMins", "BatchRouter.RSources.retryTimeWindow", "BatchRouter.RSources.retryTimeWindowInMins")
@@ -214,7 +242,7 @@ func (brt *Handle) setupReloadableVars() {
 	brt.warehouseServiceMaxRetryTime = config.GetReloadableDurationVar(3, time.Hour, "BatchRouter.warehouseServiceMaxRetryTime", "BatchRouter.warehouseServiceMaxRetryTimeinHr")
 	brt.datePrefixOverride = config.GetReloadableStringVar("", "BatchRouter.datePrefixOverride")
 	brt.customDatePrefix = config.GetReloadableStringVar("", "BatchRouter.customDatePrefix")
-	brt.maxImportingQueryIterations = config.GetReloadableIntVar(100, 1, "BatchRouter."+brt.destType+".maxImportingQueryIterations", "BatchRouter.maxImportingQueryIterations")
+	brt.writeImportIDRefs = config.GetReloadableBoolVar(false, "BatchRouter."+brt.destType+".writeImportIdRefs", "BatchRouter.writeImportIdRefs")
 }
 
 func (brt *Handle) startAsyncDestinationManager() {
@@ -222,24 +250,11 @@ func (brt *Handle) startAsyncDestinationManager() {
 		"module":   "batch_router",
 		"destType": brt.destType,
 	}
-	brt.asyncPollTimeStat = stats.Default.NewTaggedStat("async_poll_time", stats.TimerType, asyncStatTags)
-	brt.asyncFailedJobsTimeStat = stats.Default.NewTaggedStat("async_failed_job_poll_time", stats.TimerType, asyncStatTags)
-	brt.asyncSuccessfulJobCount = stats.Default.NewTaggedStat("async_successful_job_count", stats.CountType, asyncStatTags)
-	brt.asyncFailedJobCount = stats.Default.NewTaggedStat("async_failed_job_count", stats.CountType, asyncStatTags)
-	brt.asyncAbortedJobCount = stats.Default.NewTaggedStat("async_aborted_job_count", stats.CountType, asyncStatTags)
 	brt.asyncGetImportingIterations = stats.Default.NewTaggedStat("async_get_importing_iterations", stats.HistogramType, asyncStatTags)
 
-	brt.asyncDestinationStruct = make(map[string]*asynccommon.AsyncDestinationStruct)
-
-	if asynccommon.IsAsyncRegularDestination(brt.destType) {
-		brt.backgroundGroup.Go(crash.Wrapper(func() error {
-			brt.pollAsyncStatus(brt.backgroundCtx)
-			return nil
-		}))
-	}
-
+	brt.asyncCalls = newAsyncCallTracker(brt.destType, stats.Default)
 	brt.backgroundGroup.Go(crash.Wrapper(func() error {
-		brt.asyncUploadWorker(brt.backgroundCtx)
+		brt.asyncCalls.run(brt.backgroundCtx, 10*time.Second)
 		return nil
 	}))
 }
@@ -271,7 +286,8 @@ func (brt *Handle) shouldRetryInvalidManager(invalidManager *asynccommon.Invalid
 	return brt.now().Sub(invalidManager.FailedAt) >= brt.invalidManagerRetryInterval.Load()
 }
 
-func (brt *Handle) initAsyncDestinationStruct(destination *backendconfig.DestinationT) {
+// newAsyncDestinationManager creates the manager of an async destination, or an invalid manager if it can't be created
+func (brt *Handle) newAsyncDestinationManager(destination *backendconfig.DestinationT) asynccommon.AsyncDestinationManager {
 	manager, err := brt.asyncManagerFactory(brt.conf, brt.logger.Child("asyncdestinationmanager"), stats.Default, destination, brt.backendConfig, &brt.secretVersions)
 	if err != nil {
 		brt.logger.Errorn("BRT: Error initializing async destination struct", obskit.DestinationType(destination.Name), obskit.Error(err))
@@ -280,32 +296,12 @@ func (brt *Handle) initAsyncDestinationStruct(destination *backendconfig.Destina
 			"destType": destination.DestinationDefinition.Name,
 		})
 		destInitFailStat.Count(1)
-		manager = &asynccommon.InvalidManager{
+		return &asynccommon.InvalidManager{
 			Error:    fmt.Errorf("%s initialization failed with error: %v", destination.Name, err),
 			FailedAt: brt.now(),
 		}
 	}
-	_, ok := brt.asyncDestinationStruct[destination.ID]
-	if !ok {
-		brt.asyncDestinationStruct[destination.ID] = &asynccommon.AsyncDestinationStruct{}
-	}
-	brt.asyncDestinationStruct[destination.ID].Destination = destination
-	brt.asyncDestinationStruct[destination.ID].Manager = manager
-}
-
-func (brt *Handle) refreshDestination(destination backendconfig.DestinationT) {
-	if !asynccommon.IsAsyncDestination(destination.DestinationDefinition.Name) {
-		return
-	}
-	asyncDestStruct, ok := brt.asyncDestinationStruct[destination.ID]
-	if ok && asyncDestStruct.Destination != nil &&
-		asyncDestStruct.Destination.RevisionID == destination.RevisionID {
-		invalidManager, isInvalidManager := asyncDestStruct.Manager.(*asynccommon.InvalidManager)
-		if !isInvalidManager || !brt.shouldRetryInvalidManager(invalidManager) {
-			return
-		}
-	}
-	brt.initAsyncDestinationStruct(&destination)
+	return manager
 }
 
 func (brt *Handle) crashRecover() {
@@ -322,10 +318,21 @@ func (brt *Handle) crashRecover() {
 				brt.jobsDB.JournalDeleteEntry(entry.OpID)
 				continue
 			}
+			if err := testconfig.CheckObjectStorage(brt.conf, stats.Default, testconfig.Dest{
+				Type: brt.destType,
+				ID:   object.DestinationID,
+			}, object.Provider, object.Config); err != nil {
+				// The journaled config is refused, so its files cannot be listed. The entry stays so that
+				// recovery runs normally once the refusal no longer applies; recovery is what keeps events
+				// already uploaded before the crash from being uploaded again.
+				continue
+			}
+			dialer := privateip.NewFileManagerDialer(brt.conf, object.Provider)
 			downloader, err := brt.fileManagerFactory(&filemanager.Settings{
 				Provider: object.Provider,
 				Config:   object.Config,
 				Conf:     brt.conf,
+				Dialer:   dialer,
 			})
 			if err != nil {
 				panic(err)
@@ -399,6 +406,7 @@ func (brt *Handle) backendConfigSubscriber() {
 	}
 	defer initialized()
 	for data := range ch {
+		var asyncDestinations map[string]*asyncDestination
 		destinationsMap := map[string]*routerutils.DestinationWithSources{}
 		connectionWHNamespaceMap := map[string]string{}
 		uploadIntervalMap := map[string]time.Duration{}
@@ -419,7 +427,6 @@ func (brt *Handle) backendConfigSubscriber() {
 								}
 							}
 							destinationsMap[destination.ID].Sources = append(destinationsMap[destination.ID].Sources, source)
-							brt.refreshDestination(destination)
 
 							// initialize map to track encountered anonymousIds for a warehouse destination
 							if warehouseutils.IDResolutionEnabled() && slices.Contains(warehouseutils.IdentityEnabledWarehouses, brt.destType) {
@@ -432,11 +439,14 @@ func (brt *Handle) backendConfigSubscriber() {
 				}
 			}
 		}
+		if asynccommon.IsAsyncDestination(brt.destType) {
+			asyncDestinations = brt.newAsyncDestinations(destinationsMap, uploadIntervalMap)
+		}
 		brt.secretVersions.set(secretVersions)
 		brt.configSubscriberMu.Lock()
 		brt.destinationsMap = destinationsMap
 		brt.connectionWHNamespaceMap = connectionWHNamespaceMap
-		brt.uploadIntervalMap = uploadIntervalMap
+		brt.asyncDestinations = asyncDestinations
 		initialized()
 		brt.configSubscriberMu.Unlock()
 	}

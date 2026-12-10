@@ -16,7 +16,6 @@ import (
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/jobsdb"
-	asynccommon "github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/circuitbreaker"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
@@ -230,13 +229,6 @@ func (pw *PartitionWorker) processAndUploadBatch(sourceID, destID string, jobs [
 			} else {
 				pw.cb.Failure()
 			}
-		}
-	case asynccommon.IsAsyncDestination(pw.brt.destType):
-		err := pw.brt.sendJobsToStorage(batchedJobs)
-		if err != nil {
-			pw.cb.Failure()
-		} else {
-			pw.cb.Success()
 		}
 	default:
 		// Handle any other destination types

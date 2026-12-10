@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"github.com/rudderlabs/rudder-server/services/controlplane"
 	"github.com/rudderlabs/rudder-server/services/controlplane/identity"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
 
 // schema is the AVRO schema required to convert the data to AVRO
@@ -274,6 +276,9 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Produ
 
 	var sshConfig *client.SSHConfig
 	if destConfig.UseSSH {
+		if !config.GetBoolVar(false, "Router.KAFKA.allowSSH") {
+			return nil, errors.New("[Kafka] SSH tunnel is disabled")
+		}
 		privateKey, err := getSSHPrivateKey(context.Background(), destination.ID)
 		if err != nil {
 			return nil, fmt.Errorf("[Kafka] invalid SSH private key: %w", err)
@@ -285,9 +290,11 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Produ
 		}
 	}
 	dialTimeout := config.GetDurationVar(10, time.Second, "Router.KAFKA.dialTimeout", "Router.kafkaDialTimeout", "Router.kafkaDialTimeoutInSec")
+	dialer := privateip.NewClientDialer(config.Default, destination.DestinationDefinition.Name)
 	clientConf := client.Config{
 		DialTimeout: dialTimeout,
 		SSHConfig:   sshConfig,
+		Dialer:      dialer,
 	}
 	if destConfig.SslEnabled {
 		tlsInsecureSkipVerify := config.GetBoolVar(false, "Router.KAFKA.tlsInsecureSkipVerify")
@@ -375,10 +382,12 @@ func NewProducerForAzureEventHubs(destination *backendconfig.DestinationT, o com
 	}
 
 	dialTimeout := config.GetDurationVar(10, time.Second, "Router.AZURE_EVENT_HUB.dialTimeout", "Router.kafkaDialTimeout", "Router.kafkaDialTimeoutInSec")
+	dialer := privateip.NewClientDialer(config.Default, destination.DestinationDefinition.Name)
 	addresses := strings.Split(destConfig.BootstrapServer, ",")
 	c, err := client.NewAzureEventHubs(
 		addresses, destConfig.EventHubsConnectionString, client.Config{
 			DialTimeout: dialTimeout,
+			Dialer:      dialer,
 		},
 	)
 	if err != nil {
@@ -428,10 +437,12 @@ func NewProducerForConfluentCloud(destination *backendconfig.DestinationT, o com
 	}
 
 	dialTimeout := config.GetDurationVar(10, time.Second, "Router.CONFLUENT_CLOUD.dialTimeout", "Router.kafkaDialTimeout", "Router.kafkaDialTimeoutInSec")
+	dialer := privateip.NewClientDialer(config.Default, destination.DestinationDefinition.Name)
 	addresses := strings.Split(destConfig.BootstrapServer, ",")
 	c, err := client.NewConfluentCloud(
 		addresses, destConfig.APIKey, destConfig.APISecret, client.Config{
 			DialTimeout: dialTimeout,
+			Dialer:      dialer,
 		},
 	)
 	if err != nil {

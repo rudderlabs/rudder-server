@@ -26,6 +26,8 @@ import (
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/warehouse/constraints"
 	"github.com/rudderlabs/rudder-server/warehouse/encoding"
@@ -104,10 +106,21 @@ func (p *basePayload) fileManager(config any, useRudderStorage bool) (filemanage
 		Provider: storageProvider, Config: clonedConfig, UseRudderStorage: useRudderStorage,
 		RudderStoragePrefixOverride: p.RudderStoragePrefix, WorkspaceID: p.WorkspaceID,
 	})
+	if !useRudderStorage {
+		if err := testconfig.CheckObjectStorage(appConfig.Default, stats.Default, testconfig.Dest{
+			Type:        p.DestinationType,
+			WorkspaceID: p.WorkspaceID,
+			ID:          p.DestinationID,
+		}, storageProvider, configMap); err != nil {
+			return nil, fmt.Errorf("creating file manager: %w", err)
+		}
+	}
+	dialer := privateip.NewFileManagerDialer(appConfig.Default, storageProvider)
 	fileManager, err := filemanager.New(&filemanager.Settings{
 		Provider: storageProvider,
 		Config:   storageConfig,
 		Conf:     appConfig.Default,
+		Dialer:   dialer,
 	})
 	return fileManager, err
 }

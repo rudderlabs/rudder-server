@@ -107,7 +107,6 @@ func TestBingAdsAudience(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 			expected := common.AsyncUploadOutput{
 				FailedReason:        "{\"error\":\"Add:error in uploading the bulk file: unable to get bulk upload url, check your credentials\"}",
@@ -137,7 +136,6 @@ func TestBingAdsAudience(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 			var parameters common.ImportParameters
 			parameters.ImportId = ""
@@ -169,7 +167,6 @@ func TestBingAdsAudience(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 			var parameters common.ImportParameters
 			parameters.ImportId = ""
@@ -210,7 +207,6 @@ func TestBingAdsAudience(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 			var parameters common.ImportParameters
 			parameters.ImportId = ""
@@ -475,7 +471,7 @@ func TestBingAdsAudience(t *testing.T) {
 							"ExpirationDate": "2023-01-31T23:59:59.999Z"
 							}`), nil)
 
-			bingAdsUploader, err := newManagerInternal(logger.NOP, stats.NOP, &destination, oauthV2Service)
+			bingAdsUploader, err := newManagerInternal(logger.NOP, stats.NOP, &destination, oauthV2Service, bingads_sdk.ProtocolSOAP) //nolint:staticcheck // Verify the SOAP-default manager.
 			require.NoError(t, err)
 			require.NotNil(t, bingAdsUploader)
 		})
@@ -502,7 +498,6 @@ func TestBingAdsAudience(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 			expected := common.AsyncUploadOutput{
 				FailedReason:        "{\"error\":\"Remove:error in uploading the bulk file: unable to upload bulk file, check your credentials,Add:error in uploading the bulk file: unable to upload bulk file, check your credentials\"}",

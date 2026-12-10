@@ -20,8 +20,8 @@ import (
 // applies our tuned base transport (see baseTransport) and, when compress is
 // true, gzip-compresses request bodies. The standard Google authentication
 // middleware is preserved by building the transport via htransport.NewTransport.
-func newHTTPClient(ctx context.Context, compress bool, opts ...option.ClientOption) (*http.Client, error) {
-	base := baseTransport()
+func newHTTPClient(ctx context.Context, dialer *net.Dialer, compress bool, opts ...option.ClientOption) (*http.Client, error) {
+	base := baseTransport(dialer)
 	var rt http.RoundTripper = base
 	if compress {
 		rt = &gzipTransport{base: base}
@@ -44,7 +44,7 @@ func newHTTPClient(ctx context.Context, compress bool, opts ...option.ClientOpti
 // The idle-connection pool is sized to the configured number of router workers,
 // consistent with the other stream managers and the HTTP router (services that
 // build their own transport all tune these to noOfWorkers).
-func baseTransport() *http.Transport {
+func baseTransport(dialer *net.Dialer) *http.Transport {
 	// Clone http.DefaultTransport when possible; if it has been replaced by
 	// something that is not an *http.Transport, fall back to an equivalent one,
 	// mirroring defaultBaseTransport/fallbackBaseTransport in the Google library.
@@ -52,6 +52,7 @@ func baseTransport() *http.Transport {
 	if trans == nil {
 		trans = fallbackBaseTransport()
 	}
+	trans.DialContext = dialer.DialContext
 	trans.MaxIdleConns = config.GetIntVar(64, 1, "Router.BQSTREAM.httpMaxIdleConns", "Router.BQSTREAM.noOfWorkers", "Router.noOfWorkers")
 	trans.MaxIdleConnsPerHost = config.GetIntVar(64, 1, "Router.BQSTREAM.httpMaxIdleConnsPerHost", "Router.BQSTREAM.noOfWorkers", "Router.noOfWorkers")
 	if http2Trans, err := http2.ConfigureTransports(trans); err == nil { //nolint:staticcheck // x/net API still works; migration to http.Transport.Protocols / HTTP2Config is a separate change.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"slices"
 	"sync"
@@ -48,15 +49,22 @@ type CustomManagerT struct {
 	destType    string
 	managerType string
 
-	stateMu  sync.RWMutex // protecting all 4 maps below
-	config   map[string]backendconfig.DestinationT
-	breaker  map[string]*breakerHolder
-	clientMu map[string]*sync.RWMutex
-	client   map[string]*clientHolder
+	// destinationsMu protects the destinations map only; each entry has its own lock.
+	// It is never taken while holding a destination's lock.
+	destinationsMu sync.RWMutex
+	destinations   map[string]*destinationState
 
 	timeout                  time.Duration
 	breakerTimeout           time.Duration
 	backendConfigInitialized chan struct{}
+}
+
+// destinationState is the state of one destination. mu protects all its fields.
+type destinationState struct {
+	mu          sync.RWMutex
+	destination backendconfig.DestinationT
+	breaker     *breakerHolder
+	client      *clientHolder // nil until a client is created, and after it is closed
 }
 
 // clientHolder keeps the config of a destination and corresponding producer for a stream destination
@@ -83,42 +91,36 @@ func loadConfig() {
 	disableEgress = config.GetBoolVar(false, "disableEgress")
 }
 
-// newClient delegates the call to the appropriate manager
-func (customManager *CustomManagerT) newClient(destID string) error {
-	destination := customManager.config[destID]
-	destConfig := destination.Config
-	_, err := customManager.breaker[destID].breaker.Execute(func() (any, error) {
-		var customDestination *clientHolder
-		var err error
+// createClient creates a client of the manager's type for the destination
+func (customManager *CustomManagerT) createClient(destination *backendconfig.DestinationT) (any, error) {
+	switch customManager.managerType {
+	case STREAM:
+		return streammanager.NewProducer(destination, common.Opts{
+			Timeout: customManager.timeout,
+		})
+	case KV:
+		return kvstoremanager.New(customManager.destType, destination.Config), nil
+	default:
+		return nil, fmt.Errorf("no provider configured for Custom Destination Manager")
+	}
+}
 
-		switch customManager.managerType {
-		case STREAM:
-			var producer any
-			producer, err = streammanager.NewProducer(&destination, common.Opts{
-				Timeout: customManager.timeout,
-			})
-			if err == nil {
-				customDestination = &clientHolder{
-					config: destConfig,
-					client: producer,
-				}
-				customManager.client[destID] = customDestination
+// newClient creates the destination's client through its circuit breaker. The caller must hold d.mu for writing.
+func (d *destinationState) newClient(create func(*backendconfig.DestinationT) (any, error)) error {
+	destination := d.destination
+	_, err := d.breaker.breaker.Execute(func() (any, error) {
+		client, err := create(&destination)
+		if err == nil {
+			d.client = &clientHolder{
+				config: destination.Config,
+				client: client,
 			}
-		case KV:
-			kvManager := kvstoremanager.New(customManager.destType, destConfig)
-			customDestination = &clientHolder{
-				config: destConfig,
-				client: kvManager,
-			}
-			customManager.client[destID] = customDestination
-		default:
-			return nil, fmt.Errorf("no provider configured for Custom Destination Manager")
 		}
-		customManager.breaker[destID].lastError = err
+		d.breaker.lastError = err
 		return nil, err
 	})
-	if errors.Is(err, gobreaker.ErrOpenState) && customManager.breaker[destID].lastError != nil {
-		return fmt.Errorf("%s, last error: %w", err, customManager.breaker[destID].lastError)
+	if errors.Is(err, gobreaker.ErrOpenState) && d.breaker.lastError != nil {
+		return fmt.Errorf("%s, last error: %w", err, d.breaker.lastError)
 	}
 	return err
 }
@@ -164,96 +166,91 @@ func (customManager *CustomManagerT) SendData(jsonData json.RawMessage, destID s
 		return 200, `200: outgoing disabled`
 	}
 
-	customManager.stateMu.RLock()
-	clientLock, ok := customManager.clientMu[destID]
-	customManager.stateMu.RUnlock()
+	customManager.destinationsMu.RLock()
+	dest, ok := customManager.destinations[destID]
+	customManager.destinationsMu.RUnlock()
 	if !ok {
 		return 500, fmt.Sprintf("[CDM %s] Unexpected state: Lock missing for %s. Config might not have been updated. Please wait for a min before sending events.", customManager.destType, destID)
 	}
 
-	clientLock.RLock()
-	customDestination, ok := customManager.client[destID]
+	dest.mu.RLock()
+	customDestination := dest.client
+	dest.mu.RUnlock()
 
-	if !ok {
-		clientLock.RUnlock()
-		clientLock.Lock()
+	if customDestination == nil {
+		dest.mu.Lock()
 		var err error
-		if _, ok := customManager.client[destID]; !ok {
-			err = customManager.newClient(destID)
+		if dest.client == nil {
+			err = dest.newClient(customManager.createClient)
 		}
-		clientLock.Unlock()
+		customDestination = dest.client
+		dest.mu.Unlock()
 		if err != nil {
 			return 400, fmt.Sprintf("[CDM %s] Unable to create client for %s %s", customManager.destType, destID, err.Error())
 		}
-		clientLock.RLock()
-		customDestination = customManager.client[destID]
 	}
-	clientLock.RUnlock()
 
 	respStatusCode, respBody := customManager.send(jsonData, customDestination.client, customDestination.config)
 
 	return respStatusCode, respBody
 }
 
-func (customManager *CustomManagerT) close(destID string) {
-	customDestination := customManager.client[destID]
-	switch customManager.managerType {
-	case STREAM:
-		streamProducer, _ := customDestination.client.(common.StreamProducer)
-		_ = streamProducer.Close()
-	case KV:
-		kvManager, _ := customDestination.client.(kvstoremanager.KVStoreManager)
-		_ = kvManager.Close()
+// close closes the destination's client. The caller must hold d.mu for writing.
+func (d *destinationState) close() {
+	if closer, ok := d.client.client.(io.Closer); ok {
+		_ = closer.Close()
 	}
-	delete(customManager.client, destID)
+	d.client = nil
 }
 
 func (customManager *CustomManagerT) onNewDestination(destination backendconfig.DestinationT) error { // skipcq: CRT-P0003
-	customManager.stateMu.Lock()
-	defer customManager.stateMu.Unlock()
-	var err error
-	clientLock, ok := customManager.clientMu[destination.ID]
+	customManager.destinationsMu.Lock()
+	dest, ok := customManager.destinations[destination.ID]
 	if !ok {
-		clientLock = &sync.RWMutex{}
-		customManager.clientMu[destination.ID] = clientLock
+		dest = &destinationState{}
+		dest.mu.Lock() // before SendData can find it, so that it never sees a destination without a circuit breaker
+		customManager.destinations[destination.ID] = dest
 	}
-	clientLock.Lock()
-	defer clientLock.Unlock()
-	customManager.config[destination.ID] = destination
-	err = customManager.onConfigChange(destination.ID, destination.Config)
-	return err
+	customManager.destinationsMu.Unlock()
+	if ok {
+		dest.mu.Lock() // after releasing destinationsMu, so SendData of other destinations isn't blocked meanwhile
+	}
+	defer dest.mu.Unlock()
+	dest.destination = destination
+	return customManager.onConfigChange(dest, destination.Config)
 }
 
-func (customManager *CustomManagerT) onConfigChange(destID string, newDestConfig map[string]any) error {
+// onConfigChange closes the destination's client and creates a new one if the config changed. The caller must hold
+// dest.mu for writing.
+func (customManager *CustomManagerT) onConfigChange(dest *destinationState, newDestConfig map[string]any) error {
+	destID := dest.destination.ID
 	log := pkgLogger.Withn(
 		obskit.DestinationType(customManager.destType),
 		obskit.DestinationID(destID),
 	)
 
-	_, hasOpenClient := customManager.client[destID]
-	breaker, hasCircuitBreaker := customManager.breaker[destID]
-	if hasCircuitBreaker {
+	if dest.breaker != nil {
 		hasDestConfigChanged := !reflect.DeepEqual(
-			customManager.genComparisonConfig(breaker.config),
+			customManager.genComparisonConfig(dest.breaker.config),
 			customManager.genComparisonConfig(newDestConfig),
 		)
 
 		if !hasDestConfigChanged {
 			return nil
 		}
-		if hasOpenClient {
+		if dest.client != nil {
 			log.Infon("[CDM] Config changed. Closing Existing client")
-			customManager.close(destID)
+			dest.close()
 		}
 	}
-	customManager.breaker[destID] = &breakerHolder{
+	dest.breaker = &breakerHolder{
 		config: newDestConfig,
 		breaker: gobreaker.NewCircuitBreaker(gobreaker.Settings{
 			Name:    destID,
 			Timeout: customManager.breakerTimeout,
 		}),
 	}
-	if err := customManager.newClient(destID); err != nil {
+	if err := dest.newClient(customManager.createClient); err != nil {
 		log.Errorn("[CDM] Error while creating new customer client", obskit.Error(err))
 		return err
 	}
@@ -278,10 +275,7 @@ func New(destType string, o Opts) DestinationManager {
 			timeout:                  o.Timeout,
 			destType:                 destType,
 			managerType:              managerType,
-			client:                   make(map[string]*clientHolder),
-			clientMu:                 make(map[string]*sync.RWMutex),
-			config:                   make(map[string]backendconfig.DestinationT),
-			breaker:                  make(map[string]*breakerHolder),
+			destinations:             make(map[string]*destinationState),
 			backendConfigInitialized: make(chan struct{}),
 		}
 

@@ -28,6 +28,7 @@ import (
 	sqlconnectconfig "github.com/rudderlabs/sqlconnect-go/sqlconnect/config"
 
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/warehouse/client"
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/tunnelling"
@@ -433,6 +434,9 @@ func (rs *Redshift) generateManifest(ctx context.Context, tableName string) (str
 	}
 	defer func() { _ = file.Close() }()
 
+	if err := testconfig.CheckDestinationStorage(rs.conf, rs.stats, &rs.Warehouse.Destination, warehouseutils.S3, rs.Uploader.UseRudderStorage()); err != nil {
+		return "", fmt.Errorf("creating uploader: %w", err)
+	}
 	uploader, err := filemanager.New(&filemanager.Settings{
 		Provider: warehouseutils.S3,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{

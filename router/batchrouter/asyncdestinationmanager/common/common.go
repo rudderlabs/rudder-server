@@ -4,7 +4,6 @@ import (
 	"context"
 	stdjson "encoding/json"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
@@ -102,28 +101,15 @@ type ImportParameters struct {
 }
 
 type AsyncDestinationStruct struct {
-	ImportingJobIDs      []int64
-	FailedJobIDs         []int64
-	Exists               bool
-	Size                 int
-	CreatedAt            time.Time
-	FileName             string
-	Count                int
-	CanUpload            bool
-	UploadInProgress     bool
-	UploadMutex          sync.RWMutex
-	DestinationUploadURL string
-	Destination          *backendconfig.DestinationT
-	Manager              AsyncDestinationManager
-	PartFileNumber       int
-	SourceJobRunID       string
-
-	// Maps jobID to various metadata
-
-	AttemptNums       map[int64]int
-	FirstAttemptedAts map[int64]time.Time
-	PartitionIDs      map[int64]string
-	JobParameters     map[int64]stdjson.RawMessage
+	ImportingJobIDs []int64
+	FailedJobIDs    []int64
+	Size            int
+	CreatedAt       time.Time
+	FileName        string
+	Count           int
+	Destination     *backendconfig.DestinationT
+	PartFileNumber  int
+	SourceJobRunID  string
 }
 
 type GetUploadStatsInput struct {

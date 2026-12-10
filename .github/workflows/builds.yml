@@ -12,7 +12,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
   cancel-in-progress: true
 permissions:
-  id-token: write # allows the JWT to be requested from GitHub's OIDC provider
   contents: read  # This is required for actions/checkout
 
 jobs:
@@ -35,6 +34,9 @@ jobs:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
   enterprise-ecr:
     uses: ./.github/workflows/docker-build-ecr.yml
+    permissions:
+      id-token: write # allows the JWT to be requested from GitHub's OIDC provider
+      contents: read
     with:
       image_names: |
         ["rudderstack/develop-rudder-server-enterprise", "rudderstack/rudder-server-enterprise,enable=${{ github.ref == format('refs/heads/{0}', 'master') || github.event_name == 'release' }}"]
@@ -52,6 +54,9 @@ jobs:
       ENTERPRISE_TOKEN: ${{ secrets.ENTERPRISE_TOKEN }}
   enterprise-ecr-race:
     uses: ./.github/workflows/docker-build-ecr.yml
+    permissions:
+      id-token: write # allows the JWT to be requested from GitHub's OIDC provider
+      contents: read
     with:
       image_names: |
         ["rudderstack/develop-rudder-server-enterprise", "rudderstack/rudder-server-enterprise,enable=${{ github.ref == 'refs/heads/master' || github.event_name == 'release' }}"]
@@ -68,6 +73,9 @@ jobs:
       ENTERPRISE_TOKEN: ${{ secrets.ENTERPRISE_TOKEN }}
   sbsvc-ecr:
     uses: ./.github/workflows/docker-build-ecr.yml
+    permissions:
+      id-token: write # allows the JWT to be requested from GitHub's OIDC provider
+      contents: read
     with:
       image_names: |
         ["rudderstack/develop-suppression-backup-service", "rudderstack/suppression-backup-service,enable=${{ github.ref == 'refs/heads/master' || github.event_name == 'release' }}"]
@@ -88,7 +96,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -103,7 +111,7 @@ jobs:
 
       - name: Create app token for cross-repo dispatch
         id: app-dispatch-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_PRIVATE_KEY }}
@@ -148,7 +156,6 @@ jobs:
             }
 
       - name: Trigger dispatch event - Staging
-        if: ${{ github.event.release.prerelease }}
         uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4.0.1
         with:
           token: ${{ steps.app-dispatch-token.outputs.token }}

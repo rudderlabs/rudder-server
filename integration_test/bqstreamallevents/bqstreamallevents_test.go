@@ -1022,7 +1022,6 @@ func runRudderServer(
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.minIdleSleep", "1s")                     // default 2s
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.maxEventsInABatch", 10000)               // default 10000
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.maxPayloadSizeInBytes", 512*bytesize.KB) // default 10kb
-	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.asyncUploadWorkerTimeout", "1s")         // default 10s
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.asyncUploadTimeout", "1s")               // default 30m
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.pollStatusLoopSleep", "1s")              // default 10s
 	config.Set("Processor.enableWarehouseTransformations", true)

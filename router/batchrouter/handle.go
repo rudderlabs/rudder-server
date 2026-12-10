@@ -41,6 +41,8 @@ import (
 	"github.com/rudderlabs/rudder-server/services/rsources"
 	"github.com/rudderlabs/rudder-server/services/transientsource"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
 	"github.com/rudderlabs/rudder-server/utils/workerpool"
@@ -89,7 +91,6 @@ type Handle struct {
 	maxFailedCountForJob         config.ValueLoader[int]
 	maxFailedCountForSourcesJob  config.ValueLoader[int]
 	asyncUploadTimeout           config.ValueLoader[time.Duration]
-	asyncUploadWorkerTimeout     config.ValueLoader[time.Duration]
 	invalidManagerRetryInterval  config.ValueLoader[time.Duration]
 	retryTimeWindow              config.ValueLoader[time.Duration]
 	sourcesRetryTimeWindow       config.ValueLoader[time.Duration]
@@ -109,7 +110,7 @@ type Handle struct {
 	transformerURL               string
 	datePrefixOverride           config.ValueLoader[string]
 	customDatePrefix             config.ValueLoader[string]
-	maxImportingQueryIterations  config.ValueLoader[int]
+	writeImportIDRefs            config.ValueLoader[bool]
 
 	drainer routerutils.Drainer
 
@@ -126,14 +127,16 @@ type Handle struct {
 	configSubscriberMu       sync.RWMutex                                   // protects the following fields
 	destinationsMap          map[string]*routerutils.DestinationWithSources // destinationID -> destination
 	connectionWHNamespaceMap map[string]string                              // connectionIdentifier -> warehouseConnectionIdentifier(+namepsace)
-	uploadIntervalMap        map[string]time.Duration
+	asyncDestinations        map[string]*asyncDestination                   // destinationID -> destination, used by async workers only
 
 	encounteredMergeRuleMapMu sync.Mutex
 	encounteredMergeRuleMap   map[string]map[string]bool
 
 	limiter struct {
-		read   kitsync.Limiter
-		upload kitsync.Limiter
+		read        kitsync.Limiter
+		upload      kitsync.Limiter
+		asyncUpload kitsync.Limiter // uploads of async workers at the same time
+		asyncPoll   kitsync.Limiter // polls of async workers at the same time
 	}
 
 	batchRequestsMetricMu sync.RWMutex
@@ -147,13 +150,8 @@ type Handle struct {
 	diagnosisTicker          *time.Ticker
 	uploadedRawDataJobsCache map[string]map[string]bool
 
-	asyncDestinationStruct map[string]*asynccommon.AsyncDestinationStruct
+	asyncCalls *asyncCallTracker
 
-	asyncPollTimeStat           stats.Measurement
-	asyncFailedJobsTimeStat     stats.Measurement
-	asyncSuccessfulJobCount     stats.Measurement
-	asyncFailedJobCount         stats.Measurement
-	asyncAbortedJobCount        stats.Measurement
 	asyncGetImportingIterations stats.Measurement
 }
 
@@ -163,7 +161,11 @@ func (brt *Handle) mainLoop(ctx context.Context) {
 		brt.now = timeutil.Now
 	}
 
-	pool := workerpool.New(ctx, func(partition string) workerpool.Worker { return newWorker(partition, brt.logger, brt) }, brt.logger)
+	newWorkerFn := func(partition string) workerpool.Worker { return newWorker(partition, brt.logger, brt) }
+	if asynccommon.IsAsyncDestination(brt.destType) {
+		newWorkerFn = brt.asyncWorkerSupplier(ctx)
+	}
+	pool := workerpool.New(ctx, newWorkerFn, brt.logger)
 	defer pool.Shutdown()
 	pingFrequency := time.Duration(0)
 	for {
@@ -193,10 +195,6 @@ func (brt *Handle) activePartitions(ctx context.Context) []string {
 
 // getWorkerJobs returns the list of jobs for a given partition. Jobs are grouped by destination
 func (brt *Handle) getWorkerJobs(partition string) (workerJobs []*DestinationJobs) {
-	if brt.skipFetchingJobs(partition) {
-		return workerJobs
-	}
-
 	defer brt.limiter.read.Begin("")()
 
 	brt.configSubscriberMu.RLock()
@@ -379,6 +377,13 @@ func (brt *Handle) upload(provider string, batchJobs *BatchedJobs, isWarehouse b
 
 	brt.logger.Debugn("BRT: Logged to local file", logger.NewStringField("gzipFilePath", gzipFilePath))
 	useRudderStorage := isWarehouse && misc.IsConfiguredToUseRudderObjectStorage(batchJobs.Connection.Destination.Config)
+	if err := testconfig.CheckDestinationStorage(brt.conf, stats.Default, &batchJobs.Connection.Destination, provider, useRudderStorage); err != nil {
+		return UploadResult{
+			Error:          err,
+			LocalFilePaths: []string{gzipFilePath},
+		}
+	}
+	dialer := privateip.NewFileManagerDialer(brt.conf, provider)
 	uploader, err := brt.fileManagerFactory(&filemanager.Settings{
 		Provider: provider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
@@ -387,7 +392,8 @@ func (brt *Handle) upload(provider string, batchJobs *BatchedJobs, isWarehouse b
 			UseRudderStorage: useRudderStorage,
 			WorkspaceID:      batchJobs.Connection.Destination.WorkspaceID,
 		}),
-		Conf: brt.conf,
+		Conf:   brt.conf,
+		Dialer: dialer,
 	})
 	if err != nil {
 		return UploadResult{
@@ -607,10 +613,12 @@ func (brt *Handle) updateJobStatus(batchJobs *BatchedJobs, isWarehouse bool, err
 			brt.logger.Debugn("BRT: Outgoing traffic disabled", obskit.SourceID(batchJobs.Connection.Source.ID), logger.NewStringField("date", time.Now().Format("01-02-2006")))
 			batchJobState = jobsdb.Succeeded.State
 			errorResp = fmt.Appendf(nil, `{"success":"%s"}`, errOccurred.Error()) // skipcq: GO-R4002
-		case errors.Is(errOccurred, filemanager.ErrInvalidServiceProvider):
+		case errors.Is(errOccurred, filemanager.ErrInvalidServiceProvider), errors.Is(errOccurred, testconfig.ErrBlocked), errors.Is(errOccurred, privateip.ErrDenied):
 			brt.logger.Warnn("BRT: Destination error", logger.NewStringField("destinationDisplayName", batchJobs.Connection.Destination.DestinationDefinition.DisplayName), obskit.Error(errOccurred), obskit.DestinationID(batchJobs.Connection.Destination.ID), logger.NewStringField("date", time.Now().Format("01-02-2006")))
 			batchJobState = jobsdb.Aborted.State
-			errorResp = fmt.Appendf(nil, `{"reason":"%s"}`, errOccurred.Error()) // skipcq: GO-R4002
+			errorResp, _ = jsonrs.Marshal(struct {
+				Reason string `json:"reason"`
+			}{Reason: errOccurred.Error()})
 		default:
 			brt.logger.Errorn("BRT: Error uploading to object storage", obskit.Error(errOccurred), obskit.SourceID(batchJobs.Connection.Source.ID))
 			if batchJobs.JobState != "" {
@@ -846,23 +854,6 @@ func (brt *Handle) uploadInterval(destinationConfig map[string]any) time.Duratio
 		return brt.asyncUploadTimeout.Load()
 	}
 	return time.Duration(parsedTime * int64(time.Minute))
-}
-
-// skipFetchingJobs returns true if the destination type is async and the there are still jobs in [importing] state for this destination type
-func (brt *Handle) skipFetchingJobs(partition string) bool {
-	if asynccommon.IsAsyncDestination(brt.destType) {
-		importingList, err := brt.getImportingJobs(
-			context.Background(),
-			func(gqp *jobsdb.GetQueryParams) { brt.isolationStrategy.AugmentQueryParams(partition, gqp) },
-			1,
-		)
-		if err != nil {
-			brt.logger.Errorn("BRT: Failed to get importing jobs", obskit.DestinationType(brt.destType), obskit.Error(err))
-			panic(err)
-		}
-		return len(importingList.Jobs) != 0
-	}
-	return false
 }
 
 // splitBatchJobsOnTimeWindow splits the batchJobs based on a timeWindow if the destination requires so, otherwise a single entry is returned using the zero value as key

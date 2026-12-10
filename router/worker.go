@@ -19,6 +19,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/bytesize"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/rudder-go-kit/stats/metric"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
@@ -44,7 +45,8 @@ type worker struct {
 	rt     *Handle // handle to router
 	logger logger.Logger
 
-	workLoopThroughput stats.Histogram // stat to record throughput of the worker's processing loop
+	workLoopThroughput stats.Histogram            // stat to record throughput of the worker's processing loop
+	maxJobsPerCall     metric.SimpleMovingAverage // average of the most jobs a transformer call carried per batch in the work loop
 
 	ctx          context.Context    // context for the worker
 	cancelFunc   context.CancelFunc // cancel function for the worker context
@@ -229,6 +231,7 @@ func (w *worker) workLoop() {
 		process:                  w.process,
 		acceptWorkerJob:          w.acceptWorkerJob,
 		throughputStat:           w.workLoopThroughput,
+		maxJobsPerCall:           w.maxJobsPerCall,
 	}
 	wl.runLoop() // start the worker loop
 }
@@ -547,6 +550,16 @@ func (w *worker) process(destinationJobs []types.DestinationJobT) {
 								attemptedJobs += len(destinationJob.JobMetadataArray)
 								resp := w.rt.netHandle.SendPost(sendCtx, val)
 								cancel()
+								if resp.CompressedPayloadSize > 0 {
+									tags := stats.Tags{
+										"destType":     w.rt.destType,
+										"endpointPath": val.EndpointPath,
+										"workspaceID":  destinationJob.JobMetadataArray[0].WorkspaceID,
+									}
+									stats.Default.NewTaggedStat("router_delivery_uncompressed_payload_size_bytes", stats.HistogramType, tags).Observe(float64(resp.UncompressedPayloadSize))
+									stats.Default.NewTaggedStat("router_delivery_compressed_payload_size_bytes", stats.HistogramType, tags).Observe(float64(resp.CompressedPayloadSize))
+									stats.Default.NewTaggedStat("router_delivery_compression_duration_seconds", stats.HistogramType, tags).Observe(resp.CompressionDuration.Seconds())
+								}
 								respStatusCode, respBodyTemp, respContentType = resp.StatusCode, string(resp.ResponseBody), resp.ResponseContentType
 
 								// Record the new transformer_outgoing_request metrics

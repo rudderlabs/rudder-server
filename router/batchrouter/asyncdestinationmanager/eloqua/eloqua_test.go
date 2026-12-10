@@ -89,7 +89,6 @@ func TestEloqua(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        "",
 				Destination:     &destination,
-				Manager:         f.bulkUploader,
 			}
 			expected := common.AsyncUploadOutput{
 				FailedReason:        "got error while opening the file. open : no such file or directory",
@@ -109,7 +108,6 @@ func TestEloqua(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 				Destination:     &destination,
-				Manager:         f.bulkUploader,
 			}
 			f.eloquaService.EXPECT().FetchFields(gomock.Any()).Return(nil, fmt.Errorf("either authorization is wrong or the object is not found"))
 
@@ -132,7 +130,6 @@ func TestEloqua(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 				Destination:     &destination,
-				Manager:         f.bulkUploader,
 			}
 
 			f.eloquaService.EXPECT().FetchFields(gomock.Any()).Return(&eloqua.Fields{
@@ -172,7 +169,6 @@ func TestEloqua(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 				Destination:     &destination,
-				Manager:         f.bulkUploader,
 			}
 
 			f.eloquaService.EXPECT().FetchFields(gomock.Any()).Return(&eloqua.Fields{
@@ -216,7 +212,6 @@ func TestEloqua(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 				Destination:     &destination,
-				Manager:         f.bulkUploader,
 			}
 
 			f.eloquaService.EXPECT().FetchFields(gomock.Any()).Return(&eloqua.Fields{
@@ -260,7 +255,6 @@ func TestEloqua(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataIdentify.txt"),
 				Destination:     &destination,
-				Manager:         f.bulkUploader,
 			}
 
 			f.eloquaService.EXPECT().FetchFields(gomock.Any()).Return(&eloqua.Fields{
