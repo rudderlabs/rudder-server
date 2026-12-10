@@ -26,12 +26,16 @@ const icebergExternalVolumeEnv = "SNOWPIPE_STREAMING_ICEBERG_EXTERNAL_VOLUME"
 // TestManagerV2IcebergIntegration loads Snowflake-managed Iceberg tables on the high-performance path. Iceberg tables
 // store json values in varchar columns, so JSON lands as text.
 func TestManagerV2IcebergIntegration(t *testing.T) {
-	externalVolume, ok := os.LookupEnv(icebergExternalVolumeEnv)
-	if _, exists := os.LookupEnv(testhelper.TestKeyPairUnencrypted); !exists || !ok {
+	if _, exists := os.LookupEnv(testhelper.TestKeyPairUnencrypted); !exists {
 		if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
-			t.Fatalf("%s and %s environment variables must be set", testhelper.TestKeyPairUnencrypted, icebergExternalVolumeEnv)
+			t.Fatalf("%s environment variable not set", testhelper.TestKeyPairUnencrypted)
 		}
-		t.Skipf("Skipping %s as %s or %s is not set", t.Name(), testhelper.TestKeyPairUnencrypted, icebergExternalVolumeEnv)
+		t.Skipf("Skipping %s as %s is not set", t.Name(), testhelper.TestKeyPairUnencrypted)
+	}
+	// The external volume is optional even when integration tests are forced: CI's test account doesn't provide one.
+	externalVolume, ok := os.LookupEnv(icebergExternalVolumeEnv)
+	if !ok {
+		t.Skipf("Skipping %s as %s is not set", t.Name(), icebergExternalVolumeEnv)
 	}
 	validations.Init()
 
