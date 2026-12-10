@@ -145,7 +145,8 @@ func (r *hpRows) newPlan(columns *hpColumns) *rowPlan {
 	if columns == nil {
 		return p
 	}
-	for column, actual := range columns.types {
+	for _, c := range columns.columns {
+		column, actual := c.name, c.typ
 		o := columnOverride{column: []byte(column), isJSON: r.schema[column] == jsonDataType, uuidTS: column == uuidTSColumn}
 		if expected, ok := r.schema[column]; ok && actual != expected {
 			o.convert, o.expected, o.actual = true, expected, actual
