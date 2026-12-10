@@ -229,7 +229,7 @@ func TestManagerV2IntegrationEdgeCases(t *testing.T) {
 			}
 			return nil, false
 		})
-		sendAll(t, m, event(301), event(302), event(303)) // as after a partition migration
+		sendAll(t, m, event(301), event(302), event(303)) // as if they became visible late
 		requireOnce(t, 9000, 301, 302, 303)
 	})
 

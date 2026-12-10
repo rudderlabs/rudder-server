@@ -2,11 +2,11 @@ package snowpipestreaming
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 
-	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/model"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -57,15 +57,28 @@ func rawJSONContainer(s string) (json.RawMessage, bool) {
 	return raw, true
 }
 
-// discardRowsHP converts discards to rows. Fields are matched to columns by name, so they are provider-cased.
-func discardRowsHP(discardInfos []discardInfo) []model.Row {
-	rows := convertDiscardedInfosToRows(discardInfos)
-	for i, row := range rows {
-		cased := make(model.Row, len(row))
-		for k, v := range row {
-			cased[whutils.ToProviderCase(whutils.SnowpipeStreaming, k)] = v
-		}
-		rows[i] = cased
+// discardRowHP is a row of the discards table, as [convertDiscardedInfosToRows] builds it, with the provider-cased column
+// names Snowflake matches fields to. A struct rather than a map, so that each discard costs no map: its fields are in
+// the order of their names, the order a map's keys are marshalled in, so a row marshals to the same bytes as the map did.
+type discardRowHP struct {
+	ColumnName  string `json:"COLUMN_NAME"`
+	ColumnValue string `json:"COLUMN_VALUE"`
+	Reason      string `json:"REASON"`
+	ReceivedAt  any    `json:"RECEIVED_AT"`
+	RowID       any    `json:"ROW_ID"`
+	TableName   string `json:"TABLE_NAME"`
+	UUIDTS      string `json:"UUID_TS"`
+}
+
+// discardRowHPOf converts a discard to its row.
+func discardRowHPOf(info discardInfo) discardRowHP {
+	return discardRowHP{
+		ColumnName:  info.columnName,
+		ColumnValue: fmt.Sprintf("%v", info.columnValue),
+		Reason:      info.reason,
+		ReceivedAt:  info.receivedAt,
+		RowID:       info.rowID,
+		TableName:   info.tableName,
+		UUIDTS:      info.uuidTS,
 	}
-	return rows
 }

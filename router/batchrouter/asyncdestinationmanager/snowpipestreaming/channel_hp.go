@@ -40,7 +40,7 @@ func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, 
 	if isTableGone(err) {
 		// The table was dropped after its schema was cached: recreate it and try once more.
 		m.logger.Infon("Table missing on channel open, recreating it", logger.NewStringField("table", table), obskit.Error(err))
-		m.schemas.forget(schemaKey(destConf.Namespace, table))
+		m.forgetTableSchema(destConf.Namespace, table)
 		if _, err := m.ensureSchema(ctx, session, destConf.Namespace, table, eventSchema); err != nil {
 			return nil, err
 		}
@@ -51,6 +51,9 @@ func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, 
 			return nil, fmt.Errorf("%w: %w", errAbort, err)
 		}
 		return nil, err
+	}
+	if existing != nil {
+		ch.chunkRatio = existing.chunkRatio // the table's rows are as compressible on the reopened channel
 	}
 	return ch, nil
 }

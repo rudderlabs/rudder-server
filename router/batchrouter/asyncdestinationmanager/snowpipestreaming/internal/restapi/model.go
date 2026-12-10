@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 )
@@ -112,20 +114,31 @@ func (s *ChannelStatus) Healthy() bool {
 	return s.ChannelStatusCode == ChannelStatusSuccess
 }
 
-// APIError is an error response from Snowflake.
+// APIError is an error response from Snowflake. Its [APIError.Error] carries identifiers only (status, code and request
+// ID), as it ends up in the jobs' errors. The response's body and headers are never kept, except the message of
+// Snowflake's own JSON error, truncated, in Message.
 type APIError struct {
 	StatusCode int
 	Code       string
-	Message    string
+	// Message is Snowflake's message, truncated. It can quote the values of rejected rows, so it is never part of
+	// [APIError.Error]: log it at debug level only.
+	Message string
+	// RequestID is the requestId the request was sent with, for Snowflake support to find it.
+	RequestID string
 	// unstructured is set when the body has neither a code nor a message, so it didn't come from the streaming API.
 	unstructured bool
 }
 
 func (e *APIError) Error() string {
-	if e.Code == "" {
-		return fmt.Sprintf("snowflake responded with status %d: %s", e.StatusCode, e.Message)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "snowflake responded with status %d", e.StatusCode)
+	if e.Code != "" {
+		fmt.Fprintf(&sb, ", code %s", e.Code)
 	}
-	return fmt.Sprintf("snowflake responded with status %d, code %s: %s", e.StatusCode, e.Code, e.Message)
+	if e.RequestID != "" {
+		fmt.Fprintf(&sb, ", request id %s", e.RequestID)
+	}
+	return sb.String()
 }
 
 // retryable reports whether the same request may succeed if sent again.
@@ -151,8 +164,13 @@ func HasCode(err error, code string) bool {
 	return ok && apiErr.Code == code
 }
 
+// maxErrorMessageBytes bounds the message kept from Snowflake's JSON error.
+const maxErrorMessageBytes = 512
+
+// newAPIError reads an error response. Only Snowflake's JSON error is kept, its message truncated: any other body,
+// e.g. a proxy's HTML page, is dropped, the status code being enough.
 func newAPIError(statusCode int, body []byte) *APIError {
-	apiErr := &APIError{StatusCode: statusCode, Message: string(body), unstructured: true}
+	apiErr := &APIError{StatusCode: statusCode, unstructured: true}
 	var parsed struct {
 		Code      string `json:"code"`
 		ErrorCode string `json:"error_code"`
@@ -164,9 +182,19 @@ func newAPIError(statusCode int, body []byte) *APIError {
 		if apiErr.Code == "" {
 			apiErr.Code = parsed.ErrorCode
 		}
-		if parsed.Message != "" {
-			apiErr.Message = parsed.Message
-		}
+		apiErr.Message = TruncateMessage(parsed.Message)
 	}
 	return apiErr
+}
+
+// TruncateMessage cuts a message from Snowflake to [maxErrorMessageBytes], on a rune boundary.
+func TruncateMessage(message string) string {
+	if len(message) <= maxErrorMessageBytes {
+		return message
+	}
+	message = message[:maxErrorMessageBytes]
+	for !utf8.ValidString(message) {
+		message = message[:len(message)-1]
+	}
+	return message
 }

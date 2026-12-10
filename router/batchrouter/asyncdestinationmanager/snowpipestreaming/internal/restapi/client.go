@@ -196,6 +196,7 @@ func (c *Client) AppendRows(ctx context.Context, ref ChannelRef, req AppendRowsR
 		body:            req.Body,
 		contentType:     contentTypeNDJSON,
 		contentEncoding: "zstd",
+		reusedBody:      true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("appending rows to channel %s on pipe %s: %w", ref.Channel, ref.Pipe, err)
@@ -248,6 +249,9 @@ type request struct {
 	body            []byte
 	contentType     string
 	contentEncoding string // optional
+	// reusedBody is set when the body may be handed back with [ReleaseBody] once the call returns: each attempt then
+	// reads it with a reader that keeps it from reuse until net/http closes it, which may be after the call returned.
+	reusedBody bool
 }
 
 // call sends a request to the ingest host and returns the body of a 200 response. Retries send the same body and
@@ -261,9 +265,14 @@ func (c *Client) call(ctx context.Context, r request) ([]byte, error) {
 	if query == nil {
 		query = url.Values{}
 	}
-	query.Set("requestId", uuid.NewString())
+	requestID := uuid.NewString()
+	query.Set("requestId", requestID)
 
-	req, err := retryablehttp.NewRequestWithContext(ctx, r.method, c.ingestScheme+"://"+host+r.path+"?"+query.Encode(), r.body)
+	var body any = r.body
+	if r.reusedBody {
+		body = retryablehttp.ReaderFunc(func() (io.Reader, error) { return newBodyReader(r.body), nil })
+	}
+	req, err := retryablehttp.NewRequestWithContext(ctx, r.method, c.ingestScheme+"://"+host+r.path+"?"+query.Encode(), body)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
@@ -288,7 +297,9 @@ func (c *Client) call(ctx context.Context, r request) ([]byte, error) {
 		return nil, fmt.Errorf("reading response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, newAPIError(resp.StatusCode, resBody)
+		apiErr := newAPIError(resp.StatusCode, resBody)
+		apiErr.RequestID = requestID
+		return nil, apiErr
 	}
 	return resBody, nil
 }
@@ -316,10 +327,19 @@ func (c *Client) checkRetry(ctx context.Context, resp *http.Response, err error)
 	case http.StatusOK:
 		return false, nil
 	case http.StatusUnauthorized:
-		c.tokens.Invalidate()
+		c.tokens.Invalidate(rejectedToken(resp))
 		return true, nil
 	}
 	return retryableResponse(resp), nil
+}
+
+// rejectedToken returns the scoped token a refused request was sent with, or "" if unknown.
+func rejectedToken(resp *http.Response) string {
+	if resp.Request == nil {
+		return ""
+	}
+	token, _ := strings.CutPrefix(resp.Request.Header.Get("Authorization"), "Bearer ")
+	return token
 }
 
 // retryableResponse reports whether an error response is worth another attempt. The error code decides, so the body
