@@ -1,20 +1,33 @@
 package snowpipestreaming
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
+	"math"
+	mrand "math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+	"weak"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
@@ -31,9 +44,12 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/jobsdb"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
+	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/model"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/restapi"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
+
+// Fakes of Snowflake: the HP REST API and the warehouse.
 
 // fakeHP is an in-memory Snowpipe Streaming HP account. Like the real one, an append with a stale continuation token
 // is answered with success but its rows are dropped, and reopening a channel discards its uncommitted rows.
@@ -212,6 +228,18 @@ func (f *fakeHP) appendsOf(table string) []fakeAppend {
 	return out
 }
 
+// rejectRows makes Snowflake report one more rejected row on the table's channel, in the append ending at offset.
+func rejectRows(api *fakeHP, table, offset string) {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	for k, ch := range api.channels {
+		if strings.HasPrefix(k, table+"-STREAMING/") {
+			ch.rowErrors++
+			ch.lastErrorOffset = offset
+		}
+	}
+}
+
 func decodeNDJSON(body []byte) []map[string]any {
 	dec, err := zstd.NewReader(nil)
 	if err != nil {
@@ -309,6 +337,16 @@ func (w *fakeWarehouse) AddColumns(_ context.Context, table string, columns []wh
 
 func (w *fakeWarehouse) Close(context.Context) {}
 
+// warnCounter counts the warnings logged.
+type warnCounter struct {
+	logger.Logger
+	n atomic.Int32
+}
+
+func (w *warnCounter) Warnn(string, ...logger.Field) { w.n.Add(1) }
+
+// Test managers, batches and their upload, poll and stats.
+
 var testHPDestination = &backendconfig.DestinationT{
 	ID:          "dest-1",
 	WorkspaceID: "ws-1",
@@ -327,7 +365,7 @@ var testHPDestination = &backendconfig.DestinationT{
 
 // newTestManagerV2 creates a manager on the fakes, as its own process (with its own channel state).
 // A nil api keeps the real REST client. opts come last, so they override these defaults.
-func newTestManagerV2(t *testing.T, api *fakeHP, wh *fakeWarehouse, statsFactory stats.Stats, conf *config.Config, opts ...hpOpt) *ManagerV2 {
+func newTestManagerV2(t testing.TB, api hpAPI, wh *fakeWarehouse, statsFactory stats.Stats, conf *config.Config, opts ...hpOpt) *ManagerV2 {
 	t.Helper()
 	if conf == nil {
 		conf = config.New()
@@ -351,7 +389,7 @@ type testEvent struct {
 	data    map[string]any
 }
 
-func writeBatch(t *testing.T, events ...testEvent) (string, []int64) {
+func writeBatch(t testing.TB, events ...testEvent) (string, []int64) {
 	t.Helper()
 	var sb strings.Builder
 	jobIDs := make([]int64, 0, len(events))
@@ -385,6 +423,14 @@ func track(jobID int64) testEvent {
 			"RECEIVED_AT": "2026-11-24T10:00:00.000Z",
 		},
 	}
+}
+
+// tableEvent is a track event written to the given table.
+func tableEvent(table string, jobID int64) testEvent {
+	e := track(jobID)
+	e.table = table
+	e.columns = maps.Clone(trackColumns)
+	return e
 }
 
 func upload(m *ManagerV2, file string, jobIDs []int64) common.AsyncUploadOutput {
@@ -432,6 +478,8 @@ func uploadStats(t *testing.T, m asyncManager, file string, jobIDs []int64, fail
 func hpTestTags(extra stats.Tags) stats.Tags {
 	return lo.Assign(stats.Tags{"module": "batch_router", "workspaceId": "ws-1", "destType": "SNOWPIPE_STREAMING", "destinationId": "dest-1", "version": "2"}, extra)
 }
+
+// ManagerV2, end to end: upload, poll and upload stats.
 
 func TestManagerV2(t *testing.T) {
 	t.Run("upload creates the table, sends rows in job order with native JSON, and poll completes once committed", func(t *testing.T) {
@@ -1371,18 +1419,6 @@ func TestManagerV2UnconfirmedAppend(t *testing.T) {
 	})
 }
 
-// rejectRows makes Snowflake report one more rejected row on the table's channel, in the append ending at offset.
-func rejectRows(api *fakeHP, table, offset string) {
-	api.mu.Lock()
-	defer api.mu.Unlock()
-	for k, ch := range api.channels {
-		if strings.HasPrefix(k, table+"-STREAMING/") {
-			ch.rowErrors++
-			ch.lastErrorOffset = offset
-		}
-	}
-}
-
 // An import aborted for rows Snowflake rejected stays aborted until its batch is settled and the next one uploaded,
 // whatever happens to the manager or the channel in between.
 func TestManagerV2RejectionsUntilTheBatchSettles(t *testing.T) {
@@ -1473,6 +1509,1232 @@ func TestManagerV2RejectionsUntilTheBatchSettles(t *testing.T) {
 	})
 }
 
+func TestManagerV2StepStats(t *testing.T) {
+	api, wh := newFakeHP(), newFakeWarehouse()
+	statsStore, err := memstats.New()
+	require.NoError(t, err)
+	m := newTestManagerV2(t, api, wh, statsStore, nil)
+
+	timed := func(name string, extra stats.Tags) {
+		t.Helper()
+		measurement := statsStore.Get(name, hpTestTags(extra))
+		require.NotNil(t, measurement, "%s %v not recorded", name, extra)
+		require.NotEmpty(t, measurement.Durations(), "%s %v not recorded", name, extra)
+	}
+	observed := func(name string) []float64 {
+		t.Helper()
+		measurement := statsStore.Get(name, hpTestTags(nil))
+		require.NotNil(t, measurement, "%s not recorded", name)
+		return measurement.Values()
+	}
+
+	file, jobIDs := writeBatch(t, track(1001), track(1002), track(1003))
+	out := upload(m, file, jobIDs)
+	require.Empty(t, out.FailedJobIDs)
+	importID, _ := importIDOf(t, out)
+
+	for _, step := range []string{"read_events", "group_tables", "read_namespace", "prepare_tables", "send_discards", "send_rows", "total"} {
+		timed("snowpipe_streaming_upload_step_duration", stats.Tags{"step": step})
+	}
+	for _, step := range []string{"ensure_schema", "prepare_events", "channel", "marshal", "chunk", "append"} {
+		timed("snowpipe_streaming_table_step_duration", stats.Tags{"step": step})
+	}
+	timed("snowpipe_streaming_upload_slowest_table_duration", nil)
+	require.Equal(t, []float64{1}, observed("snowpipe_streaming_upload_tables"))
+	require.Equal(t, []float64{1}, observed("snowpipe_streaming_table_chunks"))
+	require.Equal(t, []float64{3}, observed("snowpipe_streaming_upload_slowest_table_rows"))
+
+	require.True(t, poll(m, importID).InProgress)
+	require.Empty(t, statsStore.Get("snowpipe_streaming_commit_latency", hpTestTags(nil)).Durations(), "nothing committed yet")
+
+	api.commit()
+	res := poll(m, importID)
+	require.True(t, res.Complete)
+	require.False(t, res.HasFailed)
+
+	for _, step := range []string{"fetch_statuses", "resolve", "recover_failed", "total"} {
+		timed("snowpipe_streaming_poll_step_duration", stats.Tags{"step": step})
+	}
+	timed("snowpipe_streaming_commit_latency", nil)
+	require.Len(t, statsStore.Get("snowpipe_streaming_commit_latency", hpTestTags(nil)).Durations(), 1, "timed once, when the import commits")
+	require.Equal(t, []float64{1, 1}, observed("snowpipe_streaming_poll_imports"), "each poll checks the one pending import")
+}
+
+// The destination's state: the shared SQL session.
+
+// countedSessions opens sessions on a fake warehouse, recording each with the config it was opened for.
+type countedSessions struct {
+	wh       *fakeWarehouse
+	mu       sync.Mutex
+	sessions []*countedSession
+}
+
+type countedSession struct {
+	*fakeWarehouse
+	conf   destConfig
+	closed atomic.Int32
+}
+
+func (c *countedSessions) open(conf *destConfig) warehouseSession {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := &countedSession{fakeWarehouse: c.wh, conf: *conf}
+	c.sessions = append(c.sessions, s)
+	return s
+}
+
+func (s *countedSession) Close(context.Context) { s.closed.Add(1) }
+
+func (c *countedSessions) opened() []*countedSession {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]*countedSession(nil), c.sessions...)
+}
+
+// uploadTo uploads one track event to the destination, with a table never seen before, so that the upload uses its SQL
+// session, and checks that it went through.
+func uploadTo(t *testing.T, m *ManagerV2, destination *backendconfig.DestinationT, table string, jobID int64) {
+	t.Helper()
+	e := tableEvent(table, jobID)
+	file, jobIDs := writeBatch(t, e)
+	out := m.Upload(context.Background(), &common.AsyncDestinationStruct{ImportingJobIDs: jobIDs, FileName: file, Count: 1, Destination: destination})
+	require.Equal(t, jobIDs, out.ImportingJobIDs, out.FailedReason+out.AbortReason)
+}
+
+func newSessionTestManager(t *testing.T, sessions *countedSessions, state *hpState, conf *config.Config) *ManagerV2 {
+	t.Helper()
+	return newTestManagerV2(t, newFakeHP(), sessions.wh, stats.NOP, conf, withWarehouseSession(sessions.open), withState(state))
+}
+
+func TestSharedSession(t *testing.T) {
+	t.Run("is reused across uploads", func(t *testing.T) {
+		sessions := &countedSessions{wh: newFakeWarehouse()}
+		m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), nil)
+		uploadTo(t, m, testHPDestination, "TRACKS", 1)
+		uploadTo(t, m, testHPDestination, "PAGES", 2)
+		opened := sessions.opened()
+		require.Len(t, opened, 1, "one session for both uploads")
+		require.Zero(t, opened[0].closed.Load())
+	})
+
+	t.Run("is closed once idle, and opened again by the next upload", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const idle = 5 * time.Minute
+			sessions := &countedSessions{wh: newFakeWarehouse()}
+			m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), nil)
+			uploadTo(t, m, testHPDestination, "TRACKS", 1)
+
+			time.Sleep(idle - time.Second)
+			uploadTo(t, m, testHPDestination, "PAGES", 2) // a use restarts the idle time
+			time.Sleep(idle - time.Second)
+			synctest.Wait()
+			require.Zero(t, sessions.opened()[0].closed.Load(), "not idle for long enough since its last use")
+
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			require.EqualValues(t, 1, sessions.opened()[0].closed.Load(), "closed once idle")
+			m.state.mu.Lock()
+			require.Nil(t, m.state.session)
+			m.state.mu.Unlock()
+
+			uploadTo(t, m, testHPDestination, "SCREENS", 3)
+			require.Len(t, sessions.opened(), 2, "a new session once the idle one is closed")
+		})
+	})
+
+	t.Run("is replaced once older than its max age, however busy", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sessions := &countedSessions{wh: newFakeWarehouse()}
+			m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), nil) // 1h by default
+			uploadTo(t, m, testHPDestination, "TRACKS", 1)
+
+			// Uploads every 4 minutes never let the session go idle for 5.
+			jobID := int64(2)
+			for elapsed := 4 * time.Minute; elapsed < time.Hour; elapsed += 4 * time.Minute {
+				time.Sleep(4 * time.Minute)
+				uploadTo(t, m, testHPDestination, "T"+strconv.FormatInt(jobID, 10), jobID)
+				jobID++
+			}
+			require.Len(t, sessions.opened(), 1, "reused while younger than an hour")
+
+			time.Sleep(4 * time.Minute) // an hour and 4 minutes since it was opened
+			uploadTo(t, m, testHPDestination, "PAGES", jobID)
+			opened := sessions.opened()
+			require.Len(t, opened, 2, "replaced at the first upload past its max age")
+			require.EqualValues(t, 1, opened[0].closed.Load(), "the old session is closed")
+			require.Zero(t, opened[1].closed.Load())
+		})
+	})
+
+	t.Run("has no max age when it is zero", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			conf := config.New()
+			conf.Set("SnowpipeStreaming.HP.sessionMaxAge", "0s")
+			conf.Set("SnowpipeStreaming.HP.sessionIdleTimeout", "24h")
+			sessions := &countedSessions{wh: newFakeWarehouse()}
+			m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), conf)
+			uploadTo(t, m, testHPDestination, "TRACKS", 1)
+			time.Sleep(3 * time.Hour)
+			uploadTo(t, m, testHPDestination, "PAGES", 2)
+			require.Len(t, sessions.opened(), 1)
+		})
+	})
+
+	t.Run("is closed after every upload when the idle timeout is zero", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("SnowpipeStreaming.HP.sessionIdleTimeout", "0s")
+		sessions := &countedSessions{wh: newFakeWarehouse()}
+		m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), conf)
+		uploadTo(t, m, testHPDestination, "TRACKS", 1)
+		uploadTo(t, m, testHPDestination, "PAGES", 2)
+		opened := sessions.opened()
+		require.Len(t, opened, 2)
+		require.EqualValues(t, 1, opened[0].closed.Load())
+		require.EqualValues(t, 1, opened[1].closed.Load())
+	})
+
+	t.Run("isn't reused once the credentials change", func(t *testing.T) {
+		sessions := &countedSessions{wh: newFakeWarehouse()}
+		m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), nil)
+		uploadTo(t, m, testHPDestination, "TRACKS", 1)
+
+		rotated := *testHPDestination
+		rotated.Config = maps.Clone(testHPDestination.Config)
+		rotated.Config["privateKey"] = "a rotated key"
+		uploadTo(t, m, &rotated, "PAGES", 2)
+
+		opened := sessions.opened()
+		require.Len(t, opened, 2, "a new session for the new credentials")
+		require.EqualValues(t, 1, opened[0].closed.Load(), "the session with the old credentials is closed")
+		require.Equal(t, "a rotated key", opened[1].conf.PrivateKey)
+		require.Zero(t, opened[1].closed.Load())
+	})
+
+	t.Run("isn't reused by the manager batchrouter builds for a new config", func(t *testing.T) {
+		sessions := &countedSessions{wh: newFakeWarehouse()}
+		state := newHPStates().get(testHPDestination.ID)
+		old := newSessionTestManager(t, sessions, state, nil)
+		uploadTo(t, old, testHPDestination, "TRACKS", 1)
+
+		rebuilt := newSessionTestManager(t, sessions, state, nil)
+		uploadTo(t, rebuilt, testHPDestination, "PAGES", 2)
+
+		opened := sessions.opened()
+		require.Len(t, opened, 2, "the new manager opens its own session")
+		require.EqualValues(t, 1, opened[0].closed.Load(), "the old manager's session is closed")
+		require.Zero(t, opened[1].closed.Load())
+	})
+}
+
+// Upload: tables sent in parallel, whole, with their discards.
+
+// inflightHP counts the appends in flight. With a gate, each append waits until want appends are in flight at once,
+// which only happens if tables are sent in parallel.
+type inflightHP struct {
+	*fakeHP
+	inflight, max atomic.Int64
+	want          int64
+	gate          chan struct{}
+	open          sync.Once
+}
+
+func (f *inflightHP) AppendRows(ctx context.Context, ref restapi.ChannelRef, req restapi.AppendRowsRequest) (*restapi.AppendRowsResponse, error) {
+	n := f.inflight.Add(1)
+	defer f.inflight.Add(-1)
+	for m := f.max.Load(); n > m && !f.max.CompareAndSwap(m, n); m = f.max.Load() {
+	}
+	if f.gate != nil {
+		if n >= f.want {
+			f.open.Do(func() { close(f.gate) })
+		}
+		select {
+		case <-f.gate:
+		case <-time.After(5 * time.Second): // not parallel: let the test fail on max rather than hang
+		}
+	}
+	return f.fakeHP.AppendRows(ctx, ref, req)
+}
+
+func newParallelManager(t *testing.T, api hpAPI, wh *fakeWarehouse, concurrency int) *ManagerV2 {
+	conf := config.New()
+	conf.Set("SnowpipeStreaming.HP.uploadConcurrency", concurrency)
+	return newTestManagerV2(t, api, wh, stats.NOP, conf)
+}
+
+func TestUploadSendsTablesInParallel(t *testing.T) {
+	tables := []string{"TRACKS", "PAGES", "SCREENS", "IDENTIFIES"}
+	batch := func() []testEvent {
+		var events []testEvent
+		for i, table := range tables {
+			events = append(events, tableEvent(table, int64(i+1)), tableEvent(table, int64(i+11)))
+		}
+		return events
+	}
+
+	t.Run("up to uploadConcurrency tables append at the same time, each on its own channel", func(t *testing.T) {
+		api := &inflightHP{fakeHP: newFakeHP(), want: int64(len(tables)), gate: make(chan struct{})}
+		m := newParallelManager(t, api, newFakeWarehouse(), len(tables))
+
+		file, jobIDs := writeBatch(t, batch()...)
+		out := upload(m, file, jobIDs)
+		require.Empty(t, out.FailedJobIDs, out.FailedReason)
+		require.ElementsMatch(t, jobIDs, out.ImportingJobIDs)
+		require.EqualValues(t, len(tables), api.max.Load(), "every table's first append was in flight at once")
+
+		_, infos := importIDOf(t, out)
+		require.Len(t, infos, len(tables))
+		for i, table := range tables {
+			appends := api.appendsOf(table)
+			require.Len(t, appends, 1, table)
+			require.Len(t, appends[0].rows, 2, table)
+			info := infos[i]
+			require.Equal(t, table, info.Table, "imports keep the tables' order")
+			require.Equal(t, appends[0].end, info.Offset, table)
+		}
+	})
+
+	t.Run("with uploadConcurrency 1, tables are sent one at a time, as before", func(t *testing.T) {
+		api := &inflightHP{fakeHP: newFakeHP()}
+		m := newParallelManager(t, api, newFakeWarehouse(), 1)
+
+		file, jobIDs := writeBatch(t, batch()...)
+		out := upload(m, file, jobIDs)
+		require.ElementsMatch(t, jobIDs, out.ImportingJobIDs)
+		require.EqualValues(t, 1, api.max.Load())
+	})
+
+	t.Run("a failed append fails only its table, and the reopened channel is kept for the next upload", func(t *testing.T) {
+		api := newFakeHP()
+		m := newParallelManager(t, api, newFakeWarehouse(), len(tables))
+
+		file, jobIDs := writeBatch(t, batch()...)
+		require.ElementsMatch(t, jobIDs, upload(m, file, jobIDs).ImportingJobIDs)
+		before := m.state.channels["PAGES"]
+		require.NotNil(t, before)
+
+		api.appendErr = func(ref restapi.ChannelRef, _ int) error {
+			if strings.HasPrefix(ref.Pipe, "PAGES") {
+				return errors.New("append refused")
+			}
+			return nil
+		}
+		var events []testEvent
+		for i, table := range tables {
+			events = append(events, tableEvent(table, int64(i+21)))
+		}
+		file, jobIDs = writeBatch(t, events...)
+		out := upload(m, file, jobIDs)
+		require.Equal(t, []int64{22}, out.FailedJobIDs, "only PAGES' job failed")
+		require.ElementsMatch(t, []int64{21, 23, 24}, out.ImportingJobIDs)
+
+		after := m.state.channels["PAGES"]
+		require.NotNil(t, after)
+		require.NotSame(t, before, after, "the channel reopened during the parallel step is recorded afterwards")
+	})
+}
+
+func TestUploadSendsWholeTables(t *testing.T) {
+	// Above the classic path's 24 MB per table and batch: HP sends it all, across as many appends as it needs.
+	api := newFakeHP()
+	m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil) // no line limit to raise: HP reads lines of any size
+	var events []testEvent
+	for jobID := int64(1); jobID <= 4; jobID++ { // 40 MB: above SnowpipeStreaming.HP.maxChunkRawBytesInMB too
+		e := tableEvent("TRACKS", jobID)
+		e.data["EVENT"] = strings.Repeat("x", 10*1024*1024)
+		events = append(events, e)
+	}
+	file, jobIDs := writeBatch(t, events...)
+	out := upload(m, file, jobIDs)
+	require.Empty(t, out.FailedJobIDs, "nothing is left for the next batch: %s", out.FailedReason)
+	require.Empty(t, out.AbortJobIDs, out.AbortReason)
+	require.ElementsMatch(t, jobIDs, out.ImportingJobIDs)
+	require.Greater(t, len(api.appendsOf("TRACKS")), 1, "split across appends")
+}
+
+// gatedWarehouse holds each CREATE TABLE until want of them are running at once.
+type gatedWarehouse struct {
+	*fakeWarehouse
+	inflight, max atomic.Int64
+	want          int64
+	gate          chan struct{}
+	open          sync.Once
+}
+
+func (w *gatedWarehouse) CreateTable(ctx context.Context, table string, schema whutils.ModelTableSchema) error {
+	n := w.inflight.Add(1)
+	defer w.inflight.Add(-1)
+	for m := w.max.Load(); n > m && !w.max.CompareAndSwap(m, n); m = w.max.Load() {
+	}
+	if n >= w.want {
+		w.open.Do(func() { close(w.gate) })
+	}
+	select {
+	case <-w.gate:
+	case <-time.After(5 * time.Second): // not parallel: let the test fail on max rather than hang
+	}
+	return w.fakeWarehouse.CreateTable(ctx, table, schema)
+}
+
+func TestUploadPreparesTablesInParallel(t *testing.T) {
+	tables := []string{"TRACKS", "PAGES", "SCREENS", "IDENTIFIES"}
+	wh := &gatedWarehouse{fakeWarehouse: newFakeWarehouse(), want: int64(len(tables)), gate: make(chan struct{})}
+	api := newFakeHP()
+	m := newTestManagerV2(t, api, wh.fakeWarehouse, stats.NOP, nil, withWarehouseSession(func(*destConfig) warehouseSession { return wh }))
+
+	var events []testEvent
+	for i, table := range tables {
+		events = append(events, tableEvent(table, int64(i+1)))
+	}
+	file, jobIDs := writeBatch(t, events...)
+	out := upload(m, file, jobIDs)
+	require.ElementsMatch(t, jobIDs, out.ImportingJobIDs, out.FailedReason)
+	require.EqualValues(t, len(tables), wh.max.Load(), "every new table was created at the same time")
+	for _, table := range tables {
+		require.NotNil(t, m.state.channels[table], "channels opened in parallel are recorded")
+	}
+}
+
+func TestUploadAbortsOnlyEventsTooLargeForARequest(t *testing.T) {
+	api := newFakeHP()
+	m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil)
+	big := tableEvent("TRACKS", 2)
+	big.data["EVENT"] = hex.EncodeToString(randomBytes(6 * 1024 * 1024)) // 12 MB of hex: over 4 MB even compressed
+	file, jobIDs := writeBatch(t, tableEvent("TRACKS", 1), big, tableEvent("PAGES", 3))
+	out := upload(m, file, jobIDs)
+	require.Equal(t, []int64{2}, out.AbortJobIDs, "the oversized event alone")
+	require.ElementsMatch(t, []int64{1, 3}, out.ImportingJobIDs, "the rest of the batch goes through")
+}
+
+func TestUploadSendsAllDiscardsTogether(t *testing.T) {
+	misfit := func(table string, jobID int64) testEvent {
+		e := tableEvent(table, jobID)
+		e.columns["COUNT"] = "string"
+		e.data["COUNT"] = "many"
+		return e
+	}
+	newWarehouse := func() *fakeWarehouse {
+		wh := newFakeWarehouse()
+		for _, table := range []string{"TRACKS", "PAGES"} {
+			wh.tables[table] = maps.Clone(trackColumns)
+			wh.tables[table]["COUNT"] = "int"
+		}
+		wh.tables["SCREENS"] = maps.Clone(trackColumns)
+		return wh
+	}
+
+	t.Run("every table's discards go in one send, before any rows", func(t *testing.T) {
+		api := newFakeHP()
+		m := newTestManagerV2(t, api, newWarehouse(), stats.NOP, nil)
+		file, jobIDs := writeBatch(t, misfit("TRACKS", 1), misfit("PAGES", 2), tableEvent("SCREENS", 3))
+		out := upload(m, file, jobIDs)
+		require.ElementsMatch(t, jobIDs, out.ImportingJobIDs, out.FailedReason)
+		discards := api.appendsOf("RUDDER_DISCARDS")
+		require.Len(t, discards, 1, "one append for both tables' discards")
+		require.True(t, strings.HasPrefix(api.order[0], "RUDDER_DISCARDS"), "discards are appended before any rows: %v", api.order)
+		require.Len(t, discards[0].rows, 2)
+		_, infos := importIDOf(t, out)
+		require.Equal(t, "RUDDER_DISCARDS", infos[len(infos)-1].Table, "one discards import")
+		require.Equal(t, 2, infos[len(infos)-1].Count)
+	})
+
+	t.Run("if the discards can't be sent, only the tables with discards fail", func(t *testing.T) {
+		api := newFakeHP()
+		api.appendErr = func(ref restapi.ChannelRef, _ int) error {
+			if strings.HasPrefix(ref.Pipe, "RUDDER_DISCARDS") {
+				return errors.New("append refused")
+			}
+			return nil
+		}
+		m := newTestManagerV2(t, api, newWarehouse(), stats.NOP, nil)
+		file, jobIDs := writeBatch(t, misfit("TRACKS", 1), misfit("PAGES", 2), tableEvent("SCREENS", 3))
+		out := upload(m, file, jobIDs)
+		require.ElementsMatch(t, []int64{1, 2}, out.FailedJobIDs)
+		require.Equal(t, []int64{3}, out.ImportingJobIDs, "SCREENS had no discards")
+		require.Empty(t, api.appendsOf("TRACKS"), "no rows sent for tables whose discards failed")
+	})
+}
+
+// Upload: memory, compression and chunking of a table's rows.
+
+// bodyTrackingAPI accepts every append, and keeps a weak pointer to each body: none to the body itself.
+type bodyTrackingAPI struct {
+	discardingAPI
+	mu     sync.Mutex
+	bodies []weak.Pointer[byte]
+}
+
+func (a *bodyTrackingAPI) AppendRows(ctx context.Context, ref restapi.ChannelRef, req restapi.AppendRowsRequest) (*restapi.AppendRowsResponse, error) {
+	a.mu.Lock()
+	a.bodies = append(a.bodies, weak.Make(&req.Body[0]))
+	a.mu.Unlock()
+	return a.discardingAPI.AppendRows(ctx, ref, req)
+}
+
+// requireCollected fails unless nothing references the values anymore, within a few seconds. Pooled buffers survive one
+// GC, in the pool's victim cache, so the GC runs twice per check; checks are repeated rather than relying on a single
+// collection to clear everything. beforeGC runs before each check, e.g. to drop references held outside the code
+// under test.
+func requireCollected[T any](t *testing.T, pointers []weak.Pointer[T], beforeGC func(), msg string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		beforeGC()
+		runtime.GC()
+		runtime.GC()
+		for _, p := range pointers {
+			if p.Value() != nil {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 10*time.Millisecond, msg)
+}
+
+// cycleEncoders compresses other rows on every slot of the shared zstd encoder. Each slot keeps a reference to the
+// last body it compressed into (klauspost/compress's blockEnc.wr.out) until it compresses the next: at most one body
+// per slot, GOMAXPROCS of them, which nothing of the manager holds. Should encoders stop being shared, this is no
+// longer needed, and harmless.
+func cycleEncoders() {
+	rows := make([][]byte, 50)
+	for i := range rows {
+		rows[i] = []byte(`{"ID":"cycle","EVENT":"clicked","CONTEXT":{"ip":"1.2.3.4"}}`)
+	}
+	for range 4 * runtime.GOMAXPROCS(0) {
+		_, _ = restapi.NewChunker(1 << 20).Chunk(rows)
+	}
+}
+
+func TestManagerV2_Upload_releasesMemory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("depends on the garbage collector")
+	}
+	t.Run("the request bodies aren't retained once Upload returns", func(t *testing.T) {
+		api := &bodyTrackingAPI{}
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, withMaxChunkRawBytes(4<<10))
+		var events []testEvent
+		for i := range 500 {
+			events = append(events, track(int64(i+1)))
+		}
+		file, jobIDs := writeBatch(t, events...)
+		out := upload(m, file, jobIDs)
+		require.Len(t, out.ImportingJobIDs, len(jobIDs))
+		require.Greater(t, len(api.bodies), 1, "the table is sent in several chunks")
+		requireCollected(t, api.bodies, cycleEncoders, "a request body is still referenced, e.g. by the manager's state")
+		require.Contains(t, m.state.channels, "TRACKS", "the state is still alive")
+	})
+
+	t.Run("the events aren't retained once their table is sent", func(t *testing.T) {
+		m := newChunkTestManager(t, &discardingAPI{}, 4<<10)
+		events := realisticTableEvents(500, 1, 1)
+		pointers := make([]weak.Pointer[event], len(events))
+		for i, e := range events {
+			pointers[i] = weak.Make(e)
+		}
+		res, info := sendTableRows(m, newTestChannel(), events)
+		require.Len(t, res.importingJobs, len(pointers))
+		require.Nil(t, info.events)
+		requireCollected(t, pointers, func() {}, "an event is still referenced once its rows were sent")
+		runtime.KeepAlive(info)
+		runtime.KeepAlive(res)
+	})
+}
+
+// TestManagerV2_newChunker_compressionLevel checks that SnowpipeStreaming.HP.compressionLevel picks the level chunks are
+// compressed at, and that a value that names no level falls back to the default one.
+func TestManagerV2_newChunker_compressionLevel(t *testing.T) {
+	rows := make([][]byte, 200)
+	for i := range rows {
+		rows[i] = []byte(`{"ID":"id-` + strconv.Itoa(i) + `","EVENT":"clicked","CONTEXT":{"ip":"1.2.3.4","library":"rudder"}}`)
+	}
+	bodyAt := func(t *testing.T, c *restapi.Chunker) []byte {
+		t.Helper()
+		chunks, oversized := c.Chunk(rows)
+		require.Empty(t, oversized)
+		require.Len(t, chunks, 1)
+		return chunks[0].Body
+	}
+	reference := func(t *testing.T, level zstd.EncoderLevel) []byte {
+		t.Helper()
+		return bodyAt(t, restapi.NewChunker(16<<20, restapi.WithCompressionLevel(level)))
+	}
+	for _, tc := range []struct {
+		name, value string
+		want        zstd.EncoderLevel
+	}{
+		{name: "unset", value: "", want: restapi.DefaultCompressionLevel},
+		{name: "fastest", value: "fastest", want: zstd.SpeedFastest},
+		{name: "default", value: "default", want: zstd.SpeedDefault},
+		{name: "better", value: "better", want: zstd.SpeedBetterCompression},
+		{name: "best", value: "best", want: zstd.SpeedBestCompression},
+		{name: "invalid falls back to the default", value: "ultra", want: restapi.DefaultCompressionLevel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := config.New()
+			if tc.value != "" {
+				conf.Set("SnowpipeStreaming.HP.compressionLevel", tc.value)
+			}
+			m := newTestManagerV2(t, newFakeHP(), newFakeWarehouse(), stats.NOP, conf)
+			require.Equal(t, reference(t, tc.want), bodyAt(t, m.newChunker(0)))
+		})
+	}
+	require.NotEqual(t, reference(t, zstd.SpeedFastest), reference(t, zstd.SpeedBestCompression), "the levels are told apart")
+
+	t.Run("an invalid level is warned about once per value, not once per table", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("SnowpipeStreaming.HP.compressionLevel", "ultra")
+		m := newTestManagerV2(t, newFakeHP(), newFakeWarehouse(), stats.NOP, conf)
+		warnings := &warnCounter{Logger: logger.NOP}
+		m.logger = warnings
+		for range 3 {
+			m.newChunker(0)
+		}
+		require.EqualValues(t, 1, warnings.n.Load())
+		conf.Set("SnowpipeStreaming.HP.compressionLevel", "fastest")
+		m.newChunker(0)
+		conf.Set("SnowpipeStreaming.HP.compressionLevel", "turbo")
+		m.newChunker(0)
+		m.newChunker(0)
+		require.EqualValues(t, 2, warnings.n.Load(), "a new invalid value is warned about")
+	})
+}
+
+// TestAppendRows_chunkRatio checks that a channel keeps the compression ratio of the rows sent on it, for the next
+// upload's chunks to be cut from it, and that a reopened channel takes it over.
+func TestAppendRows_chunkRatio(t *testing.T) {
+	m := newChunkTestManager(t, &discardingAPI{}, 0)
+	ch := newTestChannel()
+	sendTableRows(m, ch, realisticTableEvents(2000, 5, 1))
+	require.InDelta(t, 0.15, ch.chunkRatio, 0.05, "about what realistic rows compress to")
+
+	reopened, err := m.tableChannel(context.Background(), newFakeWarehouse(), &destConfig{Database: "OTHER", Namespace: "NS"}, "TRACKS", nil, ch)
+	require.NoError(t, err)
+	require.NotSame(t, ch, reopened)
+	require.Equal(t, ch.chunkRatio, reopened.chunkRatio)
+}
+
+var updateGolden = flag.Bool("update-golden", false, "rewrite testdata/hp_appends_golden.json from the current implementation")
+
+// realisticTableEvents returns n track-like events of about 1 KB with varied fields, as prepareEvents leaves them:
+// strings, numbers, booleans, nulls, native JSON for json columns and raw JSON for JSON strings in json columns.
+// Job IDs start at firstJobID and increase by one.
+func realisticTableEvents(n int, seed uint64, firstJobID int64) []*event {
+	r := mrand.New(mrand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+	names := []string{"Product Viewed", "Product Added", "Checkout Started", "Order Completed", "Signed Up", "Page Viewed", "Search Performed", "Cart Viewed", "Coupon Applied", "Product Removed", "Payment Info Entered", "Promotion Clicked"}
+	agents := []string{
+		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.0.0",
+		"Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+		"Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.71 Mobile Safari/537.36",
+		"Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0",
+	}
+	paths := []string{"products", "collections/summer", "cart", "checkout", "search", "account/orders", "blog/how-to-choose", "deals"}
+	sources := []string{"google", "newsletter", "facebook", "direct", "bing", "partner"}
+	plans := []string{"free", "pro", "team", "enterprise"}
+	locales := []string{"en-US", "en-GB", "de-DE", "fr-FR", "es-ES", "pt-BR", "ja-JP"}
+	base := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
+	hexOf := func(n int) string {
+		b := make([]byte, n/2)
+		for i := range b {
+			b[i] = byte(r.Uint32())
+		}
+		return hex.EncodeToString(b)
+	}
+	uuid := func() string {
+		h := hexOf(32)
+		return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+	}
+	events := make([]*event, n)
+	for i := range events {
+		ts := base.Add(time.Duration(i) * 37 * time.Millisecond)
+		userID := "user-" + strconv.Itoa(r.IntN(n/4+1))
+		data := map[string]any{
+			"ID":                      uuid(),
+			"ANONYMOUS_ID":            uuid(),
+			"USER_ID":                 userID,
+			"EVENT":                   names[r.IntN(len(names))],
+			"EVENT_TEXT":              names[r.IntN(len(names))],
+			"TIMESTAMP":               ts.Format(time.RFC3339Nano),
+			"ORIGINAL_TIMESTAMP":      ts.Add(-time.Duration(r.IntN(2000)) * time.Millisecond).Format(time.RFC3339Nano),
+			"SENT_AT":                 ts.Add(-time.Duration(r.IntN(500)) * time.Millisecond).Format(time.RFC3339Nano),
+			"RECEIVED_AT":             ts.Add(time.Duration(r.IntN(900)) * time.Millisecond).Format(time.RFC3339Nano),
+			"UUID_TS":                 ts.Add(2 * time.Second).Format(time.RFC3339Nano),
+			"CONTEXT_IP":              fmt.Sprintf("%d.%d.%d.%d", r.IntN(223)+1, r.IntN(256), r.IntN(256), r.IntN(256)),
+			"CONTEXT_USER_AGENT":      agents[r.IntN(len(agents))],
+			"CONTEXT_LOCALE":          locales[r.IntN(len(locales))],
+			"CONTEXT_LIBRARY_NAME":    "RudderLabs JavaScript SDK",
+			"CONTEXT_LIBRARY_VERSION": "3.7." + strconv.Itoa(r.IntN(20)),
+			"CONTEXT_PAGE_URL":        "https://www.example.com/" + paths[r.IntN(len(paths))] + "?utm_source=" + sources[r.IntN(len(sources))] + "&ref=" + hexOf(12),
+			"CONTEXT_PAGE_TITLE":      "Example Store - " + names[r.IntN(len(names))],
+			"CONTEXT_PAGE_REFERRER":   "https://www." + sources[r.IntN(len(sources))] + ".com/",
+			"CONTEXT_SESSION_ID":      float64(1730620800000 + r.IntN(1_000_000)),
+			"CONTEXT_TRAITS": map[string]any{
+				"email": userID + "@example.com",
+				"plan":  plans[r.IntN(len(plans))],
+				"age":   float64(18 + r.IntN(60)),
+			},
+			"PROPERTIES":  json.RawMessage(fmt.Sprintf(`{"sku":"SKU-%s","price":%.2f,"currency":"USD","quantity":%d,"category":%q}`, hexOf(8), r.Float64()*200, 1+r.IntN(5), paths[r.IntN(len(paths))])),
+			"REVENUE":     math.Round(r.Float64()*20000) / 100,
+			"QUANTITY":    float64(1 + r.IntN(9)),
+			"IS_MOBILE":   r.IntN(2) == 0,
+			"CHANNEL":     "web",
+			"COUPON":      nil,
+			"CONTEXT_CTX": `{"campaign":{"name":"` + sources[r.IntN(len(sources))] + `-q4","medium":"cpc"}}`,
+		}
+		if r.IntN(3) == 0 {
+			data["COUPON"] = "SAVE" + strconv.Itoa(5*(1+r.IntN(6)))
+		}
+		events[i] = newTestDataEvent(firstJobID+int64(i), data)
+	}
+	return events
+}
+
+// incompressibleTableEvents returns n events whose payload is size random base64 characters: zstd shrinks them by about
+// a quarter only, so a full chunk of them compresses above the 4 MB request limit.
+func incompressibleTableEvents(n, size int, seed uint64, firstJobID int64) []*event {
+	r := mrand.New(mrand.NewPCG(seed, ^seed))
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	events := make([]*event, n)
+	for i := range events {
+		b := make([]byte, size)
+		for j := range b {
+			b[j] = alphabet[r.IntN(len(alphabet))]
+		}
+		events[i] = newTestDataEvent(firstJobID+int64(i), map[string]any{"ID": "id-" + strconv.Itoa(i), "PAYLOAD": string(b)})
+	}
+	return events
+}
+
+func newTestDataEvent(jobID int64, data map[string]any) *event {
+	e := &event{}
+	e.Metadata.JobID = jobID
+	e.Message.Metadata.Table = "TRACKS"
+	e.Message.Data = data
+	return e
+}
+
+// recordedAppend is an append as Snowflake receives it: its offsets, and its rows after decompression.
+type recordedAppend struct {
+	Start, End string
+	Rows       [][]byte // without their newline
+}
+
+// recordingAPI records the appends it accepts. The failAt-th append fails; the channel reopened after it reports the
+// given committed offset, or fails to open when reopenErr is set.
+type recordingAPI struct {
+	t         testing.TB
+	mu        sync.Mutex
+	dec       *zstd.Decoder
+	appends   []recordedAppend
+	maxBody   int
+	failAt    int
+	calls     int
+	committed *string
+	reopenErr error
+}
+
+func newRecordingAPI(t testing.TB) *recordingAPI {
+	dec, err := zstd.NewReader(nil)
+	require.NoError(t, err)
+	t.Cleanup(dec.Close)
+	return &recordingAPI{t: t, dec: dec}
+}
+
+func (a *recordingAPI) OpenChannel(_ context.Context, ref restapi.ChannelRef) (*restapi.OpenChannelResponse, error) {
+	if a.reopenErr != nil {
+		return nil, a.reopenErr
+	}
+	return &restapi.OpenChannelResponse{
+		NextContinuationToken: "reopened",
+		ChannelStatus:         restapi.ChannelStatus{ChannelName: ref.Channel, ChannelStatusCode: restapi.ChannelStatusSuccess, LastCommittedOffsetToken: a.committed},
+	}, nil
+}
+
+func (a *recordingAPI) AppendRows(_ context.Context, _ restapi.ChannelRef, req restapi.AppendRowsRequest) (*restapi.AppendRowsResponse, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls++
+	if a.calls == a.failAt {
+		return nil, errors.New("append failed")
+	}
+	a.maxBody = max(a.maxBody, len(req.Body))
+	raw, err := a.dec.DecodeAll(req.Body, nil)
+	if err != nil {
+		return nil, err
+	}
+	rows := bytes.Split(raw, []byte("\n"))
+	require.Empty(a.t, rows[len(rows)-1], "every row ends with a newline")
+	a.appends = append(a.appends, recordedAppend{Start: req.StartOffsetToken, End: req.EndOffsetToken, Rows: rows[:len(rows)-1]})
+	return &restapi.AppendRowsResponse{NextContinuationToken: "t" + strconv.Itoa(a.calls)}, nil
+}
+
+func (*recordingAPI) BulkChannelStatus(context.Context, restapi.PipeRef, []string) (map[string]restapi.ChannelStatus, error) {
+	return map[string]restapi.ChannelStatus{}, nil
+}
+
+// goldenOutcome is what Snowflake receives for one table, whatever the chunks the rows were sent in, and what the
+// upload reports for its jobs. Job IDs are listed as ranges, e.g. "1-99,101".
+type goldenOutcome struct {
+	RowsSent          int    `json:"rowsSent"`
+	RowsSHA256        string `json:"rowsSha256"` // of every row sent, in order, each followed by a newline
+	SentJobIDs        string `json:"sentJobIds"` // of every row sent, in order
+	FirstRow          string `json:"firstRow"`   // the first row sent, in full
+	Importing         string `json:"importing"`
+	Failed            string `json:"failed"`
+	FailedReason      string `json:"failedReason"`
+	Aborted           string `json:"aborted"`
+	AbortReason       string `json:"abortReason"`
+	ImportOffset      string `json:"importOffset,omitempty"`
+	ImportFirstOffset string `json:"importFirstOffset,omitempty"`
+	ImportCount       int    `json:"importCount,omitempty"`
+	Unconfirmed       string `json:"unconfirmed,omitempty"`
+	Reopened          bool   `json:"reopened"`
+}
+
+// jobRanges lists job IDs as ranges of consecutive IDs, in their order.
+func jobRanges(ids []int64) string {
+	var b strings.Builder
+	for i := 0; i < len(ids); {
+		j := i
+		for j+1 < len(ids) && ids[j+1] == ids[j]+1 {
+			j++
+		}
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(ids[i], 10))
+		if j > i {
+			b.WriteString("-" + strconv.FormatInt(ids[j], 10))
+		}
+		i = j + 1
+	}
+	return b.String()
+}
+
+type chunkScenario struct {
+	name        string
+	maxChunkRaw int
+	events      func() []*event
+	failAt      int // the append that fails, from 1; 0 for none
+	committed   func(appends []recordedAppend) *string
+	reopenErr   error
+}
+
+func chunkScenarios() []chunkScenario {
+	withUnmarshalable := func() []*event {
+		events := realisticTableEvents(3000, 7, 1000)
+		for _, i := range []int{0, 17, 1500, 2999} {
+			events[i].Message.Data["REVENUE"] = math.NaN() // can't be encoded
+		}
+		return events
+	}
+	withOversized := func() []*event {
+		events := realisticTableEvents(400, 11, 5000)
+		big := incompressibleTableEvents(2, 6_000_000, 13, 0) // over 4 MB even compressed
+		events[150].Message.Data["PAYLOAD"] = big[0].Message.Data["PAYLOAD"]
+		events[390].Message.Data["PAYLOAD"] = big[1].Message.Data["PAYLOAD"]
+		return events
+	}
+	committedEndOf := func(i int) func([]recordedAppend) *string {
+		return func(appends []recordedAppend) *string { return &appends[i].End }
+	}
+	return []chunkScenario{
+		{name: "realistic, several chunks", maxChunkRaw: 1 << 20, events: func() []*event { return realisticTableEvents(20_000, 1, 1) }},
+		{name: "realistic, default chunk size", maxChunkRaw: 0, events: func() []*event { return realisticTableEvents(20_000, 2, 1) }},
+		{name: "unmarshalable events are aborted", maxChunkRaw: 256 << 10, events: withUnmarshalable},
+		{name: "unmarshalable events are aborted after a failed append", maxChunkRaw: 256 << 10, events: withUnmarshalable, failAt: 2},
+		{name: "oversized events are aborted", maxChunkRaw: 64 << 10, events: withOversized},
+		{name: "oversized events after a failed append are still aborted", maxChunkRaw: 64 << 10, events: withOversized, failAt: 3},
+		{
+			name: "failed append, chunks before it landed", maxChunkRaw: 128 << 10,
+			events: func() []*event { return realisticTableEvents(2000, 3, 100) }, failAt: 4, committed: committedEndOf(1),
+		},
+		{
+			name: "failed append, nothing landed", maxChunkRaw: 128 << 10,
+			events: func() []*event { return realisticTableEvents(2000, 3, 100) }, failAt: 4,
+		},
+		{
+			name: "failed append, channel can't be reopened", maxChunkRaw: 128 << 10,
+			events: func() []*event { return realisticTableEvents(2000, 3, 100) }, failAt: 4, reopenErr: errors.New("reopen failed"),
+		},
+		{
+			name: "failed first append", maxChunkRaw: 128 << 10,
+			events: func() []*event { return realisticTableEvents(500, 4, 100) }, failAt: 1,
+		},
+		{name: "incompressible rows, chunks split to fit", maxChunkRaw: 0, events: func() []*event { return incompressibleTableEvents(12_000, 1000, 5, 1) }},
+	}
+}
+
+// sendTable sends a copy of one table's events on a fresh channel, as Upload does once the table is prepared.
+func sendTable(t testing.TB, m *ManagerV2, events []*event) sentRows {
+	t.Helper()
+	res, _ := sendTableRows(m, newTestChannel(), slices.Clone(events))
+	return res
+}
+
+// newTestChannel returns an open channel of the TRACKS table that nothing was committed on.
+func newTestChannel() *hpChannel {
+	return &hpChannel{ref: restapi.ChannelRef{PipeRef: restapi.DefaultPipe("DB", "NS", "TRACKS"), Channel: "c"}, continuationToken: "t0"}
+}
+
+// sendTableRows does the TRACKS table's share of Upload once it is prepared: duplicate detection and sending its rows
+// on ch. It takes the events over and releases each as it is sent, as Upload does, and returns the table with the
+// outcome.
+func sendTableRows(m *ManagerV2, ch *hpChannel, events []*event) (sentRows, *uploadInfo) {
+	info := &uploadInfo{tableName: "TRACKS", events: events, jobIDs: jobIDsOf(events)}
+	return m.sendRows(context.Background(), []*preparedTable{{info: info, ch: ch, log: m.tableLogger(info)}})[0], info
+}
+
+// newChunkTestManager returns a manager that sends to api, compressing at most maxChunkRaw bytes per chunk attempt, or
+// the configured default if maxChunkRaw is 0. Its client is api already, for tables to be sent without an upload.
+func newChunkTestManager(t testing.TB, api hpAPI, maxChunkRaw int) *ManagerV2 {
+	var opts []hpOpt
+	if maxChunkRaw > 0 {
+		opts = append(opts, withMaxChunkRawBytes(maxChunkRaw))
+	}
+	m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, opts...)
+	m.api = api
+	return m
+}
+
+func runChunkScenario(t *testing.T, sc chunkScenario) goldenOutcome {
+	t.Helper()
+	// A first pass with no failure tells which offsets the scenario's reopened channel reports.
+	var committed *string
+	if sc.committed != nil {
+		probe := newRecordingAPI(t)
+		sendTable(t, newChunkTestManager(t, probe, sc.maxChunkRaw), sc.events())
+		committed = sc.committed(probe.appends)
+	}
+	api := newRecordingAPI(t)
+	api.failAt, api.committed, api.reopenErr = sc.failAt, committed, sc.reopenErr
+	sent := sendTable(t, newChunkTestManager(t, api, sc.maxChunkRaw), sc.events())
+
+	// The chunks' invariants, whatever their boundaries: no body above the request limit, nothing appended after a
+	// failed append, and the rows in job ID order, each chunk's offsets being the job IDs of its first and last row.
+	// Each row is, byte for byte, what jsonrs.Marshal returns for its event.
+	require.LessOrEqual(t, api.maxBody, 4_000_000, "no request body above Snowflake's limit")
+	if sc.failAt > 0 {
+		require.Equal(t, sc.failAt, api.calls, "nothing is appended after a failed append")
+	}
+	aborted := make(map[int64]bool, len(sent.abortedJobs))
+	for _, id := range sent.abortedJobs {
+		aborted[id] = true
+	}
+	var toSend []*event // the events whose rows are sent, in order, unless an append fails
+	for _, e := range sc.events() {
+		if !aborted[e.Metadata.JobID] {
+			toSend = append(toSend, e)
+		}
+	}
+	var (
+		sentIDs []int64
+		rows    = sha256.New()
+	)
+	for i, a := range api.appends {
+		require.NotEmpty(t, a.Rows)
+		require.LessOrEqual(t, len(sentIDs)+len(a.Rows), len(toSend), "append %d holds rows that aren't to be sent", i)
+		chunkEvents := toSend[len(sentIDs) : len(sentIDs)+len(a.Rows)]
+		require.Equal(t, strconv.FormatInt(chunkEvents[0].Metadata.JobID, 10), a.Start, "append %d starts at its first row's job ID", i)
+		require.Equal(t, strconv.FormatInt(chunkEvents[len(chunkEvents)-1].Metadata.JobID, 10), a.End, "append %d ends at its last row's job ID", i)
+		for j, e := range chunkEvents {
+			want, err := jsonrs.Marshal(e.Message.Data)
+			require.NoError(t, err)
+			require.Equal(t, string(want), string(a.Rows[j]), "row of job %d", e.Metadata.JobID)
+			rows.Write(a.Rows[j])
+			rows.Write([]byte("\n"))
+			sentIDs = append(sentIDs, e.Metadata.JobID)
+		}
+	}
+	if sc.failAt == 0 {
+		require.Len(t, sentIDs, len(toSend), "every row is sent")
+	}
+
+	out := goldenOutcome{
+		RowsSent: len(sentIDs), RowsSHA256: hex.EncodeToString(rows.Sum(nil)), SentJobIDs: jobRanges(sentIDs),
+		Importing: jobRanges(sent.importingJobs), Failed: jobRanges(sent.failedJobs), FailedReason: sent.failedReason,
+		Aborted: jobRanges(sent.abortedJobs), AbortReason: sent.abortReason, Reopened: sent.reopened != nil,
+	}
+	if len(api.appends) > 0 {
+		out.FirstRow = string(api.appends[0].Rows[0])
+	}
+	if sent.imported != nil {
+		out.ImportOffset, out.ImportFirstOffset, out.ImportCount = sent.imported.Offset, sent.imported.FirstOffset, sent.imported.Count
+		out.Unconfirmed = sent.imported.UnconfirmedOffset
+	}
+	return out
+}
+
+// TestSendRowsMatchesGolden pins what Snowflake receives for a table, and what the upload reports for its jobs, to the
+// output of the implementation that marshalled and chunked every row of a table before its first append: the rows,
+// their bytes and order, their job IDs, and the jobs' outcomes. Chunk boundaries aren't pinned, as chunks are cut by
+// the compression ratio measured on the rows; their invariants are checked instead (see runChunkScenario). Where an
+// append fails, which jobs stay importing depends on the boundaries, which the small chunk sizes of those scenarios fix.
+func TestSendRowsMatchesGolden(t *testing.T) {
+	path := filepath.Join("testdata", "hp_appends_golden.json")
+	got := map[string]goldenOutcome{}
+	for _, sc := range chunkScenarios() {
+		got[sc.name] = runChunkScenario(t, sc)
+	}
+	if *updateGolden {
+		b, err := jsonrs.MarshalIndent(got, "", "  ") // indented, so that a change shows in a diff
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, append(b, '\n'), 0o600))
+		return
+	}
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var want map[string]goldenOutcome
+	require.NoError(t, jsonrs.Unmarshal(b, &want))
+
+	for _, sc := range chunkScenarios() {
+		t.Run(sc.name, func(t *testing.T) {
+			w, ok := want[sc.name]
+			require.True(t, ok, "golden output for the scenario")
+			require.Equal(t, w, got[sc.name])
+		})
+	}
+}
+
+func TestDuplicateIDs(t *testing.T) {
+	withID := func(id any) *event { return newTestDataEvent(1, map[string]any{"ID": id}) }
+	noID := newTestDataEvent(2, map[string]any{"EVENT": "e"})
+
+	t.Run("counts as the classic path does", func(t *testing.T) {
+		events := []*event{
+			withID("a"), withID("b"), withID("a"), withID("a"), noID, noID,
+			withID(1.0), withID(1.0), withID("1"), withID(true), withID(true), withID(false), withID(nil), withID(nil),
+		}
+		require.Equal(t, 5, checkForDuplicateIDsInBatch(events))
+		require.Equal(t, 5, duplicateIDs(events))
+	})
+	t.Run("JSON ids, which the classic path can't compare, are compared by their text or skipped", func(t *testing.T) {
+		events := []*event{
+			withID(json.RawMessage(`{"k":1}`)), withID(json.RawMessage(`{"k":1}`)), withID(`{"k":1}`),
+			withID(map[string]any{"k": 1.0}), withID(map[string]any{"k": 1.0}), withID([]any{1.0}),
+		}
+		require.Equal(t, 1, duplicateIDs(events))
+	})
+	t.Run("no events", func(t *testing.T) {
+		require.Zero(t, duplicateIDs(nil))
+	})
+}
+
+// Upload benchmarks.
+
+// BenchmarkReadEvents measures reading a batch file of 50,000 events of about 1 KB, as the high-performance path does.
+func BenchmarkReadEvents(b *testing.B) {
+	events := realisticTableEvents(50_000, 1, 1)
+	path, _ := writeBatch(b, lo.Map(events, func(e *event, _ int) testEvent {
+		return testEvent{table: e.Message.Metadata.Table, jobID: e.Metadata.JobID, columns: map[string]string{"ID": "string"}, data: e.Message.Data}
+	})...)
+	m := newChunkTestManager(b, &discardingAPI{}, 0)
+	b.ReportAllocs()
+	for b.Loop() {
+		read, err := m.base.readEvents(path, len(events), wholeFileLines, false) // as Upload reads its batch
+		if err != nil || len(read) != len(events) {
+			b.Fatal(err, len(read))
+		}
+	}
+}
+
+// discardingAPI accepts every append and keeps nothing, so that only the sender's work is measured.
+type discardingAPI struct {
+	appends, bodyBytes atomic.Int64
+}
+
+func (*discardingAPI) OpenChannel(_ context.Context, ref restapi.ChannelRef) (*restapi.OpenChannelResponse, error) {
+	return &restapi.OpenChannelResponse{NextContinuationToken: "t", ChannelStatus: restapi.ChannelStatus{ChannelName: ref.Channel, ChannelStatusCode: restapi.ChannelStatusSuccess}}, nil
+}
+
+func (a *discardingAPI) AppendRows(_ context.Context, _ restapi.ChannelRef, req restapi.AppendRowsRequest) (*restapi.AppendRowsResponse, error) {
+	a.appends.Add(1)
+	a.bodyBytes.Add(int64(len(req.Body)))
+	return &restapi.AppendRowsResponse{NextContinuationToken: "t"}, nil
+}
+
+func (*discardingAPI) BulkChannelStatus(context.Context, restapi.PipeRef, []string) (map[string]restapi.ChannelStatus, error) {
+	return map[string]restapi.ChannelStatus{}, nil
+}
+
+type benchTable struct {
+	name   string
+	events func() []*event // a fresh copy of the table's events
+}
+
+func benchTables() []benchTable {
+	return []benchTable{
+		{name: "realistic_50k_rows", events: func() []*event { return realisticTableEvents(50_000, 1, 1) }},
+		{name: "incompressible_50k_rows", events: func() []*event { return incompressibleTableEvents(50_000, 1000, 2, 1) }},
+	}
+}
+
+// benchChannels are the states of a table's channel that a send starts from: opened for this upload, or kept from the
+// previous one, as in steady state.
+var benchChannels = []struct {
+	name string
+	warm bool
+}{{"new_channel", false}, {"warm_channel", true}}
+
+func benchChannel() *hpChannel {
+	ch := newTestChannel()
+	ch.committedOffset = "0"
+	return ch
+}
+
+// benchSendTable sends the table's events on ch: see [sendTableRows].
+func benchSendTable(m *ManagerV2, ch *hpChannel, events []*event) {
+	sendTableRows(m, ch, events)
+}
+
+// take returns *events and clears it, so that the caller no longer references the events it hands over.
+func take(events *[]*event) []*event {
+	e := *events
+	*events = nil
+	return e
+}
+
+// BenchmarkSendTable measures building, chunking, compressing and appending the rows of one large table, at the default
+// chunk size.
+func BenchmarkSendTable(b *testing.B) {
+	for _, tc := range benchTables() {
+		events := tc.events()
+		for _, chState := range benchChannels {
+			b.Run(tc.name+"/"+chState.name, func(b *testing.B) {
+				api := &discardingAPI{}
+				m := newChunkTestManager(b, api, 0) // the default SnowpipeStreaming.HP.maxChunkRawBytesInMB
+				ch := benchChannel()
+				if chState.warm {
+					benchSendTable(m, ch, slices.Clone(events))
+					api.appends.Store(0)
+					api.bodyBytes.Store(0)
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					if !chState.warm {
+						ch = benchChannel()
+					}
+					benchSendTable(m, ch, slices.Clone(events))
+				}
+				b.ReportMetric(float64(api.bodyBytes.Load())/float64(b.N)/(1<<20), "sent-MB/op")
+				b.ReportMetric(float64(api.appends.Load())/float64(b.N), "appends/op")
+			})
+		}
+	}
+}
+
+// BenchmarkSendTablePeakHeap measures how much the heap grows, at most, while one large table is sent: what a table
+// costs a pod on top of its decoded events. The method:
+//   - The GC runs at GOGC=10, so that the heap stays close to what is live, and a sampler reads the heap's objects every
+//     200µs, recording the most they grew above where they were when the send started.
+//   - One table is sent before measuring, so that what a first send leaves allocated for good, chiefly the shared zstd
+//     encoders' state, is part of the base rather than of the peak. BenchmarkEncoderRetained, in restapi, measures it.
+//   - Before each sample the table's events are generated afresh and the GC runs twice: sync.Pool keeps what was put
+//     in it across one GC, in its victim cache, so a single GC would leave the previous send's buffers in the base, to
+//     be reused for free. The pools are empty after two GCs, as they often are in production, so the buffers a send
+//     allocates are measured.
+//   - The send is handed the only reference to the events and releases each as it is sent, as Upload does: no copy of
+//     the fixture stays alive through the measured section, so the memory of the events sent can be reused.
+func BenchmarkSendTablePeakHeap(b *testing.B) {
+	for _, tc := range benchTables() {
+		for _, chState := range benchChannels {
+			b.Run(tc.name+"/"+chState.name, func(b *testing.B) {
+				m := newChunkTestManager(b, &discardingAPI{}, 0)
+				ch := benchChannel()
+				benchSendTable(m, ch, tc.events())
+				defer debug.SetGCPercent(debug.SetGCPercent(10))
+				var peak uint64
+				for b.Loop() {
+					b.StopTimer()
+					if !chState.warm {
+						ch = benchChannel()
+					}
+					events := tc.events()
+					runtime.GC()
+					runtime.GC()
+					sampler := startHeapSampler()
+					b.StartTimer()
+					benchSendTable(m, ch, take(&events))
+					b.StopTimer()
+					peak = max(peak, sampler.stop())
+					b.StartTimer()
+				}
+				b.ReportMetric(float64(peak)/(1<<20), "peak-heap-MB")
+			})
+		}
+	}
+}
+
+// heapSampler records the most the heap's objects grew above where they were when it started.
+type heapSampler struct {
+	done chan struct{}
+	wg   sync.WaitGroup
+	peak uint64
+}
+
+const heapObjectsMetric = "/memory/classes/heap/objects:bytes"
+
+func heapObjects() uint64 {
+	s := []metrics.Sample{{Name: heapObjectsMetric}}
+	metrics.Read(s)
+	return s[0].Value.Uint64()
+}
+
+func startHeapSampler() *heapSampler {
+	s := &heapSampler{done: make(chan struct{})}
+	base := heapObjects()
+	s.wg.Go(func() {
+		ticker := time.NewTicker(200 * time.Microsecond)
+		defer ticker.Stop()
+		for {
+			if v := heapObjects(); v > base {
+				s.peak = max(s.peak, v-base)
+			}
+			select {
+			case <-s.done:
+				return
+			case <-ticker.C:
+			}
+		}
+	})
+	return s
+}
+
+func (s *heapSampler) stop() uint64 {
+	close(s.done)
+	s.wg.Wait()
+	return s.peak
+}
+
+// BenchmarkZstdLevel compares the encoder levels on one full chunk (16 MB) of realistic rows: time, and the compressed
+// size as a ratio of the raw size.
+func BenchmarkZstdLevel(b *testing.B) {
+	var raw bytes.Buffer
+	for _, e := range realisticTableEvents(14_000, 9, 1) {
+		row, err := jsonrs.Marshal(e.Message.Data)
+		if err != nil {
+			b.Fatal(err)
+		}
+		raw.Write(row)
+		raw.WriteByte('\n')
+	}
+	for _, level := range []zstd.EncoderLevel{zstd.SpeedFastest, zstd.SpeedDefault, zstd.SpeedBetterCompression} {
+		b.Run(level.String(), func(b *testing.B) {
+			enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(level), zstd.WithEncoderConcurrency(1))
+			if err != nil {
+				b.Fatal(err)
+			}
+			var dst []byte
+			b.SetBytes(int64(raw.Len()))
+			b.ReportAllocs()
+			for b.Loop() {
+				dst = enc.EncodeAll(raw.Bytes(), dst[:0])
+			}
+			b.ReportMetric(float64(len(dst))/float64(raw.Len()), "ratio")
+		})
+	}
+}
+
+// Poll: resolving imports, and recovering failed ones.
+
 func TestResolveImport(t *testing.T) {
 	for _, tc := range []struct {
 		name                                              string
@@ -1509,81 +2771,200 @@ func TestResolveImport(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestNormaliseShowColumnsType(t *testing.T) {
-	for in, want := range map[string]string{
-		`{"type":"FIXED","precision":38,"scale":0,"nullable":true}`: "int",
-		`{"type":"FIXED","precision":38,"scale":2,"nullable":true}`: "float",
-		`{"type":"TEXT","length":16777216,"nullable":true}`:         "string",
-		`{"type":"REAL","nullable":true}`:                           "float",
-		`{"type":"BOOLEAN","nullable":true}`:                        "boolean",
-		`{"type":"VARIANT","nullable":true}`:                        "json",
-		`{"type":"OBJECT","nullable":true}`:                         "json",
-		`{"type":"ARRAY","nullable":true}`:                          "json",
-		`{"type":"TIMESTAMP_TZ","precision":0,"scale":9}`:           "datetime",
-		`{"type":"TIMESTAMP_NTZ","precision":0,"scale":9}`:          "datetime",
-		`{"type":"TIMESTAMP_LTZ","precision":0,"scale":9}`:          "datetime",
-		`{"type":"DATE","nullable":true}`:                           "datetime",
-		// The types the Iceberg table manager creates: number(10,0), number(19,0), double precision, unbounded
-		// varchar (used for json too) and timestamp_ntz(6).
-		`{"type":"FIXED","precision":10,"scale":0,"nullable":true}`: "int",
-		`{"type":"FIXED","precision":19,"scale":0,"nullable":true}`: "int",
-		`{"type":"TEXT","length":134217728,"nullable":true}`:        "string",
-		`{"type":"TIMESTAMP_NTZ","precision":0,"scale":6}`:          "datetime",
-	} {
-		got, ok := normaliseShowColumnsType(in)
-		require.True(t, ok, in)
-		require.Equal(t, want, got, in)
-	}
-	_, ok := normaliseShowColumnsType(`{"type":"GEOGRAPHY"}`)
-	require.False(t, ok)
-	_, ok = normaliseShowColumnsType(`not json`)
-	require.False(t, ok)
+// reopenRecordingAPI wraps fakeHP to record the channels opened, and to hold each open until limit of them are in
+// flight at once, or until a timeout: opened one at a time, each open would wait for the timeout.
+type reopenRecordingAPI struct {
+	*fakeHP
+	limit   int
+	timeout time.Duration
+	// beforeOpen, if set, runs before each open, outside of the fake's lock.
+	beforeOpen func(ref restapi.ChannelRef)
+
+	mu          sync.Mutex
+	opens       map[string]int // by pipe
+	inFlight    int
+	maxInFlight int
+	full        chan struct{} // closed once limit opens are in flight
+	isFull      bool
 }
 
-func TestPrepareValuesHP(t *testing.T) {
-	schema := whutils.ModelTableSchema{"J": "json", "S": "string", "N": "int"}
-	var e event
-	e.Message.Data = map[string]any{
-		"J":  `{"a":[1,2]}`,
-		"S":  []any{"x"},
-		"N":  1,
-		"J2": "plain",
+func newReopenRecordingAPI(api *fakeHP, limit int) *reopenRecordingAPI {
+	return &reopenRecordingAPI{fakeHP: api, limit: limit, timeout: 5 * time.Second, opens: map[string]int{}, full: make(chan struct{})}
+}
+
+func (a *reopenRecordingAPI) OpenChannel(ctx context.Context, ref restapi.ChannelRef) (*restapi.OpenChannelResponse, error) {
+	a.mu.Lock()
+	a.opens[ref.Pipe]++
+	a.inFlight++
+	a.maxInFlight = max(a.maxInFlight, a.inFlight)
+	if a.inFlight == a.limit && !a.isFull {
+		a.isFull = true
+		close(a.full)
 	}
-	schema["J2"] = "json"
-	prepareValuesHP(&e, schema)
-	require.IsType(t, json.RawMessage{}, e.Message.Data["J"], "JSON strings in json columns are kept as raw JSON, not decoded")
-	require.JSONEq(t, `{"a":[1,2]}`, string(e.Message.Data["J"].(json.RawMessage)))
-	row, err := jsonrs.Marshal(e.Message.Data)
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.inFlight--
+		a.mu.Unlock()
+	}()
+
+	select {
+	case <-a.full:
+	case <-time.After(a.timeout):
+	}
+	if a.beforeOpen != nil {
+		a.beforeOpen(ref)
+	}
+	return a.fakeHP.OpenChannel(ctx, ref)
+}
+
+func TestManagerV2_recoverFailedImports(t *testing.T) {
+	const (
+		tables      = 12
+		concurrency = 4
+	)
+	api, wh := newFakeHP(), newFakeWarehouse()
+	conf := config.New()
+	conf.Set("SnowpipeStreaming.HP.pollConcurrency", concurrency)
+	var events []testEvent
+	for i := range tables {
+		events = append(events, tableEvent(fmt.Sprintf("T%02d", i), int64(i+1)))
+	}
+	file, jobIDs := writeBatch(t, events...)
+	importID, infos := importIDOf(t, upload(newTestManagerV2(t, api, wh, stats.NOP, conf), file, jobIDs))
+	require.Len(t, infos, tables)
+	// The same import listed twice: its channel is still reopened once.
+	var raw []map[string]any
+	require.NoError(t, jsonrs.Unmarshal([]byte(importID), &raw))
+	dup, err := jsonrs.Marshal(append(raw, raw[len(raw)-1]))
 	require.NoError(t, err)
-	require.JSONEq(t, `{"J":{"a":[1,2]},"S":"[\"x\"]","N":1,"J2":"plain"}`, string(row), "raw JSON is sent as a JSON value, not a string")
-	require.Equal(t, `["x"]`, e.Message.Data["S"])
-	require.Equal(t, 1, e.Message.Data["N"])
-	require.Equal(t, "plain", e.Message.Data["J2"], "scalar strings stay strings")
 
-	// Iceberg tables store json values in varchar columns, read back as string: objects and arrays are sent as JSON
-	// text, and are not discarded.
-	var iceberg event
-	iceberg.Message.Metadata.Columns = map[string]string{"P": "json", "A": "json"}
-	iceberg.Message.Data = map[string]any{
-		"P":           map[string]any{"k": "v"},
-		"A":           []any{1},
-		"ID":          "id-1",
-		"RECEIVED_AT": "2026-11-30T00:00:00Z",
+	// After a restart, with nothing committed, every import fails and its channel is reopened. Of the 12 tables:
+	// T00-T03 can't be reopened; T04-T07 commit just before their reopen; T08-T11 have nothing committed.
+	table := func(ref restapi.ChannelRef) string { return strings.TrimSuffix(ref.Pipe, "-STREAMING") }
+	group := func(name string) int {
+		var n int
+		_, _ = fmt.Sscanf(name, "T%02d", &n)
+		return n / 4
 	}
-	icebergSchema := whutils.ModelTableSchema{"P": "string", "A": "string", "ID": "string", "RECEIVED_AT": "datetime"}
-	m := &ManagerV2{logger: logger.NOP, now: time.Now}
-	discards := m.prepareEvents(&uploadInfo{tableName: "T", events: []*event{&iceberg}}, icebergSchema)
-	require.Empty(t, discards)
-	require.JSONEq(t, `{"k":"v"}`, iceberg.Message.Data["P"].(string))
-	require.Equal(t, `[1]`, iceberg.Message.Data["A"])
+	rec := newReopenRecordingAPI(api, concurrency)
+	rec.beforeOpen = func(ref restapi.ChannelRef) {
+		if group(table(ref)) == 1 {
+			api.commitTable(table(ref), 1)
+		}
+	}
+	api.openErr = func(ref restapi.ChannelRef) error {
+		if group(table(ref)) == 0 {
+			return errors.New("connection reset")
+		}
+		return nil
+	}
+	restarted := newTestManagerV2(t, rec, wh, stats.NOP, conf)
 
-	// The classic path is unchanged: slices are still marshalled by discard detection.
-	var classic event
-	classic.Message.Metadata.Columns = map[string]string{"J": "json"}
-	classic.Message.Data = map[string]any{"J": []any{1}}
-	getDiscardedRecordsFromEvent(logger.NOP, &classic, whutils.ModelTableSchema{"J": "json"}, "T", "")
-	require.Equal(t, "[1]", classic.Message.Data["J"])
+	res := poll(restarted, string(dup))
+	require.True(t, res.HasFailed)
+
+	t.Run("each channel is reopened once, several at a time", func(t *testing.T) {
+		require.Len(t, rec.opens, tables)
+		for pipe, n := range rec.opens {
+			require.Equal(t, 1, n, pipe)
+		}
+		require.Equal(t, concurrency, rec.maxInFlight, "up to pollConcurrency reopens at a time")
+	})
+
+	t.Run("each import is settled from its own channel's reopen", func(t *testing.T) {
+		var polled []*importInfo
+		require.NoError(t, jsonrs.Unmarshal([]byte(res.FailedJobParameters), &polled))
+		require.Len(t, polled, tables+1)
+		failed := lo.Filter(polled, func(info *importInfo, _ int) bool { return info.Failed })
+		failedTables := lo.Uniq(lo.Map(failed, func(info *importInfo, _ int) string { return info.Table }))
+		require.ElementsMatch(t, []string{"T00", "T01", "T02", "T03", "T08", "T09", "T10", "T11"}, failedTables,
+			"imports committed before their reopen succeed")
+		for _, info := range failed {
+			require.Nil(t, info.FailedJobIds, "%s: nothing of it committed", info.Table)
+		}
+	})
+
+	t.Run("channels reopened are kept; those that couldn't be are forgotten", func(t *testing.T) {
+		kept := lo.Keys(restarted.state.channels)
+		require.ElementsMatch(t, []string{"T04", "T05", "T06", "T07", "T08", "T09", "T10", "T11"}, kept)
+		for name, ch := range restarted.state.channels {
+			require.Equal(t, name+"-STREAMING", ch.ref.Pipe)
+		}
+	})
 }
+
+// TestManagerV2_recoverFailedImports_inheritsRejections checks that a channel reopened in parallel with others still
+// carries the rejections recorded on the channel it replaces, and aborts the import they belong to.
+func TestManagerV2_recoverFailedImports_inheritsRejections(t *testing.T) {
+	api, wh := newFakeHP(), newFakeWarehouse()
+	m := newTestManagerV2(t, api, wh, stats.NOP, nil)
+	file, jobIDs := writeBatch(t, tableEvent("A", 1), tableEvent("B", 2))
+	_, infos := importIDOf(t, upload(m, file, jobIDs))
+	require.Len(t, infos, 2)
+
+	// A's rows were rejected: recorded on its channel before the reopen. Both imports failed.
+	m.state.channels["A"].rejectedRows, m.state.channels["A"].lastRejectedOffset = 1, "1"
+	api.commit()
+	for _, info := range infos {
+		info.Failed = true
+	}
+	m.state.mu.Lock()
+	m.recoverFailedImports(context.Background(), "DB", infos)
+	m.state.mu.Unlock()
+
+	byTable := lo.KeyBy(infos, func(info *importInfo) string { return info.Table })
+	require.True(t, byTable["A"].Aborted, "committed, but with rejected rows")
+	require.False(t, byTable["B"].Failed, "committed before the reopen")
+	require.EqualValues(t, 1, m.state.channels["A"].rejectedRows, "the reopened channel inherits the rejections")
+}
+
+// TestManagerV2_Poll_staleBatchState checks that the polling state of a batch whose poll ended early never makes an
+// import of the next batch look settled.
+func TestManagerV2_Poll_staleBatchState(t *testing.T) {
+	setup := func(t *testing.T) *ManagerV2 {
+		t.Helper()
+		api, wh := newFakeHP(), newFakeWarehouse()
+		m := newTestManagerV2(t, api, wh, stats.NOP, nil)
+		file, jobIDs := writeBatch(t, tableEvent("A", 1), tableEvent("B", 2))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commitTable("A", 1)
+		require.True(t, poll(m, importID).InProgress, "A committed, B not yet")
+		require.Contains(t, m.state.polled, "A", "A is settled for this batch")
+		return m
+	}
+
+	t.Run("a poll that can't read the import ID forgets the batch's polling state", func(t *testing.T) {
+		m := setup(t)
+		res := poll(m, "not json")
+		require.True(t, res.Complete)
+		require.True(t, res.HasFailed)
+		require.Empty(t, m.state.polled)
+		require.True(t, m.state.pollingStartTime.IsZero())
+	})
+
+	t.Run("the next batch's import of the same table isn't taken as committed", func(t *testing.T) {
+		m := setup(t)
+		poll(m, "not json") // the batch ends there
+
+		file, jobIDs := writeBatch(t, tableEvent("A", 3))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		res := poll(m, importID)
+		require.True(t, res.InProgress, "A's new rows aren't committed yet")
+		require.False(t, res.Complete)
+	})
+
+	t.Run("an upload starts with no polling state, however the previous batch's polls ended", func(t *testing.T) {
+		m := setup(t)
+		file, jobIDs := writeBatch(t, tableEvent("A", 3))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		require.Empty(t, m.state.polled)
+		require.True(t, m.state.pollingStartTime.IsZero())
+		require.True(t, poll(m, importID).InProgress, "A's new rows aren't committed yet")
+	})
+}
+
+// Dispatcher.
 
 type recordingManager struct {
 	name  string
@@ -1591,6 +2972,7 @@ type recordingManager struct {
 }
 
 func (r recordingManager) Transform(*jobsdb.JobT) (string, error) { return "", nil }
+
 func (r recordingManager) Upload(context.Context, *common.AsyncDestinationStruct) common.AsyncUploadOutput {
 	*r.calls = append(*r.calls, r.name+".Upload")
 	return common.AsyncUploadOutput{}
@@ -1703,13 +3085,157 @@ func TestDispatcherNeedsAsyncWorker(t *testing.T) {
 	require.EqualValues(t, 1, warnings.n.Load(), "warned once, not on every upload")
 }
 
-// warnCounter counts the warnings logged.
-type warnCounter struct {
-	logger.Logger
-	n atomic.Int32
+// Schemas and the SQL session.
+
+func TestNamespaceSchemaRead(t *testing.T) {
+	// existing returns a warehouse that already has the batch's tables, as on a pod that restarts.
+	existing := func() *fakeWarehouse {
+		wh := newFakeWarehouse()
+		for _, table := range []string{"TRACKS", "PAGES", "SCREENS"} {
+			wh.tables[table] = maps.Clone(trackColumns)
+		}
+		return wh
+	}
+	batch := func(t *testing.T, first int64) (string, []int64) {
+		return writeBatch(t, tableEvent("TRACKS", first), tableEvent("PAGES", first+1), tableEvent("SCREENS", first+2))
+	}
+
+	t.Run("a cold pod reads the whole namespace once, and no table on its own", func(t *testing.T) {
+		wh := existing()
+		m := newTestManagerV2(t, newFakeHP(), wh, stats.NOP, nil)
+		file, jobIDs := batch(t, 1)
+		require.ElementsMatch(t, jobIDs, upload(m, file, jobIDs).ImportingJobIDs)
+		require.Equal(t, 1, wh.namespaceReads)
+		require.Zero(t, wh.columnReads, "every table came from the namespace read")
+	})
+
+	t.Run("SHOW COLUMNS at its row limit is replaced by reading the batch's tables, in parallel", func(t *testing.T) {
+		wh := existing()
+		wh.truncateNamespace = true
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		m := newTestManagerV2(t, newFakeHP(), wh, statsStore, nil)
+		file, jobIDs := batch(t, 1)
+		require.ElementsMatch(t, jobIDs, upload(m, file, jobIDs).ImportingJobIDs)
+		require.Equal(t, 4, wh.columnReads, "the batch's three tables and the discards table, each once")
+		require.EqualValues(t, 1, statsStore.Get("snowpipe_streaming_schema_cache_refresh", hpTestTags(stats.Tags{"trigger": "namespace_per_table"})).LastValue())
+
+		file, jobIDs = batch(t, 10)
+		upload(m, file, jobIDs)
+		require.Equal(t, 4, wh.columnReads, "cached until the TTL")
+		require.Equal(t, 1, wh.namespaceReads)
+	})
+
+	t.Run("if the namespace can't be read, tables are read one at a time and the batch is still sent", func(t *testing.T) {
+		wh := existing()
+		wh.namespaceErr = errors.New("connection reset")
+		m := newTestManagerV2(t, newFakeHP(), wh, stats.NOP, nil)
+		file, jobIDs := batch(t, 1)
+		require.ElementsMatch(t, jobIDs, upload(m, file, jobIDs).ImportingJobIDs)
+		require.Equal(t, 3, wh.columnReads)
+
+		file, jobIDs = batch(t, 10)
+		upload(m, file, jobIDs)
+		require.Equal(t, 1, wh.namespaceReads, "the namespace isn't read again before the TTL, even after a failure")
+	})
+
+	t.Run("the namespace is read again only once the TTL expires", func(t *testing.T) {
+		wh := existing()
+		now := time.Now()
+		m := newTestManagerV2(t, newFakeHP(), wh, stats.NOP, nil, withClock(func() time.Time { return now }))
+		file, jobIDs := batch(t, 1)
+		upload(m, file, jobIDs)
+
+		now = now.Add(11 * time.Hour)
+		file, jobIDs = batch(t, 10)
+		upload(m, file, jobIDs)
+		require.Equal(t, 1, wh.namespaceReads)
+
+		now = now.Add(2 * time.Hour)
+		file, jobIDs = batch(t, 20)
+		upload(m, file, jobIDs)
+		require.Equal(t, 2, wh.namespaceReads)
+		require.Zero(t, wh.columnReads)
+	})
+
+	t.Run("a table the namespace read didn't have is created and read on its own", func(t *testing.T) {
+		wh := existing()
+		m := newTestManagerV2(t, newFakeHP(), wh, stats.NOP, nil)
+		file, jobIDs := writeBatch(t, tableEvent("TRACKS", 1), tableEvent("SIGNUPS", 2))
+		require.ElementsMatch(t, jobIDs, upload(m, file, jobIDs).ImportingJobIDs)
+		require.Contains(t, wh.tables, "SIGNUPS")
+		require.Equal(t, 2, wh.columnReads, "SIGNUPS: not found, then read after creating it")
+	})
 }
 
-func (w *warnCounter) Warnn(string, ...logger.Field) { w.n.Add(1) }
+// showRows is a SHOW COLUMNS result.
+type showRows struct {
+	cols []string
+	rows [][]string
+	i    int
+}
+
+func (r *showRows) Columns() ([]string, error) { return r.cols, nil }
+
+func (r *showRows) Next() bool { r.i++; return r.i <= len(r.rows) }
+
+func (r *showRows) Err() error { return nil }
+
+func (r *showRows) Scan(dest ...any) error {
+	for i, v := range r.rows[r.i-1] {
+		*dest[i].(*sql.NullString) = sql.NullString{String: v, Valid: true}
+	}
+	return nil
+}
+
+func TestScanShowColumnsByTable(t *testing.T) {
+	rows := &showRows{
+		cols: []string{"table_name", "schema_name", "column_name", "data_type"},
+		rows: [][]string{
+			{"TRACKS", "S", "ID", `{"type":"TEXT","length":16777216}`},
+			{"TRACKS", "S", "N", `{"type":"FIXED","precision":38,"scale":0}`},
+			{"PAGES", "S", "URL", `{"type":"TEXT","length":16777216}`},
+		},
+	}
+	tables, count, err := scanShowColumnsByTable(rows)
+	require.NoError(t, err)
+	require.Equal(t, 3, count)
+	require.Equal(t, map[string]whutils.ModelTableSchema{
+		"TRACKS": {"ID": "string", "N": "int"},
+		"PAGES":  {"URL": "string"},
+	}, tables)
+}
+
+func TestNormaliseShowColumnsType(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"type":"FIXED","precision":38,"scale":0,"nullable":true}`: "int",
+		`{"type":"FIXED","precision":38,"scale":2,"nullable":true}`: "float",
+		`{"type":"TEXT","length":16777216,"nullable":true}`:         "string",
+		`{"type":"REAL","nullable":true}`:                           "float",
+		`{"type":"BOOLEAN","nullable":true}`:                        "boolean",
+		`{"type":"VARIANT","nullable":true}`:                        "json",
+		`{"type":"OBJECT","nullable":true}`:                         "json",
+		`{"type":"ARRAY","nullable":true}`:                          "json",
+		`{"type":"TIMESTAMP_TZ","precision":0,"scale":9}`:           "datetime",
+		`{"type":"TIMESTAMP_NTZ","precision":0,"scale":9}`:          "datetime",
+		`{"type":"TIMESTAMP_LTZ","precision":0,"scale":9}`:          "datetime",
+		`{"type":"DATE","nullable":true}`:                           "datetime",
+		// The types the Iceberg table manager creates: number(10,0), number(19,0), double precision, unbounded
+		// varchar (used for json too) and timestamp_ntz(6).
+		`{"type":"FIXED","precision":10,"scale":0,"nullable":true}`: "int",
+		`{"type":"FIXED","precision":19,"scale":0,"nullable":true}`: "int",
+		`{"type":"TEXT","length":134217728,"nullable":true}`:        "string",
+		`{"type":"TIMESTAMP_NTZ","precision":0,"scale":6}`:          "datetime",
+	} {
+		got, ok := normaliseShowColumnsType(in)
+		require.True(t, ok, in)
+		require.Equal(t, want, got, in)
+	}
+	_, ok := normaliseShowColumnsType(`{"type":"GEOGRAPHY"}`)
+	require.False(t, ok)
+	_, ok = normaliseShowColumnsType(`not json`)
+	require.False(t, ok)
+}
 
 // racingWarehouse simulates another pod adding the same columns: AddColumns fails, but the columns exist afterwards.
 type racingWarehouse struct {
@@ -1740,4 +3266,251 @@ func TestIsConnectionRejected(t *testing.T) {
 	}
 	require.False(t, isConnectionRejected(&gosnowflake.SnowflakeError{Number: 2003, SQLState: "42S02"}), "a missing table is not a rejected connection")
 	require.False(t, isConnectionRejected(errors.New("dial tcp: i/o timeout")), "network errors are retried")
+}
+
+// Values and discard rows.
+
+func TestPrepareValuesHP(t *testing.T) {
+	schema := whutils.ModelTableSchema{"J": "json", "S": "string", "N": "int"}
+	var e event
+	e.Message.Data = map[string]any{
+		"J":  `{"a":[1,2]}`,
+		"S":  []any{"x"},
+		"N":  1,
+		"J2": "plain",
+	}
+	schema["J2"] = "json"
+	prepareValuesHP(&e, schema)
+	require.IsType(t, json.RawMessage{}, e.Message.Data["J"], "JSON strings in json columns are kept as raw JSON, not decoded")
+	require.JSONEq(t, `{"a":[1,2]}`, string(e.Message.Data["J"].(json.RawMessage)))
+	row, err := jsonrs.Marshal(e.Message.Data)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"J":{"a":[1,2]},"S":"[\"x\"]","N":1,"J2":"plain"}`, string(row), "raw JSON is sent as a JSON value, not a string")
+	require.Equal(t, `["x"]`, e.Message.Data["S"])
+	require.Equal(t, 1, e.Message.Data["N"])
+	require.Equal(t, "plain", e.Message.Data["J2"], "scalar strings stay strings")
+
+	// Iceberg tables store json values in varchar columns, read back as string: objects and arrays are sent as JSON
+	// text, and are not discarded.
+	var iceberg event
+	iceberg.Message.Metadata.Columns = map[string]string{"P": "json", "A": "json"}
+	iceberg.Message.Data = map[string]any{
+		"P":           map[string]any{"k": "v"},
+		"A":           []any{1},
+		"ID":          "id-1",
+		"RECEIVED_AT": "2026-11-30T00:00:00Z",
+	}
+	icebergSchema := whutils.ModelTableSchema{"P": "string", "A": "string", "ID": "string", "RECEIVED_AT": "datetime"}
+	m := &ManagerV2{logger: logger.NOP, now: time.Now}
+	discards := m.prepareEvents(&uploadInfo{tableName: "T", events: []*event{&iceberg}}, icebergSchema)
+	require.Empty(t, discards)
+	require.JSONEq(t, `{"k":"v"}`, iceberg.Message.Data["P"].(string))
+	require.Equal(t, `[1]`, iceberg.Message.Data["A"])
+
+	// The classic path is unchanged: slices are still marshalled by discard detection.
+	var classic event
+	classic.Message.Metadata.Columns = map[string]string{"J": "json"}
+	classic.Message.Data = map[string]any{"J": []any{1}}
+	getDiscardedRecordsFromEvent(logger.NOP, &classic, whutils.ModelTableSchema{"J": "json"}, "T", "")
+	require.Equal(t, "[1]", classic.Message.Data["J"])
+}
+
+func TestRawJSONContainer(t *testing.T) {
+	for _, c := range []struct {
+		name, in, want string
+		ok             bool
+	}{
+		{name: "object", in: `{"a":{"b":[1,"x",null]}}`, want: `{"a":{"b":[1,"x",null]}}`, ok: true},
+		{name: "array", in: `[1,{"k":"v"}]`, want: `[1,{"k":"v"}]`, ok: true},
+		{name: "surrounding whitespace is trimmed", in: " \n{\"a\":1} \t", want: `{"a":1}`, ok: true},
+		{name: "empty object", in: `{}`, want: `{}`, ok: true},
+		{name: "invalid JSON stays a string", in: `{"a":`, ok: false},
+		{name: "trailing data stays a string", in: `{"a":1} x`, ok: false},
+		{name: "scalar number stays a string", in: `123`, ok: false},
+		{name: "scalar string stays a string", in: `"x"`, ok: false},
+		{name: "empty", in: `   `, ok: false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			raw, ok := rawJSONContainer(c.in)
+			require.Equal(t, c.ok, ok)
+			if ok {
+				require.Equal(t, c.want, string(raw))
+			}
+		})
+	}
+}
+
+// TestRawJSONContainerMarshalsAsJSON checks that every jsonrs library, which config selects, writes raw JSON as a JSON
+// value equal to what decoding and re-encoding the string produced before, rather than as a string.
+func TestRawJSONContainerMarshalsAsJSON(t *testing.T) {
+	const in = `{"eventProperties":{"amount":12.5,"items":[{"sku":"a","qty":2}],"nested":{"ok":true,"none":null},"text":"q\"uote é"}}`
+	raw, ok := rawJSONContainer(in)
+	require.True(t, ok)
+	var decoded any
+	require.NoError(t, jsonrs.Unmarshal([]byte(in), &decoded))
+
+	for _, lib := range []string{jsonrs.SonnetLib, jsonrs.JsoniterLib, jsonrs.StdLib} {
+		t.Run(lib, func(t *testing.T) {
+			j := jsonrs.NewWithLibrary(lib)
+			viaRaw, err := j.Marshal(map[string]any{"EVENT_PROPERTIES": raw, "ID": "id-1"})
+			require.NoError(t, err)
+			viaDecoded, err := j.Marshal(map[string]any{"EVENT_PROPERTIES": decoded, "ID": "id-1"})
+			require.NoError(t, err)
+			require.JSONEq(t, string(viaDecoded), string(viaRaw))
+
+			var row map[string]any
+			require.NoError(t, json.Unmarshal(viaRaw, &row)) //nolint:forbidigo // decode with the standard library, independently of jsonrs
+			require.IsType(t, map[string]any{}, row["EVENT_PROPERTIES"], "sent as a JSON object, not a string")
+		})
+	}
+}
+
+// sampleDiscards returns n discards with values of every kind an event holds.
+func sampleDiscards(n int) []discardInfo {
+	values := []any{"text", 12.5, true, nil, map[string]any{"a": []any{1.0, "b"}}, []any{"x", 2.0}, `<tag> & "quoted"`}
+	discards := make([]discardInfo, n)
+	for i := range discards {
+		discards[i] = discardInfo{
+			tableName:   "TRACKS",
+			columnName:  "COLUMN_" + strconv.Itoa(i%7),
+			columnValue: values[i%len(values)],
+			reason:      `incompatible schema conversion from <string> to "int" & more`,
+			uuidTS:      "2026-12-10T10:00:00.000Z",
+			rowID:       "row-" + strconv.Itoa(i),
+			receivedAt:  "2026-12-10T09:59:59.123Z",
+		}
+	}
+	// ids and timestamps are whatever the event held
+	discards[1].rowID, discards[1].receivedAt = 42.0, nil
+	discards[2].rowID, discards[2].receivedAt = true, map[string]any{"z": 1.0, "a": "<b>"}
+	return discards
+}
+
+// mapDiscardRows is how discard rows were built before [discardRowHP]: one map from [convertDiscardedInfosToRows], then
+// another with provider-cased keys.
+func mapDiscardRows(discardInfos []discardInfo) []model.Row {
+	rows := convertDiscardedInfosToRows(discardInfos)
+	for i, row := range rows {
+		cased := make(model.Row, len(row))
+		for k, v := range row {
+			cased[whutils.ToProviderCase(whutils.SnowpipeStreaming, k)] = v
+		}
+		rows[i] = cased
+	}
+	return rows
+}
+
+func TestDiscardRowHPOf(t *testing.T) {
+	discards := sampleDiscards(21)
+	want := mapDiscardRows(discards)
+	for _, lib := range []string{jsonrs.StdLib, jsonrs.SonnetLib, jsonrs.JsoniterLib} { // sonnet is the default
+		t.Run(lib, func(t *testing.T) {
+			json := jsonrs.NewWithLibrary(lib)
+			for i, discard := range discards {
+				wantRow, err := json.Marshal(want[i])
+				require.NoError(t, err)
+				row, err := json.Marshal(discardRowHPOf(discard))
+				require.NoError(t, err)
+				require.Equal(t, string(wantRow), string(row), "byte for byte, key order included")
+			}
+		})
+	}
+}
+
+func BenchmarkDiscardRows(b *testing.B) {
+	discards := sampleDiscards(1000)
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, discard := range discards {
+			if _, err := jsonrs.Marshal(discardRowHPOf(discard)); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}
+
+// Stats.
+
+// recordUploadStats records the stats of an upload of tables tables of chunks appends each, as Upload does.
+func recordUploadStats(s *hpStats, tables, chunks int) {
+	for range tables {
+		for _, step := range []string{"ensure_schema", "prepare_events", "channel", "marshal", "chunk", "append"} {
+			s.tableStep(step).SendTiming(time.Millisecond)
+		}
+		for range chunks {
+			s.apiTimer("append_rows")()
+		}
+	}
+	for _, step := range []string{"read_events", "group_tables", "read_namespace", "prepare_tables", "send_discards", "send_rows", "total"} {
+		s.uploadStep(step).SendTiming(time.Millisecond)
+	}
+}
+
+func TestHPStats_byTagValue(t *testing.T) {
+	store, err := memstats.New()
+	require.NoError(t, err)
+	s := newHPStats(store, testHPDestination)
+	tags := func(tag, value string) stats.Tags {
+		return stats.Tags{
+			"module":        "batch_router",
+			"workspaceId":   "ws-1",
+			"destType":      "SNOWPIPE_STREAMING",
+			"destinationId": "dest-1",
+			"version":       "2",
+			tag:             value,
+		}
+	}
+
+	const goroutines, tables = 8, 5
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Go(func() { recordUploadStats(&s, tables, 3) }) // tables are sent in parallel
+	}
+	wg.Wait()
+	s.pollStep("total").SendTiming(time.Millisecond)
+	s.schemaCacheRefresh("cold").Increment()
+	s.schemaCacheRefresh("cold").Increment()
+	s.nullOffsetRecovery("lost").Increment()
+
+	for name, want := range map[string]struct {
+		tag, value string
+		count      int
+	}{
+		"snowpipe_streaming_table_step_duration":  {tag: "step", value: "marshal", count: goroutines * tables},
+		"snowpipe_streaming_api_response_time":    {tag: "api", value: "append_rows", count: goroutines * tables * 3},
+		"snowpipe_streaming_upload_step_duration": {tag: "step", value: "total", count: goroutines},
+		"snowpipe_streaming_poll_step_duration":   {tag: "step", value: "total", count: 1},
+	} {
+		m := store.Get(name, tags(want.tag, want.value))
+		require.NotNil(t, m, name)
+		require.Len(t, m.Durations(), want.count, name)
+	}
+	require.EqualValues(t, 2, store.Get("snowpipe_streaming_schema_cache_refresh", tags("trigger", "cold")).LastValue())
+	require.EqualValues(t, 1, store.Get("snowpipe_streaming_null_offset_recovery", tags("branch", "lost")).LastValue())
+	require.Len(t, s.byTag.byKey, 6+1+7+1+1+1, "one metric per name and tag value")
+	require.Same(t, s.tableStep("marshal"), s.tableStep("marshal"), "a metric is created once")
+	require.NotSame(t, s.tableStep("marshal"), s.uploadStep("marshal"), "metrics of other names don't collide")
+}
+
+// BenchmarkHPStats records the stats of an upload of 100 tables of 10 appends each: 1,607 per-call stats.
+func BenchmarkHPStats(b *testing.B) {
+	factories := map[string]func(b *testing.B) stats.Stats{
+		"nop": func(*testing.B) stats.Stats { return stats.NOP },
+		"memstats": func(b *testing.B) stats.Stats {
+			s, err := memstats.New()
+			if err != nil {
+				b.Fatal(err)
+			}
+			return s
+		},
+	}
+	for name, factory := range factories {
+		b.Run(name, func(b *testing.B) {
+			s := newHPStats(factory(b), testHPDestination)
+			b.ReportAllocs()
+			for b.Loop() {
+				recordUploadStats(&s, 100, 10)
+			}
+		})
+	}
 }
