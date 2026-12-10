@@ -86,7 +86,6 @@ func TestLyticsBulkUpload(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        "",
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 			expected := common.AsyncUploadOutput{
 				FailedReason:        "got error while transforming the file. failed to open existing file: open : no such file or directory",
@@ -119,7 +118,6 @@ func TestLyticsBulkUpload(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 
 			// Define the expected HttpRequestData
@@ -170,7 +168,6 @@ func TestLyticsBulkUpload(t *testing.T) {
 				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     &destination,
-				Manager:         bulkUploader,
 			}
 
 			// Define the expected HttpRequestData

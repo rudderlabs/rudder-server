@@ -3,7 +3,6 @@ package sftp
 import (
 	"context"
 	"encoding/csv"
-	stdjson "encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -124,7 +123,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        "dir/someWrongFilePath",
 				Destination:     &destinations[0],
-				Manager:         manager,
 			}
 			expected := common.AsyncUploadOutput{
 				DestinationID: "destination_id_1",
@@ -146,7 +144,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        filepath.Join(currentDir, "testdata/uploadDataRecord.txt"),
 				Destination:     &destinations[0],
-				Manager:         manager,
 			}
 			expected := common.AsyncUploadOutput{
 				DestinationID: "destination_id_1",
@@ -166,23 +163,10 @@ func TestSFTP(t *testing.T) {
 			filePath := fmt.Sprintf("/tmp/testDir1/destination_id_1_someJobRunId_1/file_%d_%02d_%02d_%d_1.csv", now.Year(), now.Month(), now.Day(), now.Unix())
 			fileManager.EXPECT().Upload(gomock.Any(), filePath).Return(nil)
 			manager := common.SimpleAsyncDestinationManager{UploaderAndTransformer: defaultManager}
-			payload := make(map[int64]stdjson.RawMessage)
-			id := int64(1014)
-			sampleData := map[string]any{
-				"source_job_run_id": "someJobRunId_1",
-			}
-			rawMessage, _ := jsonrs.Marshal(sampleData)
-			payload[id] = rawMessage
-
-			id = int64(1016)
-			payload[id] = rawMessage
-
 			asyncDestination := common.AsyncDestinationStruct{
 				ImportingJobIDs: []int64{1014, 1015, 1016, 1017},
 				FileName:        filePath,
 				Destination:     &destinations[0],
-				Manager:         manager,
-				JobParameters:   payload,
 				CreatedAt:       now,
 				PartFileNumber:  1,
 				SourceJobRunID:  "someJobRunId_1",
@@ -404,7 +388,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015},
 				FileName:        tempFile.Name(),
 				Destination:     &destinations[0],
-				Manager:         manager,
 				CreatedAt:       now,
 				PartFileNumber:  1,
 				SourceJobRunID:  "someJobRunId_1",
@@ -480,7 +463,6 @@ func TestSFTP(t *testing.T) {
 				ImportingJobIDs: []int64{1014, 1015},
 				FileName:        tempFile.Name(),
 				Destination:     &destinations[0],
-				Manager:         manager,
 				CreatedAt:       now,
 				PartFileNumber:  1,
 				SourceJobRunID:  "someJobRunId_1",

@@ -129,7 +129,6 @@ func runUploadAndPoll(t *testing.T, uploader common.AsyncDestinationManager, des
 		FailedJobIDs:    []int64{},
 		FileName:        uploadFile,
 		Destination:     destination,
-		Manager:         uploader,
 	})
 	require.Zerof(t, uploadOutput.FailedCount, "upload reported failures: %s", uploadOutput.FailedReason)
 	require.Equal(t, len(importingJobIDs), uploadOutput.ImportingCount)

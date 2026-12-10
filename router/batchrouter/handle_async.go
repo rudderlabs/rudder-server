@@ -6,13 +6,11 @@ import (
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -24,58 +22,38 @@ import (
 
 	"github.com/rudderlabs/rudder-server/jobsdb"
 	common "github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
-	"github.com/rudderlabs/rudder-server/router/rterror"
 	"github.com/rudderlabs/rudder-server/router/types"
 	routerutils "github.com/rudderlabs/rudder-server/router/utils"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	utilTypes "github.com/rudderlabs/rudder-server/utils/types"
 )
 
-func (brt *Handle) getImportingJobs(ctx context.Context, augmentQueryParams func(*jobsdb.GetQueryParams), limit int) (jobsdb.JobsResult, error) {
-	var jobsResult jobsdb.JobsResult
-	// we need to get all importing jobs based on limit, overcoming dsLimits (no payload size limit is applied here)
-	var stop bool
+// getImportingJobs returns all importing jobs of a destination, reading past the dataset limit of a single query
+func (brt *Handle) getImportingJobs(ctx context.Context, destinationID string) ([]*jobsdb.JobT, error) {
+	var jobs []*jobsdb.JobT
 	var moreToken any
 	var iterations int
-	maxIterations := brt.maxImportingQueryIterations.Load()
-
-	for !stop {
-		jobsLimit := limit - len(jobsResult.Jobs)
+	for {
 		queryParams := jobsdb.GetQueryParams{
 			CustomValFilters: []string{brt.destType},
-			JobsLimit:        jobsLimit,
+			ParameterFilters: []jobsdb.ParameterFilterT{{Name: "destination_id", Value: destinationID}},
+			JobsLimit:        math.MaxInt,
 		}
-		augmentQueryParams(&queryParams)
 		r, err := misc.QueryWithRetriesAndNotify(ctx, brt.jobdDBQueryRequestTimeout.Load(), brt.jobdDBMaxRetries.Load(), func(ctx context.Context) (*jobsdb.MoreJobsResult, error) {
-			return brt.jobsDB.GetImporting(
-				ctx,
-				queryParams,
-				moreToken,
-			)
+			return brt.jobsDB.GetImporting(ctx, queryParams, moreToken)
 		}, brt.sendQueryRetryStats)
 		if err != nil {
-			return jobsdb.JobsResult{}, err
+			return nil, err
 		}
-		jobsResult.Jobs = append(jobsResult.Jobs, r.Jobs...)
+		jobs = append(jobs, r.Jobs...)
 		moreToken = r.More
 		iterations++
-		stop = len(jobsResult.Jobs) == limit || // stop when we have enough jobs
-			(len(r.Jobs) == 0 && !r.DSLimitsReached) || // or we are confident there are no more jobs to fetch
-			iterations == maxIterations // or we have reached max iterations
+		if len(r.Jobs) == 0 && !r.DSLimitsReached {
+			break
+		}
 	}
 	brt.asyncGetImportingIterations.Observe(float64(iterations))
-
-	if iterations == maxIterations {
-		// This is a safeguard against infinite loops and should never be hit under normal
-		// circumstances. If we are here, the loop was cut short by the iteration cap and there
-		// may still be importing jobs left unfetched.
-		brt.logger.Warnn("GetImportingJobs reached the maximum iteration count, importing jobs may have been left unfetched",
-			logger.NewIntField("iterations", int64(iterations)),
-			logger.NewIntField("maxIterations", int64(maxIterations)),
-			obskit.DestinationType(brt.destType),
-		)
-	}
-	return jobsResult, nil
+	return jobs, nil
 }
 
 func (brt *Handle) updateJobStatuses(ctx context.Context, destinationID string, allJobs, completedJobs []*jobsdb.JobT, statusList []*jobsdb.JobStatusT) error {
@@ -192,34 +170,6 @@ func (brt *Handle) getParamertsFromJobs(jobs []*jobsdb.JobT) map[int64]stdjson.R
 		parametersMap[job.JobID] = job.Parameters
 	}
 	return parametersMap
-}
-
-func (brt *Handle) updatePollStatusToDB(ctx context.Context, destinationID, sourceID string, importParameters stdjson.RawMessage, importingCount int, pollResp common.PollStatusResponse) ([]*jobsdb.JobStatusT, error) {
-	getImportingStart := time.Now()
-	list, err := brt.getImportingJobs(ctx, func(gqp *jobsdb.GetQueryParams) {
-		gqp.ParameterFilters = []jobsdb.ParameterFilterT{{Name: "destination_id", Value: destinationID}}
-	}, importingCount)
-	brt.asyncDestinationTimer("async_get_importing_time", destinationID).Since(getImportingStart)
-	if err != nil {
-		return nil, err
-	}
-	importingList := list.Jobs
-	if len(importingList) != importingCount {
-		brt.logger.Warnn("[Batch Router] Mismatch in importing list and importing count",
-			obskit.DestinationID(destinationID),
-			obskit.SourceID(sourceID),
-			logger.NewIntField("importingListSize", int64(len(importingList))),
-			logger.NewIntField("importingCount", int64(importingCount)),
-		)
-	}
-	return brt.updateImportStatuses(ctx, updateImportStatusesParams{
-		manager:          brt.asyncDestinationStruct[destinationID].Manager,
-		destinationID:    destinationID,
-		sourceID:         sourceID,
-		importParameters: importParameters,
-		importingList:    importingList,
-		pollResp:         pollResp,
-	})
 }
 
 type updateImportStatusesParams struct {
@@ -369,340 +319,6 @@ func (brt *Handle) updateImportStatuses(ctx context.Context, params updateImport
 	}
 	routerutils.UpdateProcessedEventsMetrics(stats.Default, module, brt.destType, statusList, jobIDConnectionDetailsMap)
 	return statusList, nil
-}
-
-func (brt *Handle) pollAsyncStatus(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			brt.logger.Infon("pollAsyncStatus stopped", obskit.DestinationType(brt.destType))
-			return
-		case <-time.After(brt.pollStatusLoopSleep.Load()):
-			brt.configSubscriberMu.RLock()
-			destinationsMap := brt.destinationsMap
-			brt.configSubscriberMu.RUnlock()
-			for destinationID := range destinationsMap {
-				if ctx.Err() != nil {
-					brt.logger.Infon("pollAsyncStatus context done", obskit.DestinationType(brt.destType))
-					return
-				}
-				brt.logger.Debugn("pollAsyncStatus Started", obskit.DestinationType(brt.destType))
-				getImportingStart := time.Now()
-				jobsResult, err := brt.getImportingJobs(ctx, func(gqp *jobsdb.GetQueryParams) {
-					gqp.ParameterFilters = []jobsdb.ParameterFilterT{{Name: "destination_id", Value: destinationID}}
-				}, 1)
-				brt.asyncDestinationTimer("async_find_import_time", destinationID).Since(getImportingStart)
-				if err != nil {
-					// TODO: Add metrics
-					brt.logger.Errorn("Error while getting job", obskit.DestinationType(brt.destType), obskit.Error(err))
-					continue
-				}
-				if len(jobsResult.Jobs) == 0 {
-					continue
-				}
-				importingJob := jobsResult.Jobs[0]
-				sourceID := gjson.GetBytes(importingJob.Parameters, "source_id").String()
-				var pollResp common.PollStatusResponse
-				importParameters, err := brt.resolveImportParameters(ctx, destinationID, importingJob.LastJobStatus.Parameters)
-				switch {
-				case errors.Is(err, errImportIDNotFound):
-					// The import cannot be polled without its import ID. Failing its jobs lets them be
-					// uploaded again; otherwise they would stay importing and block the destination.
-					// The unresolved parameters still carry the import count.
-					importParameters = importingJob.LastJobStatus.Parameters
-					pollResp = common.PollStatusResponse{StatusCode: http.StatusInternalServerError, Error: err.Error()}
-				case err != nil:
-					brt.asyncDestinationCounter("async_import_id_lookup_errors", destinationID).Increment()
-					brt.logger.Errorn("Error while resolving import ID", obskit.DestinationType(brt.destType), obskit.DestinationID(destinationID), obskit.Error(err))
-					continue
-				}
-				pollInput := getPollInput(importParameters)
-				if err == nil {
-					startPollTime := time.Now()
-					brt.logger.Debugn("[Batch Router] Poll Status Started", obskit.DestinationType(brt.destType))
-					pollResp = brt.asyncDestinationStruct[destinationID].Manager.Poll(ctx, pollInput)
-					brt.logger.Debugn("[Batch Router] Poll Status Finished", obskit.DestinationType(brt.destType))
-					brt.asyncDestinationTimer("async_poll_time", destinationID).Since(startPollTime)
-				}
-				if pollResp.InProgress {
-					continue
-				}
-				importingCount := pollInput.ImportCount
-				if importingCount == 0 { // fallback to maxEventsInABatch if import count is not set
-					importingCount = brt.maxEventsInABatch
-				}
-				statusList, err := brt.updatePollStatusToDB(ctx, destinationID, sourceID, importParameters, importingCount, pollResp)
-				if err == nil {
-					if len(statusList) > 0 {
-						brt.asyncDestinationTimer("async_import_duration", destinationID).Since(importingJob.LastJobStatus.ExecTime)
-					}
-					brt.recordAsyncDestinationDeliveryStatus(sourceID, destinationID, statusList)
-					brt.asyncDestinationStruct[destinationID].UploadMutex.Lock()
-					if pollInput.ImportCount > 0 && len(statusList) != pollInput.ImportCount {
-						// Log a warning if there is a mismatch in the lengths
-						var minStatusJobID, maxStatusJobID int64
-						for _, status := range statusList {
-							if minStatusJobID == 0 || status.JobID < minStatusJobID {
-								minStatusJobID = status.JobID
-							}
-							if status.JobID > maxStatusJobID {
-								maxStatusJobID = status.JobID
-							}
-						}
-						structImportingJobIDs := brt.asyncDestinationStruct[destinationID].ImportingJobIDs
-						brt.logger.Errorn("Async Destination Bug: mismatch in updated status list and importing jobs in asyncDestinationStruct",
-							obskit.DestinationType(brt.destType),
-							obskit.DestinationID(destinationID),
-							logger.NewIntField("statusListSize", int64(len(statusList))),
-							logger.NewIntField("minStatusJobID", minStatusJobID),
-							logger.NewIntField("maxStatusJobID", maxStatusJobID),
-							logger.NewIntField("importingJobIDsSize", int64(pollInput.ImportCount)),
-							logger.NewIntField("structImportingJobIDsSize", int64(len(structImportingJobIDs))),
-							logger.NewIntField("minStructImportingJobID", lo.Min(structImportingJobIDs)),
-							logger.NewIntField("maxStructImportingJobID", lo.Max(structImportingJobIDs)),
-						)
-					}
-					brt.asyncStructCleanUp(destinationID)
-					brt.asyncDestinationStruct[destinationID].UploadMutex.Unlock()
-				}
-			}
-		}
-	}
-}
-
-func (brt *Handle) asyncUploadWorker(ctx context.Context) {
-	if !common.IsAsyncDestination(brt.destType) {
-		return
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			brt.logger.Infon("asyncUploadWorker stopped", obskit.DestinationType(brt.destType))
-			return
-		case <-time.After(brt.asyncUploadWorkerTimeout.Load()):
-			brt.configSubscriberMu.RLock()
-			destinationsMap := brt.destinationsMap
-			uploadIntervalMap := brt.uploadIntervalMap
-			brt.configSubscriberMu.RUnlock()
-
-			for destinationID := range destinationsMap {
-				_, ok := brt.asyncDestinationStruct[destinationID]
-				if !ok || brt.asyncDestinationStruct[destinationID].UploadInProgress {
-					continue
-				}
-				if ctx.Err() != nil {
-					brt.logger.Infon("asyncUploadWorker context done", obskit.DestinationType(brt.destType))
-					return
-				}
-
-				timeElapsed := time.Since(brt.asyncDestinationStruct[destinationID].CreatedAt)
-				brt.asyncDestinationStruct[destinationID].UploadMutex.Lock()
-
-				timeout := uploadIntervalMap[destinationID]
-				if brt.asyncDestinationStruct[destinationID].Exists && (brt.asyncDestinationStruct[destinationID].CanUpload || timeElapsed > timeout) {
-					brt.asyncDestinationStruct[destinationID].CanUpload = true
-					brt.asyncDestinationStruct[destinationID].PartFileNumber++
-					brt.asyncDestinationTimer("async_upload_wait_time", destinationID).Since(brt.asyncDestinationStruct[destinationID].CreatedAt)
-					uploadStart := time.Now()
-					uploadResponse := brt.asyncDestinationStruct[destinationID].Manager.Upload(ctx, brt.asyncDestinationStruct[destinationID])
-					brt.asyncDestinationTimer("async_manager_upload_time", destinationID).Since(uploadStart)
-
-					statusUpdateStart := time.Now()
-					brt.setMultipleJobStatus(setMultipleJobStatusParams{
-						asyncJobMetadata: newAsyncJobMetadataFromDestinationStruct(brt.asyncDestinationStruct[destinationID]),
-						AsyncOutput:      uploadResponse,
-						Attempted:        true,
-					})
-					brt.asyncDestinationTimer("async_upload_status_update_time", destinationID).Since(statusUpdateStart)
-					if uploadResponse.ImportingParameters != nil && len(uploadResponse.ImportingJobIDs) > 0 {
-						brt.asyncDestinationStruct[destinationID].UploadInProgress = true
-					} else {
-						brt.asyncStructCleanUp(destinationID)
-					}
-				}
-				brt.asyncDestinationStruct[destinationID].UploadMutex.Unlock()
-			}
-		}
-	}
-}
-
-func (brt *Handle) asyncStructSetup(sourceID, destinationID string, jobsList []*jobsdb.JobT) {
-	localTmpDirName := fmt.Sprintf(`/%s/`, misc.RudderAsyncDestinationLogs)
-	uuid := uuid.New()
-
-	tmpDirPath, err := misc.GetTmpDir()
-	if err != nil {
-		panic(err)
-	}
-	path := fmt.Sprintf("%v%v", tmpDirPath+localTmpDirName, fmt.Sprintf("%v.%v", sourceID, uuid.String()))
-	jsonPath := fmt.Sprintf(`%v.txt`, path)
-	err = os.MkdirAll(filepath.Dir(jsonPath), os.ModePerm)
-	if err != nil {
-		panic(err)
-	}
-
-	existingJobRunID := brt.asyncDestinationStruct[destinationID].SourceJobRunID
-	asyncJobMetadata := newAsyncJobMetadata(jobsList)
-	newJobRunID := getFirstSourceJobRunID(asyncJobMetadata.JobParameters)
-	if newJobRunID != existingJobRunID {
-		brt.asyncDestinationStruct[destinationID].PartFileNumber = 0
-	}
-	brt.asyncDestinationStruct[destinationID].Exists = true
-	brt.asyncDestinationStruct[destinationID].AttemptNums = asyncJobMetadata.AttemptNums
-	brt.asyncDestinationStruct[destinationID].FirstAttemptedAts = asyncJobMetadata.FirstAttemptedAts
-	brt.asyncDestinationStruct[destinationID].JobParameters = asyncJobMetadata.JobParameters
-	brt.asyncDestinationStruct[destinationID].PartitionIDs = asyncJobMetadata.PartitionIDs
-	brt.asyncDestinationStruct[destinationID].FileName = jsonPath
-	brt.asyncDestinationStruct[destinationID].CreatedAt = brt.now()
-	brt.asyncDestinationStruct[destinationID].SourceJobRunID = newJobRunID
-}
-
-func (brt *Handle) asyncStructCleanUp(destinationID string) {
-	misc.RemoveFilePaths(brt.asyncDestinationStruct[destinationID].FileName)
-	brt.asyncDestinationStruct[destinationID].ImportingJobIDs = []int64{}
-	brt.asyncDestinationStruct[destinationID].FailedJobIDs = []int64{}
-	brt.asyncDestinationStruct[destinationID].UploadInProgress = false
-	brt.asyncDestinationStruct[destinationID].Size = 0
-	brt.asyncDestinationStruct[destinationID].Exists = false
-	brt.asyncDestinationStruct[destinationID].Count = 0
-	brt.asyncDestinationStruct[destinationID].CanUpload = false
-	brt.asyncDestinationStruct[destinationID].DestinationUploadURL = ""
-
-	brt.asyncDestinationStruct[destinationID].AttemptNums = make(map[int64]int)
-	brt.asyncDestinationStruct[destinationID].FirstAttemptedAts = make(map[int64]time.Time)
-	brt.asyncDestinationStruct[destinationID].JobParameters = make(map[int64]stdjson.RawMessage)
-	brt.asyncDestinationStruct[destinationID].PartitionIDs = make(map[int64]string)
-}
-
-func (brt *Handle) sendJobsToStorage(batchJobs BatchedJobs) error {
-	destinationID := batchJobs.Connection.Destination.ID
-	if brt.disableEgress {
-		out := common.AsyncUploadOutput{
-			DestinationID: destinationID,
-		}
-		for _, job := range batchJobs.Jobs {
-			out.SucceededJobIDs = append(out.SucceededJobIDs, job.JobID)
-			out.SuccessResponse = fmt.Sprintf(`{"error":"%s"`, rterror.ErrDisabledEgress.Error()) // skipcq: GO-R4002
-		}
-
-		brt.setMultipleJobStatus(setMultipleJobStatusParams{
-			asyncJobMetadata: newAsyncJobMetadata(batchJobs.Jobs),
-			AsyncOutput:      out,
-			JobsList:         batchJobs.Jobs,
-		})
-		return nil
-	}
-
-	_, ok := brt.asyncDestinationStruct[destinationID]
-	if ok {
-		if invalidManager, ok := brt.asyncDestinationStruct[destinationID].Manager.(*common.InvalidManager); ok {
-			failedAsyncJobs := BatchedJobs{
-				Jobs:       batchJobs.Jobs,
-				Connection: batchJobs.Connection,
-				TimeWindow: batchJobs.TimeWindow,
-				JobState:   jobsdb.Aborted.State,
-			}
-			brt.updateJobStatus(&failedAsyncJobs, false, invalidManager.Error, false)
-			return invalidManager.Error
-		}
-		brt.asyncDestinationStruct[destinationID].UploadMutex.Lock()
-		defer brt.asyncDestinationStruct[destinationID].UploadMutex.Unlock()
-		if brt.asyncDestinationStruct[destinationID].CanUpload {
-			// Waiting for previous upload to complete, mark all jobs as failed
-			out := common.AsyncUploadOutput{
-				DestinationID: destinationID,
-			}
-			for _, job := range batchJobs.Jobs {
-				out.FailedJobIDs = append(out.FailedJobIDs, job.JobID)
-				out.FailedReason = `Jobs flowed over the prescribed limit`
-			}
-			brt.setMultipleJobStatus(setMultipleJobStatusParams{
-				asyncJobMetadata: newAsyncJobMetadata(batchJobs.Jobs),
-				AsyncOutput:      out,
-				JobsList:         batchJobs.Jobs,
-			})
-			return nil
-		}
-	}
-	if !ok || !brt.asyncDestinationStruct[destinationID].Exists {
-		if !ok {
-			asyncStruct := &common.AsyncDestinationStruct{}
-			asyncStruct.UploadMutex.Lock()
-			defer asyncStruct.UploadMutex.Unlock()
-			brt.asyncDestinationStruct[destinationID] = asyncStruct
-		}
-		brt.asyncStructSetup(batchJobs.Connection.Source.ID, destinationID, batchJobs.Jobs)
-	}
-	prepareStart := time.Now()
-	file, err := os.OpenFile(brt.asyncDestinationStruct[destinationID].FileName, os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		err = fmt.Errorf("BRT: %s: file open failed : %s", brt.destType, err.Error())
-		panic(err)
-	}
-	defer func() { _ = file.Close() }()
-	var overFlownJobs []*jobsdb.JobT
-	var statusWriteTime time.Duration // excluded from the preparation time, which measures transforming and writing the file
-	writeAtBytes := brt.asyncDestinationStruct[destinationID].Size
-	for _, job := range batchJobs.Jobs {
-		if !IsAsyncDestinationLimitNotReached(brt, destinationID) {
-			overFlownJobs = append(overFlownJobs, job)
-			continue
-		}
-		fileData, err := brt.asyncDestinationStruct[destinationID].Manager.Transform(job)
-		if err != nil {
-			failedAsyncJobs := BatchedJobs{
-				Jobs:       []*jobsdb.JobT{job},
-				Connection: batchJobs.Connection,
-				TimeWindow: batchJobs.TimeWindow,
-				JobState:   jobsdb.Aborted.State,
-			}
-			statusWriteStart := time.Now()
-			brt.updateJobStatus(&failedAsyncJobs, false, err, false)
-			statusWriteTime += time.Since(statusWriteStart)
-			continue
-		}
-
-		brt.asyncDestinationStruct[destinationID].Size = brt.asyncDestinationStruct[destinationID].Size + len([]byte(fileData+"\n"))
-		_, err = file.WriteAt([]byte(fileData+"\n"), int64(writeAtBytes))
-		if err != nil {
-			err = fmt.Errorf("BRT: %s: file write failed : %s", brt.destType, err.Error())
-			panic(err)
-		}
-		writeAtBytes += len([]byte(fileData + "\n"))
-		brt.asyncDestinationStruct[destinationID].ImportingJobIDs = append(brt.asyncDestinationStruct[destinationID].ImportingJobIDs, job.JobID)
-		brt.asyncDestinationStruct[destinationID].Count = brt.asyncDestinationStruct[destinationID].Count + 1
-		brt.asyncDestinationStruct[destinationID].DestinationUploadURL = gjson.Get(string(job.EventPayload), "endpoint").String()
-
-		brt.asyncDestinationStruct[destinationID].AttemptNums[job.JobID] = job.LastJobStatus.AttemptNum
-		brt.asyncDestinationStruct[destinationID].FirstAttemptedAts[job.JobID] = getFirstAttemptAtFromErrorResponse(job.LastJobStatus.ErrorResponse)
-		brt.asyncDestinationStruct[destinationID].JobParameters[job.JobID] = job.Parameters
-		brt.asyncDestinationStruct[destinationID].PartitionIDs[job.JobID] = job.PartitionID
-
-	}
-	brt.asyncDestinationTimer("async_prepare_time", destinationID).SendTiming(time.Since(prepareStart) - statusWriteTime)
-
-	if len(overFlownJobs) > 0 {
-		// mark overflown jobs as failed
-		out := common.AsyncUploadOutput{
-			DestinationID: destinationID,
-		}
-		for _, job := range overFlownJobs {
-			out.FailedJobIDs = append(out.FailedJobIDs, job.JobID)
-			out.FailedReason = `Jobs flowed over the prescribed limit`
-		}
-		brt.setMultipleJobStatus(
-			setMultipleJobStatusParams{
-				asyncJobMetadata: newAsyncJobMetadata(batchJobs.Jobs),
-				AsyncOutput:      out,
-				JobsList:         batchJobs.Jobs,
-			},
-		)
-		// turn on CanUpload flag to true
-		brt.asyncDestinationStruct[destinationID].CanUpload = true
-	}
-
-	return nil
 }
 
 func (brt *Handle) createFakeJob(jobID int64, parameters stdjson.RawMessage) *jobsdb.JobT {
