@@ -139,7 +139,7 @@ func TestUploadSendsWholeTables(t *testing.T) {
 	api := newFakeHP()
 	m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil) // no line limit to raise: HP reads lines of any size
 	var events []testEvent
-	for jobID := int64(1); jobID <= 3; jobID++ {
+	for jobID := int64(1); jobID <= 4; jobID++ { // 40 MB: above SnowpipeStreaming.HP.maxChunkRawBytesInMB too
 		e := tableEvent("TRACKS", jobID)
 		e.data["EVENT"] = strings.Repeat("x", 10*1024*1024)
 		events = append(events, e)

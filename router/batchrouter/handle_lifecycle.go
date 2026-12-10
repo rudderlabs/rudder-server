@@ -86,7 +86,9 @@ func (brt *Handle) Setup(
 	if brt.adaptiveLimit == nil {
 		brt.adaptiveLimit = func(limit int64) int64 { return limit }
 	}
-	brt.asyncWorkerEnabled = asynccommon.IsAsyncDestination(destType) && config.GetBoolVar(false, "BatchRouter."+destType+".asyncWorker.enabled")
+	// Read from conf, which async managers are built with (see newAsyncDestinationManager): a manager that depends on
+	// the async worker (e.g. Snowpipe Streaming's high-performance path) reads the same setting.
+	brt.asyncWorkerEnabled = asynccommon.IsAsyncDestination(destType) && conf.GetBoolVar(false, "BatchRouter."+destType+".asyncWorker.enabled")
 	isolationMode := isolation.ModeDestination // an async worker holds the batch and the import of a single destination
 	if !brt.asyncWorkerEnabled {
 		defaultIsolationMode := isolation.ModeDestination

@@ -212,9 +212,7 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 	includedGroupedEvents, overflowedEvents, oversizedEvents := splitEventsExceedingMaxInsertRequestSize(groupedEvents, maxInsertRequestSizeBytes)
 
 	uploadInfos := lo.MapToSlice(includedGroupedEvents, func(tableName string, tableEvents []*event) *uploadInfo {
-		jobIDs := lo.Map(tableEvents, func(event *event, _ int) int64 {
-			return event.Metadata.JobID
-		})
+		jobIDs := jobIDsOf(tableEvents)
 		latestJobID := lo.MaxBy(tableEvents, func(a, b *event) bool {
 			return a.Metadata.JobID > b.Metadata.JobID
 		})
@@ -306,18 +304,14 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 		importInfos = append(importInfos, discardImportInfo)
 	}
 	if len(overflowedEvents) > 0 {
-		failedJobIDs = append(failedJobIDs, lo.Map(overflowedEvents, func(event *event, _ int) int64 {
-			return event.Metadata.JobID
-		})...)
+		failedJobIDs = append(failedJobIDs, jobIDsOf(overflowedEvents)...)
 		// If failed reason is not set, set it to the default reason
 		if failedReason == "" {
 			failedReason = fmt.Sprintf("some events were not uploaded because they exceeded the max insert request size: %d bytes", maxInsertRequestSizeBytes)
 		}
 	}
 	if len(oversizedEvents) > 0 {
-		abortedJobIDs = append(abortedJobIDs, lo.Map(oversizedEvents, func(event *event, _ int) int64 {
-			return event.Metadata.JobID
-		})...)
+		abortedJobIDs = append(abortedJobIDs, jobIDsOf(oversizedEvents)...)
 		if abortReason == "" {
 			abortReason = fmt.Sprintf("some events were aborted because they exceeded the max insert request size: %d bytes", maxInsertRequestSizeBytes)
 		}
@@ -377,12 +371,12 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 }
 
 func (m *Manager) eventsFromFile(fileName string, eventsCount int) ([]*event, error) {
-	return m.readEvents(fileName, eventsCount, func(*os.File) (int, error) { return int(m.config.maxBufferCapacity.Load()), nil })
+	return m.readEvents(fileName, eventsCount, func(*os.File) (int, error) { return int(m.config.maxBufferCapacity.Load()), nil }, true)
 }
 
 // readEvents reads the batch file's events, one per line. maxLineBytes gives the longest line it can read: a longer one
-// fails the whole read.
-func (m *Manager) readEvents(fileName string, eventsCount int, maxLineBytes func(*os.File) (int, error)) ([]*event, error) {
+// fails the whole read. measureData sets each event's MessageDataByteSize, which only the classic path uses.
+func (m *Manager) readEvents(fileName string, eventsCount int, maxLineBytes func(*os.File) (int, error), measureData bool) ([]*event, error) {
 	file, err := os.Open(fileName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file %s: %w", fileName, err)
@@ -410,9 +404,11 @@ func (m *Manager) readEvents(fileName string, eventsCount int, maxLineBytes func
 		}
 		isUUIDTimestampSet := e.setUUIDTimestamp(formattedTS)
 
-		e.MessageDataByteSize = int64(len(gjson.GetBytes(line, "message.data").Raw))
-		if isUUIDTimestampSet {
-			e.MessageDataByteSize += int64(len(formattedTS))
+		if measureData {
+			e.MessageDataByteSize = int64(len(gjson.GetBytes(line, "message.data").Raw))
+			if isUUIDTimestampSet {
+				e.MessageDataByteSize += int64(len(formattedTS))
+			}
 		}
 
 		events = append(events, &e)

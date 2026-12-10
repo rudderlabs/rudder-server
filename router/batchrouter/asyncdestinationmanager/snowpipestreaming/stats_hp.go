@@ -2,6 +2,7 @@ package snowpipestreaming
 
 import (
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
@@ -15,6 +16,8 @@ import (
 type hpStats struct {
 	factory stats.Stats
 	tags    stats.Tags
+	// byTag holds the metrics that vary by one tag (steps, APIs, triggers), created on first use.
+	byTag *statCache
 
 	jobs struct {
 		importing stats.Counter
@@ -58,6 +61,7 @@ func newHPStats(factory stats.Stats, destination *backendconfig.DestinationT) hp
 			"destinationId": destination.ID,
 			"version":       strconv.Itoa(versionHP),
 		},
+		byTag: &statCache{byKey: make(map[statKey]stats.Measurement)},
 	}
 	jobs := func(status string) stats.Counter {
 		return factory.NewTaggedStat("snowpipe_streaming_jobs", stats.CountType, s.with(stats.Tags{"status": status}))
@@ -87,37 +91,69 @@ func (s *hpStats) with(extra stats.Tags) stats.Tags {
 	return lo.Assign(s.tags, extra)
 }
 
+// statKey identifies a metric of [statCache]: its name, which implies its type and its extra tag, and the tag's value.
+type statKey struct {
+	name, value string
+}
+
+// statCache keeps the metrics that vary by one tag. Creating a metric copies and canonicalises its tags, which an
+// upload would otherwise do thousands of times: per table, per step and per append. Every tag value is a constant of
+// this package, so the cache is bounded. It is safe for concurrent use: tables are sent in parallel.
+type statCache struct {
+	mu    sync.RWMutex
+	byKey map[statKey]stats.Measurement
+}
+
+// byTagValue returns the metric name of type statType tagged tag=value, creating it on first use.
+func (s *hpStats) byTagValue(name, statType, tag, value string) stats.Measurement {
+	key := statKey{name: name, value: value}
+	s.byTag.mu.RLock()
+	m, ok := s.byTag.byKey[key]
+	s.byTag.mu.RUnlock()
+	if ok {
+		return m
+	}
+	s.byTag.mu.Lock()
+	defer s.byTag.mu.Unlock()
+	if m, ok := s.byTag.byKey[key]; ok {
+		return m
+	}
+	m = s.factory.NewTaggedStat(name, statType, s.with(stats.Tags{tag: value}))
+	s.byTag.byKey[key] = m
+	return m
+}
+
 // schemaCacheRefresh counts schema reads, by what triggered them: a namespace read (SHOW COLUMNS IN SCHEMA, SHOW COLUMNS
 // IN TABLE per table once it reached its row limit, or a failure), and per table a cold cache, an expired entry or an unknown column.
 func (s *hpStats) schemaCacheRefresh(trigger string) stats.Counter {
-	return s.factory.NewTaggedStat("snowpipe_streaming_schema_cache_refresh", stats.CountType, s.with(stats.Tags{"trigger": trigger}))
+	return s.byTagValue("snowpipe_streaming_schema_cache_refresh", stats.CountType, "trigger", trigger)
 }
 
 // nullOffsetRecovery counts failed imports by branch: an empty committed offset, rows lost, or a missing channel.
 func (s *hpStats) nullOffsetRecovery(branch string) stats.Counter {
-	return s.factory.NewTaggedStat("snowpipe_streaming_null_offset_recovery", stats.CountType, s.with(stats.Tags{"branch": branch}))
+	return s.byTagValue("snowpipe_streaming_null_offset_recovery", stats.CountType, "branch", branch)
 }
 
 // apiTimer times a REST call. Use as defer s.apiTimer("name")().
 func (s *hpStats) apiTimer(api string) func() {
-	return s.factory.NewTaggedStat("snowpipe_streaming_api_response_time", stats.TimerType, s.with(stats.Tags{"api": api})).RecordDuration()
+	return s.byTagValue("snowpipe_streaming_api_response_time", stats.TimerType, "api", api).RecordDuration()
 }
 
 // uploadStep times a step of Upload: read_events, group_tables, read_namespace, prepare_tables, send_discards,
 // send_rows, and total.
 func (s *hpStats) uploadStep(step string) stats.Timer {
-	return s.factory.NewTaggedStat("snowpipe_streaming_upload_step_duration", stats.TimerType, s.with(stats.Tags{"step": step}))
+	return s.byTagValue("snowpipe_streaming_upload_step_duration", stats.TimerType, "step", step)
 }
 
 // tableStep times a step of one table's upload, summed over the table's chunks: ensure_schema, prepare_events and
 // channel while preparing, then marshal, chunk (encoding and compressing) and append (all of its appends, in order).
 func (s *hpStats) tableStep(step string) stats.Timer {
-	return s.factory.NewTaggedStat("snowpipe_streaming_table_step_duration", stats.TimerType, s.with(stats.Tags{"step": step}))
+	return s.byTagValue("snowpipe_streaming_table_step_duration", stats.TimerType, "step", step)
 }
 
 // pollStep times a step of Poll: fetch_statuses, resolve, recover_failed, and total.
 func (s *hpStats) pollStep(step string) stats.Timer {
-	return s.factory.NewTaggedStat("snowpipe_streaming_poll_step_duration", stats.TimerType, s.with(stats.Tags{"step": step}))
+	return s.byTagValue("snowpipe_streaming_poll_step_duration", stats.TimerType, "step", step)
 }
 
 // stepTimer times consecutive steps: each call to done records the time since the previous step ended.

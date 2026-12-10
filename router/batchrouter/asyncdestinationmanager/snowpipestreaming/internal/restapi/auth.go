@@ -116,11 +116,16 @@ func (ts *tokenSource) Token(ctx context.Context, ingestHost string) (string, er
 	return token, nil
 }
 
-// Invalidate drops the cached token, so that the next call to [tokenSource.Token] exchanges a new one.
-func (ts *tokenSource) Invalidate() {
+// Invalidate drops the cached token if it is the rejected one, which a request was refused with, so that the next call
+// to [tokenSource.Token] exchanges a new one. A token cached since is kept: another request refused at the same time
+// may already have refreshed it, so concurrent 401s on one token cause a single exchange. An empty rejected token,
+// when the refused request's token is unknown, drops whatever is cached.
+func (ts *tokenSource) Invalidate(rejected string) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	ts.token = ""
+	if rejected == "" || ts.token == rejected {
+		ts.token = ""
+	}
 }
 
 // exchange trades a key-pair JWT for a token scoped to the ingest host and the configured role.

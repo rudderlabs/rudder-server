@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,11 +18,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/hashicorp/go-retryablehttp"
 	"github.com/klauspost/compress/zstd"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/youmark/pkcs8"
 
@@ -45,6 +48,7 @@ type fakeSnowflake struct {
 	appendBodies   [][]byte
 	channels       map[string]*fakeChannel
 	lastScope      string
+	ingestHost     string // the ingest host the hostname endpoint returns; this server's own if empty
 }
 
 type fakeChannel struct {
@@ -70,7 +74,11 @@ func (f *fakeSnowflake) handle(w http.ResponseWriter, r *http.Request) {
 	case "/v2/streaming/hostname":
 		require.Equal(f.t, "KEYPAIR_JWT", r.Header.Get(headerSnowflakeAuthorizationToken))
 		f.verifyKeyPairJWT(r)
-		_, _ = io.WriteString(w, f.host())
+		host := f.host()
+		if f.ingestHost != "" {
+			host = f.ingestHost
+		}
+		_, _ = io.WriteString(w, host)
 		return
 	case "/oauth/token":
 		f.verifyKeyPairJWT(r)
@@ -108,7 +116,6 @@ func (f *fakeSnowflake) handle(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"code":"ERR_INTERNAL","message":"try again"}`)
 		return
 	}
-
 	body, err := io.ReadAll(r.Body)
 	require.NoError(f.t, err)
 	path := r.URL.Path
@@ -205,6 +212,34 @@ func newTestClient(t *testing.T, f *fakeSnowflake, key *rsa.PrivateKey) *Client 
 	return c
 }
 
+// lateBodyTransport answers the requests to host at once, and reads and closes their body only afterwards, once told
+// to, as an http.RoundTripper may: "RoundTrip must always close the body, including on errors, but depending on the
+// implementation may do so in a separate goroutine even after RoundTrip returns." net/http does so when a server
+// answers before it read the whole body. Other requests go to next.
+type lateBodyTransport struct {
+	next http.RoundTripper
+	host string
+	read chan struct{} // closed to let the bodies be read
+	wg   sync.WaitGroup
+}
+
+func (l *lateBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Host != l.host {
+		return l.next.RoundTrip(req)
+	}
+	l.wg.Go(func() {
+		<-l.read
+		_, _ = io.Copy(io.Discard, req.Body)
+		_ = req.Body.Close()
+	})
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{contentTypeJSON}},
+		Body:       io.NopCloser(strings.NewReader(`{"next_continuation_token":"late"}`)),
+		Request:    req,
+	}, nil
+}
+
 var testChannel = ChannelRef{PipeRef: DefaultPipe("DB", "SCHEMA", "TRACKS"), Channel: "dest-1-rudder-0"}
 
 func TestClient(t *testing.T) {
@@ -252,6 +287,10 @@ func TestClient(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, HasCode(err, CodeTableDoesNotExist))
 		require.Len(t, f.requestIDs, 1)
+		apiErr, ok := errors.AsType[*APIError](err)
+		require.True(t, ok, err)
+		require.Equal(t, f.requestIDs[0], apiErr.RequestID, "the error carries the request id it was sent with")
+		require.Contains(t, err.Error(), "request id "+f.requestIDs[0])
 	})
 
 	t.Run("retryable errors are retried with the same request id", func(t *testing.T) {
@@ -313,9 +352,96 @@ func TestClient(t *testing.T) {
 		require.Empty(t, f.requestIDs)
 	})
 
+	t.Run("a body still read once its append returned is reused only once closed", func(t *testing.T) {
+		// Reusing a body that a request still reads races with it: the body is overwritten when released, for -race to
+		// tell if it is before the request is done with it.
+		key := newTestKey(t)
+		f := newFakeSnowflake(t, &key.PublicKey)
+		f.ingestHost = "ingest.example.com"
+		transport := &lateBodyTransport{next: http.DefaultTransport, host: f.ingestHost, read: make(chan struct{})}
+		c, err := New(
+			Config{Account: "xy12345.us-east-1", User: "loader", PrivateKey: key},
+			WithAccountURL(f.server.URL),
+			WithIngestScheme("http"),
+			WithHTTPClient(&http.Client{Transport: transport, Timeout: time.Minute}),
+		)
+		require.NoError(t, err)
+
+		released := make(chan []byte, 1)
+		defer func(put func([]byte)) { putBody = put }(putBody)
+		putBody = func(b []byte) {
+			clear(b) // as the next chunk compressed into it would
+			released <- b
+		}
+		body := []byte(strings.Repeat("0123456789", 100_000))
+		res, err := c.AppendRows(ctx, testChannel, AppendRowsRequest{ContinuationToken: "0_1", Body: body})
+		require.NoError(t, err)
+		require.Equal(t, "late", res.NextContinuationToken)
+		ReleaseBody(body)
+		select {
+		case <-released:
+			t.Fatal("the body was reused while the request may still read it")
+		default:
+		}
+		close(transport.read)
+		select {
+		case got := <-released:
+			require.Same(t, &body[0], &got[0])
+		case <-time.After(30 * time.Second):
+			t.Fatal("the body is reused once the request closed it")
+		}
+		transport.wg.Wait()
+		_, tracked := bodiesInFlight.Load(&body[0])
+		require.False(t, tracked)
+	})
+
 	t.Run("names are escaped in paths", func(t *testing.T) {
 		ref := ChannelRef{PipeRef: DefaultPipe("DB", "MY SCHEMA", "T/1"), Channel: "a b"}
 		require.Equal(t, "T%2F1-STREAMING", url.PathEscape(ref.Pipe))
+	})
+}
+
+func TestClient_host(t *testing.T) {
+	ctx := context.Background()
+	status := func(c *Client) error {
+		_, err := c.BulkChannelStatus(ctx, testChannel.PipeRef, []string{testChannel.Channel})
+		return err
+	}
+
+	t.Run("discovered once, then cached, even with concurrent callers", func(t *testing.T) {
+		f := newCountingSnowflake(t)
+		c := newCountingClient(t, f)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() { assert.NoError(t, status(c)) })
+		}
+		wg.Wait()
+		require.NoError(t, status(c))
+		require.EqualValues(t, 1, f.hostnameCalls.Load())
+	})
+
+	t.Run("a failed discovery isn't cached: the next call discovers it again", func(t *testing.T) {
+		f := newCountingSnowflake(t)
+		f.hostnameStatus = []int{http.StatusServiceUnavailable}
+		c := newCountingClient(t, f)
+
+		err := status(c)
+		require.ErrorContains(t, err, "discovering ingest host")
+		require.NoError(t, status(c))
+		require.NoError(t, status(c))
+		require.EqualValues(t, 2, f.hostnameCalls.Load(), "one failed discovery, one that succeeded and is kept")
+	})
+
+	t.Run("underscores in the hostname become dashes", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"hostname":"xy_12345.ingest.example"}`)
+		}))
+		t.Cleanup(srv.Close)
+		c, err := New(Config{Account: "xy12345", User: "loader", PrivateKey: newTestKey(t)}, WithAccountURL(srv.URL))
+		require.NoError(t, err)
+		host, err := c.host(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "xy-12345.ingest.example", host)
 	})
 }
 
@@ -441,6 +567,28 @@ func TestErrorHandlingFollowsSnowflakeDocs(t *testing.T) {
 		for _, status := range []int{400, 403, 413} {
 			require.False(t, retryable(status, `{"code":"X","message":"m"}`), status)
 		}
+	})
+	t.Run("errors carry identifiers only: Snowflake's message, truncated, is kept apart for debug logs", func(t *testing.T) {
+		html := newAPIError(http.StatusBadGateway, []byte(`<html><body>proxy error, upstream 10.0.0.1</body></html>`))
+		require.Empty(t, html.Message)
+		require.Equal(t, "snowflake responded with status 502", html.Error())
+
+		unknownJSON := newAPIError(http.StatusNotFound, []byte(`{"detail":"something else"}`))
+		require.Empty(t, unknownJSON.Message)
+		require.True(t, unknownJSON.retryable(), "still unstructured")
+
+		structured := newAPIError(http.StatusBadRequest, []byte(`{"code":"ERR_X","message":"row 3: value 'jane@example.com' is not a NUMBER","debug":"internal"}`))
+		require.Equal(t, "ERR_X", structured.Code)
+		require.Equal(t, "row 3: value 'jane@example.com' is not a NUMBER", structured.Message, "kept for debug logs")
+		structured.RequestID = "req-1"
+		require.Equal(t, "snowflake responded with status 400, code ERR_X, request id req-1", structured.Error())
+		require.NotContains(t, fmt.Errorf("appending rows: %w", structured).Error(), "jane@example.com",
+			"the message can quote rejected values: never in the error, which becomes the jobs' error")
+
+		long := newAPIError(http.StatusBadRequest, []byte(`{"code":"ERR_X","message":"`+strings.Repeat("é", maxErrorMessageBytes)+`"}`))
+		require.LessOrEqual(t, len(long.Message), maxErrorMessageBytes)
+		require.True(t, utf8.ValidString(long.Message), "cut on a rune boundary")
+		require.NotEmpty(t, long.Message)
 	})
 	t.Run("the body limit is 4 MB, not 4 MiB", func(t *testing.T) {
 		require.Equal(t, 4_000_000, maxRequestBodyBytes)

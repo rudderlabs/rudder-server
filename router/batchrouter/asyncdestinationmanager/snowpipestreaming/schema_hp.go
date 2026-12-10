@@ -311,6 +311,14 @@ func (s *hpSchemas) replaceNamespace(namespace string, tables map[string]whutils
 
 func schemaKey(namespace, table string) string { return namespace + "." + table }
 
+// forgetTableSchema forgets a table's cached schema when its channel says the table may have been dropped or replaced
+// outside RudderStack (e.g. CREATE OR REPLACE TABLE with fewer columns): trusting the old schema would make Snowflake
+// drop the fields of missing columns silently. The namespace's read time is kept, which doesn't stop the re-read:
+// [ManagerV2.ensureSchema] reads a table with no cached schema on its own, so the next upload reads its columns again.
+func (m *ManagerV2) forgetTableSchema(namespace, table string) {
+	m.schemas.forget(schemaKey(namespace, table))
+}
+
 // ensureSchema returns a schema of the table holding every column of eventSchema.
 //
 // The high-performance architecture silently drops fields with no matching column, so a stale schema means silent
@@ -319,7 +327,10 @@ func schemaKey(namespace, table string) string { return namespace + "." + table 
 // created, and if a column is still missing after that, the batch is not sent.
 func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, namespace, table string, eventSchema whutils.ModelTableSchema) (whutils.ModelTableSchema, error) {
 	key := schemaKey(namespace, table)
-	log := m.logger.Withn(logger.NewStringField("table", table), logger.NewStringField("namespace", namespace))
+	// Built only when logging: tables whose schema is cached, nearly all of them, log nothing.
+	log := func() logger.Logger {
+		return m.logger.Withn(logger.NewStringField("table", table), logger.NewStringField("namespace", namespace))
+	}
 
 	cached, isCached := m.schemas.get(key)
 	expired := isCached && m.now().Sub(cached.fetchedAt) > m.config.schemaCacheTTL.Load()
@@ -340,10 +351,13 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 	schema, err := session.Columns(ctx, table)
 	switch {
 	case errors.Is(err, errTableNotFound):
-		log.Infon("Table not found, creating it")
+		log().Infon("Table not found, creating it")
 		if err := m.createTable(ctx, session, table, eventSchema); err != nil {
 			return nil, err
 		}
+		// Read back rather than assumed to be eventSchema: CREATE TABLE IF NOT EXISTS keeps a table another pod created
+		// first, with its own columns, and types don't all read back as created (e.g. json is varchar in Iceberg
+		// tables, so it reads back as string, which changes how values are prepared; bigint reads back as int).
 		if schema, err = session.Columns(ctx, table); err != nil {
 			return nil, fmt.Errorf("reading columns after creating table %s: %w", table, err)
 		}
@@ -352,7 +366,7 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 	}
 
 	if newColumns := findNewColumns(eventSchema, schema); len(newColumns) > 0 {
-		log.Infon("Adding columns", logger.NewIntField("count", int64(len(newColumns))))
+		log().Infon("Adding columns", logger.NewIntField("count", int64(len(newColumns))))
 		addErr := session.AddColumns(ctx, table, newColumns)
 		if schema, err = session.Columns(ctx, table); err != nil {
 			return nil, fmt.Errorf("reading columns after adding them to %s: %w", table, err)

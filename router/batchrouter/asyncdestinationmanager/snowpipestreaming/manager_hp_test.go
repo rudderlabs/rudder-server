@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,6 +58,8 @@ type fakeHPChannel struct {
 	rowErrors int64
 	// lastErrorOffset is the end offset of the last append with rejected rows, as Snowflake reports it.
 	lastErrorOffset string
+	// lastErrorMessage is Snowflake's message for the last rejected row, which can quote its values.
+	lastErrorMessage string
 }
 
 type fakeAppend struct {
@@ -82,6 +85,12 @@ func (f *fakeHP) status(ref restapi.ChannelRef, ch *fakeHPChannel) restapi.Chann
 				return nil
 			}
 			return &ch.lastErrorOffset
+		}(),
+		LastErrorMessage: func() *string {
+			if ch.lastErrorMessage == "" {
+				return nil
+			}
+			return &ch.lastErrorMessage
 		}(),
 	}
 }
@@ -156,6 +165,7 @@ func (f *fakeHP) commit() {
 }
 
 // commitTable commits the first n pending appends of a table's channel.
+// nolint: unparam
 func (f *fakeHP) commitTable(table string, n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -439,7 +449,7 @@ func TestManagerV2(t *testing.T) {
 
 		importID, infos := importIDOf(t, out)
 		require.Len(t, infos, 1)
-		require.Equal(t, importInfo{ChannelID: "dest-1-rudder-0", Offset: "1003", FirstOffset: "1001", Table: "TRACKS", Count: 3, Version: versionHP, Schema: "RUDDER", Database: "DB"}, *infos[0])
+		require.Equal(t, importInfo{ChannelID: "dest-1-rudder-0", Offset: "1003", FirstOffset: "1001", Table: "TRACKS", Count: 3, Version: versionHP, Schema: "RUDDER", Database: "DB", Account: "XY12345"}, *infos[0])
 
 		appends := api.appendsOf("TRACKS")
 		require.Len(t, appends, 1)
@@ -562,7 +572,7 @@ func TestManagerV2(t *testing.T) {
 		m := newTestManagerV2(t, api, wh, stats.NOP, nil, withMaxChunkRawBytes(1)) // one row per chunk
 		api.appendErr = func(_ restapi.ChannelRef, n int) error {
 			if n == 2 {
-				return &restapi.APIError{StatusCode: http.StatusServiceUnavailable, Message: "gave up"}
+				return &restapi.APIError{StatusCode: http.StatusServiceUnavailable, Code: "ERR_X", RequestID: "req-1", Message: "gave up on 'jane@example.com'"}
 			}
 			return nil
 		}
@@ -571,6 +581,8 @@ func TestManagerV2(t *testing.T) {
 		out := upload(m, file, jobIDs)
 		require.Empty(t, out.ImportingJobIDs, "chunk 1 wasn't committed, so the reopen discarded it")
 		require.Equal(t, []int64{1, 2, 3}, out.FailedJobIDs)
+		require.Contains(t, out.FailedReason, "snowflake responded with status 503, code ERR_X, request id req-1")
+		require.NotContains(t, out.FailedReason, "jane@example.com", "identifiers only: Snowflake's message can quote customer data")
 		require.Empty(t, out.ImportingParameters)
 		require.Equal(t, 2, api.opens)
 
@@ -629,7 +641,7 @@ func TestManagerV2(t *testing.T) {
 	})
 
 	t.Run("after a failed append, job IDs below the channel's earlier committed offset don't count as committed", func(t *testing.T) {
-		// After a partition migration, a batch can carry job IDs below what the channel already committed. Snowflake
+		// A batch can carry job IDs below what the channel already committed, if they became visible late. Snowflake
 		// reports the end offset of the last committed append, so only an exact match says a chunk of this batch landed.
 		api, wh := newFakeHP(), newFakeWarehouse()
 		m := newTestManagerV2(t, api, wh, stats.NOP, nil, withMaxChunkRawBytes(1)) // one row per chunk
@@ -676,7 +688,7 @@ func TestManagerV2(t *testing.T) {
 	})
 
 	t.Run("job IDs below the channel's committed offset: poll waits for their own commit", func(t *testing.T) {
-		// After a partition migration, a batch can carry job IDs below what the channel already committed. Snowflake
+		// A batch can carry job IDs below what the channel already committed, if they became visible late. Snowflake
 		// reports the end offset of the last committed append, so an import is committed only when that is its own.
 		api, wh := newFakeHP(), newFakeWarehouse()
 		conf := config.New()
@@ -776,7 +788,7 @@ func TestManagerV2(t *testing.T) {
 		require.EqualValues(t, 3, statsStore.Get("snowpipe_streaming_row_errors", tags).LastValue())
 	})
 
-	t.Run("rows Snowflake rejected within the import abort all its jobs, with Snowflake's error", func(t *testing.T) {
+	t.Run("rows Snowflake rejected within the import abort all its jobs, with identifiers only", func(t *testing.T) {
 		api, wh := newFakeHP(), newFakeWarehouse()
 		statsStore, err := memstats.New()
 		require.NoError(t, err)
@@ -785,8 +797,10 @@ func TestManagerV2(t *testing.T) {
 		file, jobIDs := writeBatch(t, track(1), track(2), track(3))
 		importID, _ := importIDOf(t, upload(m, file, jobIDs))
 		api.commit()
+		const secret = "jane@example.com"
 		for _, ch := range api.channels {
 			ch.rowErrors, ch.lastErrorOffset = 1, "3"
+			ch.lastErrorMessage = "Value '" + secret + "' cannot be converted to NUMBER, column EVENT, rowIndex:2"
 		}
 		res := poll(m, importID)
 		require.True(t, res.HasFailed, "reported, so that the batch router asks for the jobs' outcome")
@@ -794,7 +808,9 @@ func TestManagerV2(t *testing.T) {
 		require.ElementsMatch(t, jobIDs, stats.Metadata.AbortedKeys)
 		require.Empty(t, stats.Metadata.FailedKeys, "not retried: a retry would duplicate the rows that landed")
 		require.Empty(t, stats.Metadata.SucceededKeys)
-		require.Contains(t, stats.Metadata.AbortedReasons[1], "Snowflake rejected 1 rows")
+		require.Equal(t, "Snowflake rejected 1 rows of the import into table TRACKS on channel dest-1-rudder-0, the last one at or below offset 3",
+			stats.Metadata.AbortedReasons[1])
+		require.NotContains(t, res.FailedJobParameters, secret, "Snowflake's message can quote customer data")
 		require.Equal(t, 1, api.opens, "the channel isn't reopened: the import committed")
 		require.EqualValues(t, 3, statsStore.Get("snowpipe_streaming_aborted_on_rejection", hpTestTags(nil)).LastValue())
 	})
@@ -1167,12 +1183,302 @@ func TestManagerV2(t *testing.T) {
 	})
 }
 
+// After a table is replaced or a column dropped outside RudderStack, a sign of it on the channel makes the next upload
+// read the table's columns again, rather than trust the cached schema until it expires and lose the dropped fields.
+func TestManagerV2ForgetsSchemaOfChangedTable(t *testing.T) {
+	signals := map[string]func(api *fakeHP){
+		"table gone": func(api *fakeHP) {
+			api.statusErr = &restapi.APIError{StatusCode: http.StatusNotFound, Code: restapi.CodeTableDoesNotExist}
+		},
+		"channel not found": func(api *fakeHP) { clear(api.channels) },
+		"committed offset reset": func(api *fakeHP) {
+			for _, ch := range api.channels {
+				ch.offset, ch.pending, ch.committed = nil, nil, nil
+			}
+		},
+	}
+	for name, signal := range signals {
+		t.Run(name, func(t *testing.T) {
+			api, wh := newFakeHP(), newFakeWarehouse()
+			m := newTestManagerV2(t, api, wh, stats.NOP, nil)
+			file, jobIDs := writeBatch(t, track(1))
+			importID, _ := importIDOf(t, upload(m, file, jobIDs))
+			api.commit()
+			require.False(t, poll(m, importID).HasFailed)
+
+			file, jobIDs = writeBatch(t, track(2))
+			importID, _ = importIDOf(t, upload(m, file, jobIDs))
+			// CREATE OR REPLACE TABLE without one of the columns.
+			delete(wh.tables["TRACKS"], "TAGS")
+			signal(api)
+			poll(m, importID)
+			api.statusErr = nil
+
+			reads := wh.columnReads
+			file, jobIDs = writeBatch(t, track(3))
+			out := upload(m, file, jobIDs)
+			require.Equal(t, jobIDs, out.ImportingJobIDs)
+			require.Greater(t, wh.columnReads, reads, "the table's columns are read again")
+			require.Contains(t, wh.addedColumns, "TAGS")
+			require.Contains(t, wh.tables["TRACKS"], "TAGS", "the dropped column is added back")
+		})
+	}
+
+	t.Run("failed append", func(t *testing.T) {
+		api, wh := newFakeHP(), newFakeWarehouse()
+		m := newTestManagerV2(t, api, wh, stats.NOP, nil)
+		file, jobIDs := writeBatch(t, track(1))
+		upload(m, file, jobIDs)
+
+		delete(wh.tables["TRACKS"], "TAGS")
+		api.appendErr = func(restapi.ChannelRef, int) error {
+			return &restapi.APIError{StatusCode: http.StatusNotFound, Code: restapi.CodeTableDoesNotExist}
+		}
+		file, jobIDs = writeBatch(t, track(2))
+		require.Equal(t, jobIDs, upload(m, file, jobIDs).FailedJobIDs)
+		api.appendErr = nil
+
+		file, jobIDs = writeBatch(t, track(3))
+		require.Equal(t, jobIDs, upload(m, file, jobIDs).ImportingJobIDs)
+		require.Contains(t, wh.tables["TRACKS"], "TAGS", "the dropped column is added back")
+	})
+}
+
+// An import written to an account that is no longer the destination's fails, without reopening any channel: the
+// current account's channel of the same name is another one.
+func TestManagerV2AccountChangedMidImport(t *testing.T) {
+	otherAccount := func(m *ManagerV2) {
+		destination := *testHPDestination
+		destination.Config = maps.Clone(testHPDestination.Config)
+		destination.Config["account"] = "ab67890"
+		m.destination = &destination
+	}
+
+	t.Run("the import fails without touching the new account", func(t *testing.T) {
+		api, wh := newFakeHP(), newFakeWarehouse()
+		conf := config.New()
+		m := newTestManagerV2(t, api, wh, stats.NOP, conf)
+		file, jobIDs := writeBatch(t, track(1))
+		importID, infos := importIDOf(t, upload(m, file, jobIDs))
+		require.Equal(t, "XY12345", infos[0].Account, "normalised: account identifiers are case-insensitive")
+
+		rebuilt := newTestManagerV2(t, api, wh, stats.NOP, conf, withState(m.state))
+		otherAccount(rebuilt)
+		api.statusErr = errors.New("the channel's status must not be read") // it would keep the import in progress
+		opens := api.opens
+		res := poll(rebuilt, importID)
+		require.True(t, res.HasFailed)
+		require.Equal(t, opens, api.opens, "nothing reopened")
+		var failed []*importInfo
+		require.NoError(t, jsonrs.Unmarshal([]byte(res.FailedJobParameters), &failed))
+		require.Nil(t, failed[0].FailedJobIds, "all of the import's jobs are retried")
+		require.False(t, failed[0].Aborted)
+	})
+
+	t.Run("imports without an account are polled as before", func(t *testing.T) {
+		api, wh := newFakeHP(), newFakeWarehouse()
+		conf := config.New()
+		m := newTestManagerV2(t, api, wh, stats.NOP, conf)
+		file, jobIDs := writeBatch(t, track(1))
+		_, infos := importIDOf(t, upload(m, file, jobIDs))
+		infos[0].Account = ""
+		raw, err := jsonrs.Marshal(infos)
+		require.NoError(t, err)
+
+		rebuilt := newTestManagerV2(t, api, wh, stats.NOP, conf, withState(m.state))
+		otherAccount(rebuilt)
+		api.statusErr = errors.New("connection reset")
+		require.True(t, poll(rebuilt, string(raw)).InProgress, "the channel's status is read, as before")
+	})
+
+	t.Run("the same account with another casing is the same account", func(t *testing.T) {
+		api, wh := newFakeHP(), newFakeWarehouse()
+		conf := config.New()
+		m := newTestManagerV2(t, api, wh, stats.NOP, conf)
+		file, jobIDs := writeBatch(t, track(1))
+		_, infos := importIDOf(t, upload(m, file, jobIDs))
+		infos[0].Account = "xy12345" // as recorded before accounts were normalised
+		raw, err := jsonrs.Marshal(infos)
+		require.NoError(t, err)
+
+		rebuilt := newTestManagerV2(t, api, wh, stats.NOP, conf, withState(m.state))
+		destination := *testHPDestination
+		destination.Config = maps.Clone(testHPDestination.Config)
+		destination.Config["account"] = " Xy12345 "
+		rebuilt.destination = &destination
+		api.commit()
+		opens := api.opens
+		res := poll(rebuilt, string(raw))
+		require.True(t, res.Complete)
+		require.False(t, res.HasFailed, "the import is checked on its channel, and found committed")
+		require.Equal(t, opens, api.opens, "nothing reopened")
+		require.Contains(t, rebuilt.state.channels, "TRACKS", "the account's channels are kept")
+	})
+}
+
+// When an append fails and its channel can't be reopened, it may still have landed, only its response lost. Its end
+// offset is then recorded on the import: if Snowflake commits it, the chunks accepted before it landed too.
+func TestManagerV2UnconfirmedAppend(t *testing.T) {
+	setup := func(t *testing.T) (m *ManagerV2, api *fakeHP, importID string) {
+		t.Helper()
+		api = newFakeHP()
+		m = newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, config.New(), withMaxChunkRawBytes(1)) // one row per chunk
+		api.appendErr = func(ref restapi.ChannelRef, n int) error {
+			if n != 3 {
+				return nil
+			}
+			// Chunk 2 (job 3) lands, but its response is lost, and the reopen that follows fails.
+			ch := api.channels[api.key(ref)]
+			ch.pending = append(ch.pending, fakeAppend{start: "3", end: "3"})
+			ch.rowSeq++
+			api.openErr = func(restapi.ChannelRef) error {
+				return &restapi.APIError{StatusCode: http.StatusServiceUnavailable}
+			}
+			return &restapi.APIError{StatusCode: http.StatusGatewayTimeout, Message: "timeout"}
+		}
+		file, jobIDs := writeBatch(t, track(1), track(2), track(3), track(4))
+		out := upload(m, file, jobIDs)
+		require.Equal(t, []int64{1, 2}, out.ImportingJobIDs)
+		require.Equal(t, []int64{3, 4}, out.FailedJobIDs, "job 3 is retried: at worst duplicated, never lost")
+		importID, infos := importIDOf(t, out)
+		require.Equal(t, "2", infos[0].Offset)
+		require.Equal(t, "3", infos[0].UnconfirmedOffset)
+		require.True(t, m.state.channels["TRACKS"].isBroken)
+
+		api.appendErr, api.openErr = nil, nil
+		api.commit() // the committed offset is now 3, chunk 2's end offset, not the import's own
+		return m, api, importID
+	}
+	succeeded := func(t *testing.T, m *ManagerV2, res common.PollStatusResponse) {
+		t.Helper()
+		require.False(t, res.InProgress, "confirmed at once, not after the stuck threshold")
+		require.True(t, res.Complete)
+		require.False(t, res.HasFailed, "jobs 1 and 2 landed: retrying them would duplicate them")
+		require.Empty(t, m.state.polled, "the batch settled")
+	}
+
+	t.Run("at the next poll", func(t *testing.T) {
+		m, api, importID := setup(t)
+		opens := api.opens
+		succeeded(t, m, poll(m, importID))
+		require.Equal(t, opens, api.opens, "nothing reopened")
+	})
+
+	t.Run("after a restart", func(t *testing.T) {
+		_, api, importID := setup(t)
+		restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, config.New())
+		succeeded(t, restarted, poll(restarted, importID))
+	})
+}
+
+// rejectRows makes Snowflake report one more rejected row on the table's channel, in the append ending at offset.
+func rejectRows(api *fakeHP, table, offset string) {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	for k, ch := range api.channels {
+		if strings.HasPrefix(k, table+"-STREAMING/") {
+			ch.rowErrors++
+			ch.lastErrorOffset = offset
+		}
+	}
+}
+
+// An import aborted for rows Snowflake rejected stays aborted until its batch is settled and the next one uploaded,
+// whatever happens to the manager or the channel in between.
+func TestManagerV2RejectionsUntilTheBatchSettles(t *testing.T) {
+	t.Run("a manager rebuilt mid-batch keeps the abort", func(t *testing.T) {
+		api, wh := newFakeHP(), newFakeWarehouse()
+		conf := config.New()
+		m := newTestManagerV2(t, api, wh, stats.NOP, conf)
+		page := track(2)
+		page.table = "PAGES"
+		file, jobIDs := writeBatch(t, track(1), page)
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commitTable("TRACKS", 1)
+		rejectRows(api, "TRACKS", "1")
+		require.True(t, poll(m, importID).InProgress, "TRACKS is aborted, PAGES not committed yet")
+
+		// batchrouter rebuilds the manager when the destination's config changes.
+		rebuilt := newTestManagerV2(t, api, wh, stats.NOP, conf, withState(m.state))
+		api.commit()
+		res := poll(rebuilt, importID)
+		require.True(t, res.HasFailed)
+		st := uploadStats(t, rebuilt, file, jobIDs, res.FailedJobParameters)
+		require.Equal(t, []int64{1}, st.Metadata.AbortedKeys, "the rejected rows aren't silently lost")
+		require.Equal(t, []int64{2}, st.Metadata.SucceededKeys)
+	})
+
+	t.Run("a poll repeated after the batch settled still aborts", func(t *testing.T) {
+		api, wh := newFakeHP(), newFakeWarehouse()
+		m := newTestManagerV2(t, api, wh, stats.NOP, nil)
+		file, jobIDs := writeBatch(t, track(1), track(2))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commit()
+		rejectRows(api, "TRACKS", "2")
+		require.True(t, poll(m, importID).HasFailed)
+
+		// e.g. batchrouter failed to write the jobs' statuses, and polls the import again.
+		res := poll(m, importID)
+		require.True(t, res.HasFailed)
+		require.ElementsMatch(t, jobIDs, uploadStats(t, m, file, jobIDs, res.FailedJobParameters).Metadata.AbortedKeys)
+
+		// The next upload starts afresh: the earlier rejections don't concern its import.
+		file, jobIDs = writeBatch(t, track(3))
+		importID, _ = importIDOf(t, upload(m, file, jobIDs))
+		api.commit()
+		require.False(t, poll(m, importID).HasFailed)
+	})
+
+	t.Run("an import found committed when poll reopens its channel is aborted for rows rejected before", func(t *testing.T) {
+		api, wh := newFakeHP(), newFakeWarehouse()
+		now := time.Now()
+		m := newTestManagerV2(t, api, wh, stats.NOP, nil, withClock(func() time.Time { return now }))
+		file, jobIDs := writeBatch(t, track(1), track(2))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		rejectRows(api, "TRACKS", "2")
+		require.True(t, poll(m, importID).InProgress, "the rejection is recorded, the rows aren't committed yet")
+
+		// Past the stuck threshold, the import fails and its channel is reopened; the rows commit just before.
+		now = now.Add(16 * time.Minute)
+		api.openErr = func(restapi.ChannelRef) error {
+			for _, ch := range api.channels {
+				api.commitN(ch, len(ch.pending))
+			}
+			return nil
+		}
+		res := poll(m, importID)
+		require.True(t, res.HasFailed)
+		st := uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
+		require.ElementsMatch(t, jobIDs, st.Metadata.AbortedKeys)
+		require.Empty(t, st.Metadata.SucceededKeys)
+		require.Empty(t, st.Metadata.FailedKeys, "not retried: a retry would duplicate the rows that landed")
+	})
+
+	t.Run("a manager rebuilt mid-batch doesn't restart the stuck pipeline timer", func(t *testing.T) {
+		api, wh := newFakeHP(), newFakeWarehouse()
+		conf := config.New()
+		now := time.Now()
+		clock := withClock(func() time.Time { return now })
+		m := newTestManagerV2(t, api, wh, stats.NOP, conf, clock)
+		file, jobIDs := writeBatch(t, track(1))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.statusErr = errors.New("connection reset")
+		require.True(t, poll(m, importID).InProgress)
+
+		now = now.Add(16 * time.Minute)
+		rebuilt := newTestManagerV2(t, api, wh, stats.NOP, conf, withState(m.state), clock)
+		res := poll(rebuilt, importID)
+		require.False(t, res.InProgress, "stuck since before the rebuild")
+		require.True(t, res.HasFailed)
+	})
+}
+
 func TestResolveImport(t *testing.T) {
 	for _, tc := range []struct {
-		name                                 string
-		committed, appended, first, expected string
-		state                                importState
-		failed                               *failedJobIds
+		name                                              string
+		committed, appended, first, expected, unconfirmed string
+		state                                             importState
+		failed                                            *failedJobIds
 	}{
 		{name: "fresh channel, rows pending", committed: "", appended: "10", first: "1", expected: "10", state: importInProgress},
 		{name: "empty offset, rows not pending", committed: "", appended: "", first: "1", expected: "10", state: importFailed},
@@ -1186,14 +1492,20 @@ func TestResolveImport(t *testing.T) {
 		{name: "earlier higher offset, rows not pending", committed: "9000", appended: "", first: "301", expected: "303", state: importFailed},
 		{name: "committed below the import", committed: "100", appended: "", first: "301", expected: "303", state: importFailed},
 		{name: "no first offset", committed: "4", appended: "", first: "", expected: "10", state: importFailed, failed: &failedJobIds{Start: 5, End: 10}},
+		{name: "unconfirmed append landed, rows appended here", committed: "12", appended: "10", first: "1", expected: "10", unconfirmed: "12", state: importCommitted},
+		{name: "unconfirmed append landed, after a restart", committed: "12", appended: "", first: "1", expected: "10", unconfirmed: "12", state: importCommitted},
+		{name: "unconfirmed append not committed yet", committed: "4", appended: "10", first: "1", expected: "10", unconfirmed: "12", state: importInProgress},
+		{name: "unconfirmed append lost", committed: "4", appended: "", first: "1", expected: "10", unconfirmed: "12", state: importFailed, failed: &failedJobIds{Start: 5, End: 10}},
+		{name: "only the unconfirmed offset itself covers the import", committed: "13", appended: "", first: "1", expected: "10", unconfirmed: "12", state: importFailed},
+		{name: "nothing committed with an unconfirmed offset", committed: "", appended: "", first: "1", expected: "10", unconfirmed: "12", state: importFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			state, failed, _ := resolveImport(tc.committed, tc.appended, tc.first, tc.expected)
+			state, failed, _ := resolveImport(tc.committed, tc.appended, tc.first, tc.expected, tc.unconfirmed)
 			require.Equal(t, tc.state, state)
 			require.Equal(t, tc.failed, failed)
 		})
 	}
-	_, _, err := resolveImport("", "", "", "not a number")
+	_, _, err := resolveImport("", "", "", "not a number", "")
 	require.Error(t, err)
 }
 
@@ -1297,6 +1609,7 @@ func (r recordingManager) GetUploadStats(common.GetUploadStatsInput) common.GetU
 func TestDispatcher(t *testing.T) {
 	var calls []string
 	conf := config.New()
+	conf.Set("BatchRouter.SNOWPIPE_STREAMING.asyncWorker.enabled", true)
 	d, ok := NewManager(conf, logger.NOP, stats.NOP, testHPDestination).(*Dispatcher)
 	require.True(t, ok)
 	d.v1 = recordingManager{name: "v1", calls: &calls}
@@ -1314,6 +1627,7 @@ func TestDispatcher(t *testing.T) {
 	// The workspace setting wins over the global one, and the destination setting over both.
 	calls = nil
 	wsConf := config.New()
+	wsConf.Set("BatchRouter.SNOWPIPE_STREAMING.asyncWorker.enabled", true)
 	wd, ok := NewManager(wsConf, logger.NOP, stats.NOP, testHPDestination).(*Dispatcher)
 	require.True(t, ok)
 	wd.v1 = recordingManager{name: "v1", calls: &calls}
@@ -1353,6 +1667,7 @@ func TestDispatcherIcebergFollowsTheFlag(t *testing.T) {
 
 	var calls []string
 	conf := config.New()
+	conf.Set("BatchRouter.SNOWPIPE_STREAMING.asyncWorker.enabled", true)
 	d, ok := NewManager(conf, logger.NOP, stats.NOP, &destination).(*Dispatcher)
 	require.True(t, ok)
 	d.v1 = recordingManager{name: "v1", calls: &calls}
@@ -1364,6 +1679,37 @@ func TestDispatcherIcebergFollowsTheFlag(t *testing.T) {
 	d.Upload(ctx, &common.AsyncDestinationStruct{})
 	require.Equal(t, []string{"v1.Upload", "v2.Upload"}, calls)
 }
+
+// The high-performance path needs the async worker: without it, uploads stay on the classic path, while imports
+// already started on the high-performance path still finish there.
+func TestDispatcherNeedsAsyncWorker(t *testing.T) {
+	var calls []string
+	conf := config.New()
+	conf.Set("SnowpipeStreaming.highPerformance.enabled", true)
+	d, ok := NewManager(conf, logger.NOP, stats.NOP, testHPDestination).(*Dispatcher)
+	require.True(t, ok)
+	d.v1 = recordingManager{name: "v1", calls: &calls}
+	d.v2 = recordingManager{name: "v2", calls: &calls}
+	warnings := &warnCounter{Logger: logger.NOP}
+	d.logger = warnings
+
+	ctx := context.Background()
+	d.Upload(ctx, &common.AsyncDestinationStruct{})
+	d.Poll(ctx, common.AsyncPoll{ImportId: `[{"channelId":"c","offset":"1","table":"T","version":2}]`})
+	d.GetUploadStats(common.GetUploadStatsInput{FailedJobParameters: `[{"table":"T","version":2}]`})
+	d.Upload(ctx, &common.AsyncDestinationStruct{})
+	d.Upload(ctx, &common.AsyncDestinationStruct{})
+	require.Equal(t, []string{"v1.Upload", "v2.Poll", "v2.GetUploadStats", "v1.Upload", "v1.Upload"}, calls)
+	require.EqualValues(t, 1, warnings.n.Load(), "warned once, not on every upload")
+}
+
+// warnCounter counts the warnings logged.
+type warnCounter struct {
+	logger.Logger
+	n atomic.Int32
+}
+
+func (w *warnCounter) Warnn(string, ...logger.Field) { w.n.Add(1) }
 
 // racingWarehouse simulates another pod adding the same columns: AddColumns fails, but the columns exist afterwards.
 type racingWarehouse struct {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mitchellh/mapstructure"
+	"github.com/samber/lo"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -126,8 +127,15 @@ type (
 		// FirstOffset is the offset of the import's first row. Only set on the high-performance path, where it bounds
 		// which of the channel's committed offsets can belong to this import.
 		FirstOffset string `json:"firstOffset,omitempty"`
+		// UnconfirmedOffset is the end offset of the chunk appended right after the import, when that append failed
+		// and the channel couldn't be reopened to tell whether it landed (e.g. only its response was lost). Only set on
+		// the high-performance path. Chunks land in order, so a committed offset equal to it also covers the import.
+		UnconfirmedOffset string `json:"unconfirmedOffset,omitempty"`
 		// Database is the database the import was written to. Only set on the high-performance path.
 		Database string `json:"database,omitempty"`
+		// Account is the Snowflake account the import was written to. Only set on the high-performance path, where an
+		// import whose account is no longer the destination's fails without touching the new account's channels.
+		Account string `json:"account,omitempty"`
 	}
 
 	// jobImportingParameters are the parameters of an importing job; the batch router stores them under
@@ -180,6 +188,11 @@ func (d *destConfig) Decode(m map[string]any) error {
 		whutils.ToSafeNamespace(whutils.SnowpipeStreaming, d.Namespace),
 	)
 	return nil
+}
+
+// jobIDsOf returns the events' job IDs, in their order.
+func jobIDsOf(events []*event) []int64 {
+	return lo.Map(events, func(e *event, _ int) int64 { return e.Metadata.JobID })
 }
 
 func (e *event) setUUIDTimestamp(formattedTimestamp string) bool {

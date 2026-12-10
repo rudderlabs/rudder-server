@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -33,23 +34,27 @@ const (
 )
 
 // resolveImport decides the state of an import from the channel's committed offset, the offset this process last
-// appended on the channel (empty if unknown, e.g. after a restart or a reopen), and the import's first and expected
-// (last) offsets.
+// appended on the channel (empty if unknown, e.g. after a restart or a reopen), the import's first and expected
+// (last) offsets, and its unconfirmed offset (see [importInfo.UnconfirmedOffset], empty if none).
 //
 // Snowflake reports the end offset of the last committed append, not the highest one, so offsets are compared for
-// equality: the import is committed when the committed offset is its own last offset, and still pending when this
-// process appended up to it. Otherwise its uncommitted rows are gone. If the committed offset falls within the
-// import's own range, the rows up to it landed and only the rest failed; otherwise, e.g. when the import's job IDs
-// are below an offset the channel committed earlier, none of them landed. For a failed import, failed is the range of
-// failed job IDs, or nil when all of the import's jobs failed. An empty committed offset (a fresh channel, or one
-// whose table was replaced) is handled before parsing, never as a number.
-func resolveImport(committed, appended, first, expected string) (state importState, failed *failedJobIds, err error) {
+// equality: the import is committed when the committed offset is its own last offset, or the end offset of the append
+// that followed it with an unknown outcome, and still pending when this process appended up to it. Otherwise its
+// uncommitted rows are gone. If the committed offset falls within the import's own range, the rows up to it landed
+// and only the rest failed; otherwise, e.g. when the import's job IDs are below an offset the channel committed
+// earlier, none of them landed. For a failed import, failed is the range of failed job IDs, or nil when all of the
+// import's jobs failed. An empty committed offset (a fresh channel, or one whose table was replaced) is handled before
+// parsing, never as a number.
+func resolveImport(committed, appended, first, expected, unconfirmed string) (state importState, failed *failedJobIds, err error) {
 	expectedID, err := strconv.ParseInt(expected, 10, 64)
 	if err != nil {
 		return importFailed, nil, fmt.Errorf("parsing expected offset %q: %w", expected, err)
 	}
 	switch {
 	case committed == expected:
+		return importCommitted, nil, nil
+	case unconfirmed != "" && committed == unconfirmed:
+		// The append after the import landed: it was sent on the same channel after the import's rows were accepted.
 		return importCommitted, nil, nil
 	case appended == expected:
 		return importInProgress, nil, nil // appended in this process, not committed yet
@@ -86,6 +91,8 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 	var infos []*importInfo
 	if err := jsonrs.Unmarshal([]byte(pollInput.ImportId), &infos); err != nil {
 		m.logger.Errorn("Failed to unmarshal import id", obskit.Error(err))
+		// Complete, like every other early exit: the batch is over, so its polling state must not leak into the next.
+		m.resetPolling()
 		return common.PollStatusResponse{
 			StatusCode: http.StatusBadRequest,
 			Complete:   true,
@@ -103,19 +110,32 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 		return m.failAll(infos, err)
 	}
 
-	pending := lo.Filter(infos, func(info *importInfo, _ int) bool {
-		_, done := m.polled[info.Table]
-		return !done
-	})
+	pending := make([]*importInfo, 0, len(infos))
+	for _, info := range infos {
+		if _, done := m.state.polled[info.Table]; done {
+			continue
+		}
+		if m.fromOtherAccount(info) {
+			// Its channel is in the old account, where rows may still commit: the current account's channel of the same
+			// name is another one, so it is neither checked nor reopened, and the jobs are retried.
+			m.logger.Warnn("Failing an import written to another account",
+				logger.NewStringField("table", info.Table),
+				logger.NewStringField("channel", info.ChannelID),
+			)
+			m.markFailed(info, nil, "the destination's account changed while the import was in flight")
+			continue
+		}
+		pending = append(pending, info)
+	}
 	m.stats.pollImports.Observe(float64(len(pending)))
 	inProgress := m.checkImports(ctx, destConf.Database, pending)
 	if len(inProgress) > 0 {
 		m.stats.pollingInProgress.Increment()
-		if m.pollingStartTime.IsZero() {
-			m.pollingStartTime = m.now()
+		if m.state.pollingStartTime.IsZero() {
+			m.state.pollingStartTime = m.now()
 			return common.PollStatusResponse{InProgress: true}
 		}
-		duration, threshold := m.now().Sub(m.pollingStartTime), m.config.stuckPipelineTime.Load()
+		duration, threshold := m.now().Sub(m.state.pollingStartTime), m.config.stuckPipelineTime.Load()
 		if duration <= threshold {
 			return common.PollStatusResponse{InProgress: true}
 		}
@@ -129,7 +149,7 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 		}
 	}
 
-	results := lo.Map(infos, func(info *importInfo, _ int) *importInfo { return m.polled[info.Table] })
+	results := lo.Map(infos, func(info *importInfo, _ int) *importInfo { return m.state.polled[info.Table] })
 	isFailed := func(info *importInfo, _ int) bool { return info.Failed }
 	recoverStart := time.Now()
 	m.recoverFailedImports(ctx, destConf.Database, lo.Filter(results, isFailed))
@@ -167,12 +187,12 @@ func (m *ManagerV2) fetchStatuses(ctx context.Context, database string, infos []
 	var (
 		mu       sync.Mutex
 		statuses = make(map[*importInfo]statusResult, len(infos))
+		g        errgroup.Group
 	)
-	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(m.config.pollConcurrency.Load())
 	for _, info := range infos {
 		g.Go(func() error {
-			status, found, err := m.bulkChannelStatus(gctx, pipeOf(info, database), info.ChannelID)
+			status, found, err := m.channelStatus(ctx, pipeOf(info, database), info.ChannelID)
 			if !found {
 				status = nil
 			}
@@ -198,8 +218,11 @@ func (m *ManagerV2) resolve(info *importInfo, res statusResult) importState {
 	switch {
 	case res.err != nil:
 		log.Warnn("Failed to get channel status, polling again", obskit.Error(res.err))
+		logSnowflakeMessage(log, res.err)
 		return importInProgress
 	case res.status == nil:
+		// The channel, or its table, is gone: the table may have been recreated with other columns.
+		m.forgetTableSchema(info.Schema, info.Table)
 		m.stats.nullOffsetRecovery("channel_not_found").Increment()
 		m.markFailed(info, nil, "channel not found")
 		return importFailed
@@ -213,31 +236,29 @@ func (m *ManagerV2) resolve(info *importInfo, res statusResult) importState {
 	if ch != nil {
 		m.recordRowErrors(log, ch, res.status)
 		appended = ch.appendedOffset
+		if committed == "" && ch.committedOffset != "" {
+			// The channel lost its committed offset: its table was replaced, maybe with other columns.
+			m.forgetTableSchema(info.Schema, info.Table)
+		}
 		ch.committedOffset = committed
 	}
 
-	state, failedRange, err := resolveImport(committed, appended, info.FirstOffset, info.Offset)
+	state, failedRange, err := resolveImport(committed, appended, info.FirstOffset, info.Offset, info.UnconfirmedOffset)
 	switch state {
 	case importCommitted:
-		if ch != nil && m.rejectedWithin(ch, info) {
-			reason := fmt.Sprintf("Snowflake rejected %d rows of the import: %s", ch.rejectedRows, ch.lastRejectMessage)
-			log.Warnn("Aborting an import with rows Snowflake rejected", logger.NewIntField("rejectedRows", ch.rejectedRows))
-			m.stats.abortedOnRejection.Count(info.Count)
-			m.markAborted(info, reason)
-			clearRejections(ch)
+		if ch != nil && m.abortIfRejected(log, ch, info) {
 			return importFailed
 		}
-		if ch != nil {
-			clearRejections(ch) // rejections outside the import's offsets came from an earlier append: only counted
-			if ch.appendedOffset == info.Offset && !ch.appendedAt.IsZero() {
-				m.stats.commitLatency.Since(ch.appendedAt)
-			}
+		if ch != nil && ch.appendedOffset == info.Offset && !ch.appendedAt.IsZero() {
+			m.stats.commitLatency.Since(ch.appendedAt)
 		}
-		m.polled[info.Table] = info
+		m.state.polled[info.Table] = info
 	case importFailed:
 		branch := "lost"
 		if committed == "" {
 			branch = "empty_offset"
+			// Nothing committed on a channel that had the import's rows: its table may have been replaced.
+			m.forgetTableSchema(info.Schema, info.Table)
 		}
 		m.stats.nullOffsetRecovery(branch).Increment()
 		log.Warnn("Import failed",
@@ -250,8 +271,9 @@ func (m *ManagerV2) resolve(info *importInfo, res statusResult) importState {
 	return state
 }
 
-func (m *ManagerV2) bulkChannelStatus(ctx context.Context, pipe restapi.PipeRef, channel string) (status *restapi.ChannelStatus, found bool, err error) {
-	defer m.stats.apiTimer("bulk_channel_status")()
+// channelStatus returns the status of one channel; found is false if the channel or its table doesn't exist.
+func (m *ManagerV2) channelStatus(ctx context.Context, pipe restapi.PipeRef, channel string) (status *restapi.ChannelStatus, found bool, err error) {
+	defer m.stats.apiTimer("bulk_channel_status")() // the API's name: one channel is a bulk of one
 	statuses, err := m.api.BulkChannelStatus(ctx, pipe, []string{channel})
 	if isTableGone(err) {
 		// The table was dropped or replaced: rows not committed by then are gone, and waiting can't bring them back.
@@ -286,6 +308,13 @@ func pipeOf(info *importInfo, database string) restapi.PipeRef {
 	return restapi.DefaultPipe(lo.CoalesceOrEmpty(info.Database, database), info.Schema, info.Table)
 }
 
+// fromOtherAccount reports whether the import was written to an account other than the current client's. Imports from
+// before the account was recorded are assumed to be from the current one. Accounts are compared case-insensitively,
+// as Snowflake does, so that imports recorded with another casing still match.
+func (m *ManagerV2) fromOtherAccount(info *importInfo) bool {
+	return info.Account != "" && normalizeAccount(info.Account) != normalizeAccount(m.apiCreds.account)
+}
+
 // channelFor returns the cached channel an import was written to, if this process still has it open.
 func (m *ManagerV2) channelFor(info *importInfo) *hpChannel {
 	ch, ok := m.state.channels[info.Table]
@@ -306,10 +335,15 @@ func (m *ManagerV2) recordRowErrors(log logger.Logger, ch *hpChannel, status *re
 	}
 	ch.rejectedRows += delta
 	ch.lastRejectedOffset = lo.FromPtr(status.LastErrorOffsetUpperBound)
-	ch.lastRejectMessage = lo.FromPtr(status.LastErrorMessage)
 	m.stats.rowErrors.Count(int(delta))
-	// The message is redacted by Snowflake; payloads are never logged.
-	log.Warnn("Snowflake skipped rows", logger.NewIntField("rowErrors", delta), logger.NewStringField("lastError", lo.FromPtr(status.LastErrorMessage)))
+	log.Warnn("Snowflake skipped rows",
+		logger.NewIntField("rowErrors", delta),
+		logger.NewStringField("lastErrorOffset", ch.lastRejectedOffset),
+	)
+	// Snowflake's message can quote the rejected values: debug level only, truncated, and never in a job's error.
+	if message := lo.FromPtr(status.LastErrorMessage); message != "" {
+		log.Debugn("Snowflake's last row error", logger.NewStringField("snowflakeMessage", restapi.TruncateMessage(message)))
+	}
 }
 
 // rejectedWithin reports whether Snowflake rejected rows of the import: the channel's last append with errors ends
@@ -335,19 +369,38 @@ func (m *ManagerV2) rejectedWithin(ch *hpChannel, info *importInfo) bool {
 	return upper >= first && upper <= last
 }
 
+// abortIfRejected aborts a committed import if Snowflake rejected rows of it, and reports whether it did.
+func (m *ManagerV2) abortIfRejected(log logger.Logger, ch *hpChannel, info *importInfo) bool {
+	if !m.rejectedWithin(ch, info) {
+		return false
+	}
+	// Identifiers only: Snowflake's message can quote the rejected values (see recordRowErrors).
+	reason := fmt.Sprintf("Snowflake rejected %d rows of the import into table %s on channel %s, the last one at or below offset %s",
+		ch.rejectedRows, info.Table, ch.ref.Channel, ch.lastRejectedOffset)
+	log.Warnn("Aborting an import with rows Snowflake rejected", logger.NewIntField("rejectedRows", ch.rejectedRows))
+	m.stats.abortedOnRejection.Count(info.Count)
+	m.markAborted(info, reason)
+	return true
+}
+
 func clearRejections(ch *hpChannel) {
-	ch.rejectedRows, ch.lastRejectedOffset, ch.lastRejectMessage = 0, "", ""
+	ch.rejectedRows, ch.lastRejectedOffset = 0, ""
+}
+
+// inheritRejections carries the rejections recorded on the channel a reopen replaces: reopening doesn't undo them.
+func (ch *hpChannel) inheritRejections(from *hpChannel) {
+	ch.rejectedRows, ch.lastRejectedOffset = from.rejectedRows, from.lastRejectedOffset
 }
 
 // markAborted aborts all of the import's jobs: they are reported as aborted, and not retried.
 func (m *ManagerV2) markAborted(info *importInfo, reason string) {
 	info.Failed, info.Aborted, info.FailedJobIds, info.Reason = true, true, nil, reason
-	m.polled[info.Table] = info
+	m.state.polled[info.Table] = info
 }
 
 func (m *ManagerV2) markFailed(info *importInfo, failedRange *failedJobIds, reason string) {
 	info.Failed, info.FailedJobIds, info.Reason = true, failedRange, reason
-	m.polled[info.Table] = info
+	m.state.polled[info.Table] = info
 }
 
 // clearFailure resets an import's failure, before it is resolved again.
@@ -355,36 +408,99 @@ func clearFailure(info *importInfo) {
 	info.Failed, info.Aborted, info.FailedJobIds, info.Reason = false, false, nil, ""
 }
 
-// resetPolling forgets the polling state of the batch, once all its imports reached a terminal state.
+// resetPolling forgets the polling state of the batch, once all its imports reached a terminal state, and before a new
+// batch is uploaded, in case a poll exited early. Rejections are kept until the next upload (see [ManagerV2.Upload]).
 func (m *ManagerV2) resetPolling() {
-	m.pollingStartTime = time.Time{}
-	m.polled = make(map[string]*importInfo)
+	m.state.pollingStartTime = time.Time{}
+	m.state.polled = make(map[string]*importInfo)
+}
+
+// reopening is a channel that recoverFailedImports reopens, with the failed imports written to it, and the outcome.
+type reopening struct {
+	ref     restapi.ChannelRef
+	table   string
+	imports []*importInfo
+	ch      *hpChannel
+	err     error
 }
 
 // recoverFailedImports reopens the channels of failed imports. Reopening discards their uncommitted rows, so the failed
 // jobs can't be committed after being retried. The committed offset at reopen is final: jobs at or below it are
-// committed, and only the jobs above it fail.
+// committed, and only the jobs above it fail. An import found committed is still aborted if Snowflake rejected rows of
+// it, as recorded on the channel before the reopen.
+//
+// Each channel is reopened once, however many of the imports were written to it, and channels are reopened in
+// parallel, pollConcurrency at a time: after a stuck batch, every table's channel is. The pod's channels are only
+// updated afterwards, one channel at a time, in the order of the imports.
 func (m *ManagerV2) recoverFailedImports(ctx context.Context, database string, failed []*importInfo) {
+	reopenings := m.channelsToReopen(database, failed)
+	var g errgroup.Group
+	g.SetLimit(m.config.pollConcurrency.Load())
+	for _, r := range reopenings {
+		g.Go(func() error {
+			r.ch, r.err = m.openChannel(ctx, r.ref)
+			return nil
+		})
+	}
+	_ = g.Wait() // the goroutines never fail: every outcome is in reopenings
+	for _, r := range reopenings {
+		m.recordReopening(r)
+	}
+}
+
+// channelsToReopen returns the channels of the failed imports to reopen, each once, in the order of the imports. The
+// tables' columns are forgotten: their previous channels are invalid or gone, maybe with the tables themselves.
+func (m *ManagerV2) channelsToReopen(database string, failed []*importInfo) []*reopening {
+	var reopenings []*reopening
+	byRef := make(map[restapi.ChannelRef]*reopening)
 	for _, info := range failed {
 		if info.Aborted {
 			continue // its rows committed: nothing to recover, and the abort stands
 		}
-		log := m.logger.Withn(logger.NewStringField("table", info.Table), logger.NewStringField("channel", info.ChannelID))
-		ref := restapi.ChannelRef{PipeRef: pipeOf(info, database), Channel: info.ChannelID}
-		ch, err := m.openChannel(ctx, ref)
-		if err != nil {
-			// The next upload reopens it. Until then nothing else is appended, so the outcome stands.
-			log.Warnn("Failed to reopen channel of failed import", obskit.Error(err))
-			delete(m.state.channels, info.Table)
-			continue
+		if m.fromOtherAccount(info) {
+			continue // its channel is in the old account: nothing in the current one is touched
 		}
-		m.state.channels[info.Table] = ch
+		m.forgetTableSchema(info.Schema, info.Table)
+		ref := restapi.ChannelRef{PipeRef: pipeOf(info, database), Channel: info.ChannelID}
+		r, ok := byRef[ref]
+		if !ok {
+			r = &reopening{ref: ref, table: info.Table}
+			byRef[ref] = r
+			reopenings = append(reopenings, r)
+		}
+		if !slices.Contains(r.imports, info) { // imports are polled by table: one can be listed twice
+			r.imports = append(r.imports, info)
+		}
+	}
+	return reopenings
+}
 
-		state, failedRange, _ := resolveImport(ch.committedOffset, "", info.FirstOffset, info.Offset)
+// recordReopening records a reopened channel in the pod state, and settles each of its imports from the channel's
+// committed offset. A channel that couldn't be reopened is forgotten, and its imports stay failed.
+func (m *ManagerV2) recordReopening(r *reopening) {
+	log := m.logger.Withn(logger.NewStringField("table", r.table), logger.NewStringField("channel", r.ref.Channel))
+	if r.err != nil {
+		// The next upload reopens it. Until then nothing else is appended, so the outcome stands.
+		log.Warnn("Failed to reopen channel of failed import", logger.NewIntField("imports", int64(len(r.imports))), obskit.Error(r.err))
+		logSnowflakeMessage(log, r.err)
+		delete(m.state.channels, r.table)
+		return
+	}
+	if previous := m.channelFor(r.imports[0]); previous != nil {
+		r.ch.inheritRejections(previous)
+		r.ch.chunkRatio = previous.chunkRatio // the rows to come are as compressible after a reopen
+	}
+	m.state.channels[r.table] = r.ch
+
+	for _, info := range r.imports {
+		state, failedRange, _ := resolveImport(r.ch.committedOffset, "", info.FirstOffset, info.Offset, info.UnconfirmedOffset)
 		switch state {
 		case importCommitted:
-			log.Infon("Import committed before its channel was reopened", logger.NewStringField("committedOffset", ch.committedOffset))
 			clearFailure(info)
+			if m.abortIfRejected(log, r.ch, info) {
+				continue
+			}
+			log.Infon("Import committed before its channel was reopened", logger.NewStringField("committedOffset", r.ch.committedOffset))
 		case importFailed:
 			info.FailedJobIds = failedRange
 		}

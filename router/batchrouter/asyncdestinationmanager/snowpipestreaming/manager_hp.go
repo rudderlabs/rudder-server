@@ -2,8 +2,11 @@ package snowpipestreaming
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/rudderlabs/rudder-go-kit/bytesize"
@@ -45,14 +48,17 @@ type (
 		committedOffset string
 		// rowsErrorBaseline is the channel's cumulative rows_error_count when it was opened or last polled.
 		rowsErrorBaseline int64
-		// rejectedRows counts the rows Snowflake rejected since the channel's last import was settled, with the end
-		// offset of the last append that had errors and Snowflake's message. Errors can show up on a poll before the
-		// import commits, so they are kept until it settles.
+		// rejectedRows counts the rows Snowflake rejected since the last upload, with the end offset of the last append
+		// that had errors. Errors can show up on a poll before the import commits, so they are kept until the next
+		// batch is uploaded, and carried over when poll reopens the channel. Snowflake's message isn't kept: it can
+		// quote the rejected values.
 		rejectedRows       int64
 		lastRejectedOffset string
-		lastRejectMessage  string
 		// isBroken is set when an append failed: the channel is reopened before its next append.
 		isBroken bool
+		// chunkRatio is the compression ratio of the rows last sent on the channel, for the next upload's chunks to be
+		// cut to fill a request from the first: see [restapi.WithRatio]. 0 until rows were sent.
+		chunkRatio float64
 	}
 
 	// hpCredentials identifies the Snowflake user an API client was built for.
@@ -79,20 +85,23 @@ type (
 		// newSession opens a session for running SQL in the given namespace.
 		newSession func(destConf *destConfig) warehouseSession
 
-		// state holds the destination's open channels. It outlives the manager, which batchrouter rebuilds whenever
-		// the destination's config changes, so that imports in flight keep their channel's state across a rebuild.
-		// Its mutex serialises Upload and Poll, including across an old and a new manager of the same destination.
-		state            *hpState
-		api              hpAPI
-		apiCreds         hpCredentials
-		schemas          hpSchemas
-		polled           map[string]*importInfo // imports that reached a terminal state, by table
-		pollingStartTime time.Time
+		// state holds the destination's open channels and the polling state of its batch. It outlives the manager,
+		// which batchrouter rebuilds whenever the destination's config changes, so that imports in flight keep their
+		// channel's state across a rebuild. Its mutex serialises Upload and Poll, including across an old and a new
+		// manager of the same destination.
+		state    *hpState
+		api      hpAPI
+		apiCreds hpCredentials
+		schemas  hpSchemas
 
 		config struct {
 			schemaCacheTTL     config.ValueLoader[time.Duration] // cached table schemas are read again after this long
-			maxChunkRawBytes   config.ValueLoader[int]           // uncompressed bytes compressed per chunk attempt
-			pollConcurrency    config.ValueLoader[int]           // concurrent bulk channel status calls per poll
+			maxChunkRawBytes   config.ValueLoader[int]           // uncompressed bytes of a chunk, at most
+			compressionLevel   config.ValueLoader[string]        // zstd level of the chunks: fastest, default, better or best
+			encoderConcurrency config.ValueLoader[int]           // chunks compressed at once by the pod's shared zstd encoder
+			sessionIdleTimeout config.ValueLoader[time.Duration] // an SQL session unused for this long is closed; 0 closes it after every upload
+			sessionMaxAge      config.ValueLoader[time.Duration] // an SQL session opened this long ago is replaced at the next upload; 0 for no limit
+			pollConcurrency    config.ValueLoader[int]           // concurrent channel status calls, then reopens, per poll
 			uploadConcurrency  config.ValueLoader[int]           // tables whose rows are appended at the same time per upload
 			prepareConcurrency config.ValueLoader[int]           // tables prepared (schema, channel) at the same time per upload
 			maxRetries         int                               // retries of a retryable REST call
@@ -104,6 +113,9 @@ type (
 		}
 
 		stats hpStats
+
+		invalidLevelMu     sync.Mutex
+		invalidLevelWarned string // the invalid compression level last warned about
 	}
 )
 
@@ -139,8 +151,6 @@ func withClock(now func() time.Time) hpOpt {
 }
 
 // withMaxChunkRawBytes sets the uncompressed size compressed per chunk attempt, normally set in MB by config.
-//
-//nolint:unparam // tests only need one row per chunk so far
 func withMaxChunkRawBytes(n int) hpOpt {
 	return func(m *ManagerV2) {
 		m.config.maxChunkRawBytes = config.SingleValueLoader(n)
@@ -158,10 +168,16 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 		channelName:  destination.ID + "-" + base.config.instanceID,
 		state:        processHPStates.get(destination.ID),
 		schemas:      hpSchemas{cache: make(map[string]cachedSchema), namespaces: make(map[string]time.Time)},
-		polled:       make(map[string]*importInfo),
 	}
 	m.config.schemaCacheTTL = conf.GetReloadableDurationVar(720, time.Minute, "SnowpipeStreaming.HP.schemaCacheTTL")
-	m.config.maxChunkRawBytes = conf.GetReloadableIntVar(16, int(bytesize.MB), "SnowpipeStreaming.HP.maxChunkRawBytesInMB")
+	// Chunks are cut to compress to about 3.6 MB, 90% of the request limit, at the ratio measured on the table's rows:
+	// 27 MB of realistic event rows, which compress to 0.134 of their size at the default level. A 16 MB bound held
+	// them to 2.1 MB, for 70% more appends, which a table sends one at a time.
+	m.config.maxChunkRawBytes = conf.GetReloadableIntVar(32, int(bytesize.MB), "SnowpipeStreaming.HP.maxChunkRawBytesInMB")
+	m.config.compressionLevel = conf.GetReloadableStringVar(restapi.DefaultCompressionLevel.String(), "SnowpipeStreaming.HP.compressionLevel")
+	m.config.encoderConcurrency = conf.GetReloadableIntVar(restapi.DefaultEncoderConcurrency, 1, "SnowpipeStreaming.HP.encoderConcurrency")
+	m.config.sessionIdleTimeout = conf.GetReloadableDurationVar(5, time.Minute, "SnowpipeStreaming.HP.sessionIdleTimeout")
+	m.config.sessionMaxAge = conf.GetReloadableDurationVar(60, time.Minute, "SnowpipeStreaming.HP.sessionMaxAge")
 	m.config.pollConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.pollConcurrency")
 	m.config.uploadConcurrency = conf.GetReloadableIntVar(8, 1, "SnowpipeStreaming.HP.uploadConcurrency")
 	m.config.prepareConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.prepareConcurrency")
@@ -181,11 +197,12 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 }
 
 func (m *ManagerV2) newSQLSession(destConf *destConfig) warehouseSession {
+	namespace := destConf.Namespace // the session outlives the upload's config
 	return &sqlWarehouseSession{
 		database:  destConf.Database,
-		namespace: destConf.Namespace,
+		namespace: namespace,
 		connect: func(ctx context.Context) (*snowflake.Snowflake, error) {
-			return m.connectSnowflake(ctx, destConf.Namespace)
+			return m.connectSnowflake(ctx, namespace)
 		},
 	}
 }
@@ -228,12 +245,34 @@ func (m *ManagerV2) ensureAPI(destConf *destConfig) error {
 	}
 	m.api, m.apiCreds = api, creds
 	// Channels belong to the account: a new key, user or role keeps writing to the same channels, but another
-	// account has none of them.
-	if m.state.account != creds.account {
+	// account has none of them. The same account spelt with another casing is the same account.
+	if account := normalizeAccount(creds.account); m.state.account != account {
 		clear(m.state.channels)
-		m.state.account = creds.account
+		m.state.account = account
 	}
 	return nil
+}
+
+// normalizeAccount returns the account identifier as compared and recorded on imports: Snowflake account identifiers
+// are case-insensitive. The client is still given the account as configured: its hostname is case-insensitive, and
+// its JWT issuer is upper-cased already.
+func normalizeAccount(account string) string {
+	return strings.ToUpper(strings.TrimSpace(account))
+}
+
+// logSnowflakeMessage logs Snowflake's message for an API error, at debug level only: it can quote rejected values,
+// so it is never part of the error itself, which ends up in the jobs' errors (see [restapi.APIError]).
+func logSnowflakeMessage(log logger.Logger, err error) {
+	apiErr, ok := errors.AsType[*restapi.APIError](err)
+	if !ok || apiErr.Message == "" {
+		return
+	}
+	log.Debugn("Snowflake's error message",
+		logger.NewIntField("statusCode", int64(apiErr.StatusCode)),
+		logger.NewStringField("code", apiErr.Code),
+		logger.NewStringField("requestId", apiErr.RequestID),
+		logger.NewStringField("snowflakeMessage", apiErr.Message),
+	)
 }
 
 func (m *ManagerV2) Transform(job *jobsdb.JobT) (string, error) {

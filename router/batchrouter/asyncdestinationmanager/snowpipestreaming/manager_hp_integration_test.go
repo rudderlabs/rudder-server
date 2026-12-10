@@ -93,6 +93,7 @@ func runHPIntegration(t *testing.T, credsKey string, full bool) {
 
 	t.Run("dispatcher sends the batch on the high-performance path: schema and tables created, rows committed, JSON native", func(t *testing.T) {
 		conf.Set("SnowpipeStreaming.highPerformance.enabled", true)
+		conf.Set(asyncWorkerEnabledKey, true)
 		d := NewManager(conf, logger.NOP, stats.NOP, live.destination)
 
 		file, jobIDs := writeBatch(t, liveTrack(1, "a"), liveTrack(2, "b"), livePage(3), liveTrack(4, "c"))
