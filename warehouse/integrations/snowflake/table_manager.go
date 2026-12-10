@@ -86,10 +86,12 @@ func newIcebergTableManager(externalVolume string) tableManager {
 	}
 }
 
+// createTableQuery never replaces an existing table, as for standard tables: callers racing to create the same table
+// (e.g. several pods loading the same new table) would otherwise drop the rows the others committed.
 func (m *icebergTableManager) createTableQuery(schemaIdentifier, tableName string, columns model.TableSchema) string {
 	baseLocation := whutils.TableLocationPath(schemaIdentifier, tableName)
 	return fmt.Sprintf(
-		`CREATE OR REPLACE ICEBERG TABLE %s.%s ( %v )
+		`CREATE ICEBERG TABLE IF NOT EXISTS %s.%s ( %v )
 		CATALOG = 'SNOWFLAKE'
 		EXTERNAL_VOLUME = %s
 		BASE_LOCATION = %s`,

@@ -2,6 +2,7 @@ package snowpipestreaming
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -153,8 +154,25 @@ func (m *Manager) Now() time.Time {
 	return m.now()
 }
 
+// Transform returns the job's line of the batch file, {"message":<payload>,"metadata":{"job_id":<job ID>}}, as
+// [common.GetMarshalledData] does, but with the payload copied as stored rather than decoded and encoded again: that was
+// most of the time a batch took to build. The payload's numbers, key order and escapes are therefore kept as they are.
+// A payload that isn't a valid JSON object on one line takes [common.GetMarshalledData], which fails as before on what
+// isn't an object.
 func (m *Manager) Transform(job *jobsdb.JobT) (string, error) {
-	return common.GetMarshalledData(string(job.EventPayload), job.JobID)
+	payload := bytes.TrimSpace(job.EventPayload)
+	if len(payload) == 0 || payload[0] != '{' || bytes.ContainsAny(payload, "\r\n") || !jsonrs.Valid(payload) {
+		return common.GetMarshalledData(string(job.EventPayload), job.JobID)
+	}
+	const prefix, metadata, suffix = `{"message":`, `,"metadata":{"job_id":`, `}}`
+	var line strings.Builder
+	line.Grow(len(prefix) + len(payload) + len(metadata) + 20 + len(suffix))
+	line.WriteString(prefix)
+	line.Write(payload)
+	line.WriteString(metadata)
+	line.WriteString(strconv.FormatInt(job.JobID, 10))
+	line.WriteString(suffix)
+	return line.String(), nil
 }
 
 // Upload uploads data to the Snowpipe streaming destination.
@@ -212,9 +230,7 @@ func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) comm
 	includedGroupedEvents, overflowedEvents, oversizedEvents := splitEventsExceedingMaxInsertRequestSize(groupedEvents, maxInsertRequestSizeBytes)
 
 	uploadInfos := lo.MapToSlice(includedGroupedEvents, func(tableName string, tableEvents []*event) *uploadInfo {
-		jobIDs := lo.Map(tableEvents, func(event *event, _ int) int64 {
-			return event.Metadata.JobID
-		})
+		jobIDs := jobIDsOf(tableEvents)
 		latestJobID := lo.MaxBy(tableEvents, func(a, b *event) bool {
 			return a.Metadata.JobID > b.Metadata.JobID
 		})
@@ -306,18 +322,14 @@ func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) comm
 		importInfos = append(importInfos, discardImportInfo)
 	}
 	if len(overflowedEvents) > 0 {
-		failedJobIDs = append(failedJobIDs, lo.Map(overflowedEvents, func(event *event, _ int) int64 {
-			return event.Metadata.JobID
-		})...)
+		failedJobIDs = append(failedJobIDs, jobIDsOf(overflowedEvents)...)
 		// If failed reason is not set, set it to the default reason
 		if failedReason == "" {
 			failedReason = fmt.Sprintf("some events were not uploaded because they exceeded the max insert request size: %d bytes", maxInsertRequestSizeBytes)
 		}
 	}
 	if len(oversizedEvents) > 0 {
-		abortedJobIDs = append(abortedJobIDs, lo.Map(oversizedEvents, func(event *event, _ int) int64 {
-			return event.Metadata.JobID
-		})...)
+		abortedJobIDs = append(abortedJobIDs, jobIDsOf(oversizedEvents)...)
 		if abortReason == "" {
 			abortReason = fmt.Sprintf("some events were aborted because they exceeded the max insert request size: %d bytes", maxInsertRequestSizeBytes)
 		}
@@ -377,6 +389,12 @@ func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) comm
 }
 
 func (m *Manager) eventsFromFile(fileName string, eventsCount int) ([]*event, error) {
+	return m.readEvents(fileName, eventsCount, func(*os.File) (int, error) { return int(m.config.maxBufferCapacity.Load()), nil }, true)
+}
+
+// readEvents reads the batch file's events, one per line. maxLineBytes gives the longest line it can read: a longer one
+// fails the whole read. measureData sets each event's MessageDataByteSize, which only the classic path uses.
+func (m *Manager) readEvents(fileName string, eventsCount int, maxLineBytes func(*os.File) (int, error), measureData bool) ([]*event, error) {
 	file, err := os.Open(fileName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file %s: %w", fileName, err)
@@ -384,12 +402,16 @@ func (m *Manager) eventsFromFile(fileName string, eventsCount int) ([]*event, er
 	defer func() {
 		_ = file.Close()
 	}()
+	maxLine, err := maxLineBytes(file)
+	if err != nil {
+		return nil, fmt.Errorf("sizing lines of file %s: %w", fileName, err)
+	}
 
 	events := make([]*event, 0, eventsCount)
 
 	formattedTS := m.Now().Format(misc.RFC3339Milli)
 	scanner := bufio.NewScanner(file)
-	scanner.Buffer(nil, int(m.config.maxBufferCapacity.Load()))
+	scanner.Buffer(nil, maxLine)
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -399,10 +421,13 @@ func (m *Manager) eventsFromFile(fileName string, eventsCount int) ([]*event, er
 			return nil, fmt.Errorf("failed to unmarshal event: %w", err)
 		}
 		isUUIDTimestampSet := e.setUUIDTimestamp(formattedTS)
+		e.lineBytes = len(line)
 
-		e.MessageDataByteSize = int64(len(gjson.GetBytes(line, "message.data").Raw))
-		if isUUIDTimestampSet {
-			e.MessageDataByteSize += int64(len(formattedTS))
+		if measureData {
+			e.MessageDataByteSize = int64(len(gjson.GetBytes(line, "message.data").Raw))
+			if isUUIDTimestampSet {
+				e.MessageDataByteSize += int64(len(formattedTS))
+			}
 		}
 
 		events = append(events, &e)
@@ -1199,39 +1224,33 @@ func (m *Manager) GetUploadStats(input common.GetUploadStatsInput) common.GetUpl
 		}
 	}
 
-	succeededTables, failedTables := make(map[string]struct{}), make(map[string]*importInfo)
-	for _, info := range importInfos {
-		if info.Failed {
-			failedTables[info.Table] = info
-		} else {
-			succeededTables[info.Table] = struct{}{}
-		}
-	}
-
+	imports := newJobImports(importInfos)
 	var (
 		succeededJobIDs  []int64
 		failedJobIDs     []int64
 		failedJobReasons = make(map[int64]string)
 	)
 	for _, job := range input.ImportingList {
-		table := gjson.GetBytes(job.LastJobStatus.Parameters, "metadata.table")
-		if !table.Exists() {
-			// imports uploaded before the table was stored in job statuses
-			table = gjson.GetBytes(job.EventPayload, "metadata.table")
-		}
-		tableName := table.String()
-		if _, ok := succeededTables[tableName]; ok {
+		table := jobTable(job)
+		info := imports.of(table, job.JobID)
+		switch {
+		case info == nil:
+			// Never the case for the imports of a batch, whose importing jobs each belong to one: retried rather than
+			// left importing.
+			m.logger.Warnn("Failing a job that belongs to none of the batch's imports",
+				logger.NewIntField("jobId", job.JobID),
+				logger.NewStringField("table", table),
+			)
+			failedJobIDs = append(failedJobIDs, job.JobID)
+			failedJobReasons[job.JobID] = errNoImport
+		case !info.Failed:
+			succeededJobIDs = append(succeededJobIDs, job.JobID)
+		case info.FailedJobIds == nil || (job.JobID >= info.FailedJobIds.Start && job.JobID <= info.FailedJobIds.End):
+			failedJobIDs = append(failedJobIDs, job.JobID)
+			failedJobReasons[job.JobID] = info.Reason
+		default:
 			succeededJobIDs = append(succeededJobIDs, job.JobID)
 		}
-		if info, ok := failedTables[tableName]; ok {
-			if info.FailedJobIds == nil || (job.JobID >= info.FailedJobIds.Start && job.JobID <= info.FailedJobIds.End) {
-				failedJobIDs = append(failedJobIDs, job.JobID)
-				failedJobReasons[job.JobID] = info.Reason
-			} else {
-				succeededJobIDs = append(succeededJobIDs, job.JobID)
-			}
-		}
-
 	}
 	return common.GetUploadStatsResponse{
 		StatusCode: http.StatusOK,
@@ -1241,6 +1260,48 @@ func (m *Manager) GetUploadStats(input common.GetUploadStatsInput) common.GetUpl
 			SucceededKeys: succeededJobIDs,
 		},
 	}
+}
+
+// errNoImport is the reason a job is failed when it belongs to none of its batch's imports.
+const errNoImport = "the job belongs to none of the batch's imports"
+
+// jobImports finds the import of each job of a batch, by the job's table and job ID.
+//
+// A table has one import per channel it was sent on: on the high-performance path, one per lane, each holding a
+// contiguous range of the table's job IDs, from [importInfo.FirstOffset] to [importInfo.Offset]. A job belongs to the
+// import of its table whose range holds its ID. An import without a first offset (the classic path's, and the
+// high-performance path's before it recorded one) is its table's only import, and holds all of the table's jobs.
+type jobImports map[string][]*importInfo // by table
+
+func newJobImports(infos []*importInfo) jobImports {
+	byTable := make(jobImports)
+	for _, info := range infos {
+		byTable[info.Table] = append(byTable[info.Table], info)
+	}
+	return byTable
+}
+
+// of returns the import of the job of the given table and job ID, nil if none.
+func (j jobImports) of(table string, jobID int64) *importInfo {
+	var whole *importInfo // the table's import without a range; the last one, as when they were kept by table
+	for _, info := range j[table] {
+		if info.FirstOffset == "" {
+			whole = info
+			continue
+		}
+		first, err := strconv.ParseInt(info.FirstOffset, 10, 64)
+		if err != nil {
+			continue
+		}
+		last, err := strconv.ParseInt(info.Offset, 10, 64)
+		if err != nil {
+			continue
+		}
+		if jobID >= first && jobID <= last {
+			return info
+		}
+	}
+	return whole
 }
 
 func buildCreateChannelRequest(destinationID, partition string, destConf *destConfig, tableName string) *model.CreateChannelRequest {

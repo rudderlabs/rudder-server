@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mitchellh/mapstructure"
+	"github.com/samber/lo"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -83,6 +84,9 @@ type (
 			JobID int64 `json:"job_id"`
 		}
 		MessageDataByteSize int64 `json:"-"` // Added to track the size of message.data field in bytes
+		// lineBytes is the size of the event's line in the batch file: the high-performance path estimates from it how
+		// many chunks a table needs, to tell how many channels to send it on.
+		lineBytes int
 	}
 
 	destConfig struct {
@@ -113,6 +117,28 @@ type (
 		// Marks a specific range of failed job IDs (partial failure).
 		// If all jobs have failed, this field may be nil.
 		FailedJobIds *failedJobIds `json:"failedJobIds,omitempty"`
+		// Aborted is set, with Failed, when the import's jobs must be aborted rather than retried: on the
+		// high-performance path, when Snowflake rejected rows of the import. Retrying would duplicate the rows that
+		// landed, and the rejected ones would be rejected again.
+		Aborted bool `json:"aborted,omitempty"`
+		// Version is the manager version that created the import: absent or 0 means classic (v1),
+		// [versionHP] means the high-performance REST path (v2). Polls always follow the version of the import.
+		Version int `json:"version,omitempty"`
+		// Schema is the namespace the import was written to. Only set on the high-performance path,
+		// where ChannelID is the channel name and the channel is addressed by database, schema and pipe.
+		Schema string `json:"schema,omitempty"`
+		// FirstOffset is the offset of the import's first row. Only set on the high-performance path, where it bounds
+		// which of the channel's committed offsets can belong to this import.
+		FirstOffset string `json:"firstOffset,omitempty"`
+		// UnconfirmedOffset is the end offset of the chunk appended right after the import, when that append failed
+		// and the channel couldn't be reopened to tell whether it landed (e.g. only its response was lost). Only set on
+		// the high-performance path. Chunks land in order, so a committed offset equal to it also covers the import.
+		UnconfirmedOffset string `json:"unconfirmedOffset,omitempty"`
+		// Database is the database the import was written to. Only set on the high-performance path.
+		Database string `json:"database,omitempty"`
+		// Account is the Snowflake account the import was written to. Only set on the high-performance path, where an
+		// import whose account is no longer the destination's fails without touching the new account's channels.
+		Account string `json:"account,omitempty"`
 	}
 
 	// jobImportingParameters are the parameters of an importing job; the batch router stores them under
@@ -138,6 +164,14 @@ type (
 		eventsSchema           whutils.ModelTableSchema
 		discardChannelResponse *model.ChannelResponse
 		latestJobID            int64
+		// rawBytes is the size of the events' lines in the batch file, on the high-performance path: about the size of
+		// the table's rows before compression.
+		rawBytes int
+		// hpEvents are the table's events on the high-performance path, which events is nil on, and rows builds their
+		// rows once the table is prepared. uuidTS is the time the batch was read, which uuid_ts is set to.
+		hpEvents []*hpEvent
+		rows     *hpRows
+		uuidTS   string
 	}
 
 	api interface {
@@ -165,6 +199,11 @@ func (d *destConfig) Decode(m map[string]any) error {
 		whutils.ToSafeNamespace(whutils.SnowpipeStreaming, d.Namespace),
 	)
 	return nil
+}
+
+// jobIDsOf returns the events' job IDs, in their order.
+func jobIDsOf(events []*event) []int64 {
+	return lo.Map(events, func(e *event, _ int) int64 { return e.Metadata.JobID })
 }
 
 func (e *event) setUUIDTimestamp(formattedTimestamp string) bool {
