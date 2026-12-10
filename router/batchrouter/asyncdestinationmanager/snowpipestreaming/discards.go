@@ -83,7 +83,7 @@ func getDiscardedRecordsFromEvent(
 
 // discardRecordsFromEvent is [getDiscardedRecordsFromEvent], with the marshalling of slices to strings made optional:
 // the classic SDK re-parses such strings, whereas the high-performance architecture stores them as text, so the
-// high-performance path keeps them native and prepares values itself (see [prepareValuesHP]).
+// high-performance path keeps them native and prepares values itself (see [prepareValueHP]).
 func discardRecordsFromEvent(
 	log logger.Logger,
 	event *event,

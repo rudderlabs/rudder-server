@@ -135,7 +135,7 @@
     "failed": "",
     "failedReason": "",
     "aborted": "1000,1017,2500,3999",
-    "abortReason": "marshalling event: sonnet: unsupported value: NaN",
+    "abortReason": "marshalling event: encoding the value of REVENUE: decoding: strconv.ParseFloat: parsing \"1e400\": value out of range",
     "importOffset": "3998",
     "importFirstOffset": "1001",
     "importCount": 2996,
@@ -150,7 +150,7 @@
     "failed": "1001-1016,1018-2499,2501-3998",
     "failedReason": "append failed",
     "aborted": "1000,1017,2500,3999",
-    "abortReason": "marshalling event: sonnet: unsupported value: NaN",
+    "abortReason": "marshalling event: encoding the value of REVENUE: decoding: strconv.ParseFloat: parsing \"1e400\": value out of range",
     "reopened": true
   }
 }
