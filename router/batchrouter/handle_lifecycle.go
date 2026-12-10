@@ -242,10 +242,6 @@ func (brt *Handle) setupReloadableVars() {
 	brt.warehouseServiceMaxRetryTime = config.GetReloadableDurationVar(3, time.Hour, "BatchRouter.warehouseServiceMaxRetryTime", "BatchRouter.warehouseServiceMaxRetryTimeinHr")
 	brt.datePrefixOverride = config.GetReloadableStringVar("", "BatchRouter.datePrefixOverride")
 	brt.customDatePrefix = config.GetReloadableStringVar("", "BatchRouter.customDatePrefix")
-	// Each iteration of getImportingJobs reads up to JobsDB.dsLimit datasets, and the cap only guards against a loop
-	// that never ends. An async worker loads the importing jobs of its destination once, at start, so jobs past the cap
-	// stay importing until the next start: keep the cap far above the number of datasets a dataplane can have.
-	brt.maxImportingQueryIterations = config.GetReloadableIntVar(200, 1, "BatchRouter."+brt.destType+".maxImportingQueryIterations", "BatchRouter.maxImportingQueryIterations")
 	brt.writeImportIDRefs = config.GetReloadableBoolVar(false, "BatchRouter."+brt.destType+".writeImportIdRefs", "BatchRouter.writeImportIdRefs")
 }
 

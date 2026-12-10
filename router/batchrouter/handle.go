@@ -110,7 +110,6 @@ type Handle struct {
 	transformerURL               string
 	datePrefixOverride           config.ValueLoader[string]
 	customDatePrefix             config.ValueLoader[string]
-	maxImportingQueryIterations  config.ValueLoader[int]
 	writeImportIDRefs            config.ValueLoader[bool]
 
 	drainer routerutils.Drainer

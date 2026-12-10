@@ -33,7 +33,6 @@ func (brt *Handle) getImportingJobs(ctx context.Context, augmentQueryParams func
 	var stop bool
 	var moreToken any
 	var iterations int
-	maxIterations := brt.maxImportingQueryIterations.Load()
 
 	for !stop {
 		jobsLimit := limit - len(jobsResult.Jobs)
@@ -56,21 +55,9 @@ func (brt *Handle) getImportingJobs(ctx context.Context, augmentQueryParams func
 		moreToken = r.More
 		iterations++
 		stop = len(jobsResult.Jobs) == limit || // stop when we have enough jobs
-			(len(r.Jobs) == 0 && !r.DSLimitsReached) || // or we are confident there are no more jobs to fetch
-			iterations == maxIterations // or we have reached max iterations
+			(len(r.Jobs) == 0 && !r.DSLimitsReached) // or we are confident there are no more jobs to fetch
 	}
 	brt.asyncGetImportingIterations.Observe(float64(iterations))
-
-	if iterations == maxIterations {
-		// This is a safeguard against infinite loops and should never be hit under normal
-		// circumstances. If we are here, the loop was cut short by the iteration cap and there
-		// may still be importing jobs left unfetched.
-		brt.logger.Warnn("GetImportingJobs reached the maximum iteration count, importing jobs may have been left unfetched",
-			logger.NewIntField("iterations", int64(iterations)),
-			logger.NewIntField("maxIterations", int64(maxIterations)),
-			obskit.DestinationType(brt.destType),
-		)
-	}
 	return jobsResult, nil
 }
 
