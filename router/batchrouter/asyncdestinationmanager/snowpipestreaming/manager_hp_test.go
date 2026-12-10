@@ -28,6 +28,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 	"weak"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -2254,7 +2255,7 @@ func incompressibleTableData(n, size int, seed uint64) []map[string]any {
 // testHPEvents returns events of the table of the given columns, with the given data, as reading their batch file
 // returns them. Job IDs start at firstJobID and increase by one.
 func testHPEvents(table string, columns map[string]string, firstJobID int64, data []map[string]any) []*hpEvent {
-	shared := &hpColumns{types: columns}
+	shared := testColumns(columns)
 	events := make([]*hpEvent, len(data))
 	for i, d := range data {
 		raw, err := jsonrs.Marshal(d)
@@ -2264,6 +2265,24 @@ func testHPEvents(table string, columns map[string]string, firstJobID int64, dat
 		events[i] = &hpEvent{data: raw, columns: shared, table: table, jobID: firstJobID + int64(i), lineBytes: len(raw) + 200}
 	}
 	return events
+}
+
+// testColumns returns the given columns as reading a batch file returns them.
+func testColumns(columns map[string]string) *hpColumns {
+	c := &hpColumns{}
+	for _, name := range slices.Sorted(maps.Keys(columns)) {
+		c.columns = append(c.columns, columnType{name: name, typ: columns[name]})
+	}
+	return c
+}
+
+// columnsMap returns the columns by name, as decoding them into a map returns them.
+func columnsMap(c *hpColumns) map[string]string {
+	m := make(map[string]string, len(c.columns))
+	for _, column := range c.columns {
+		m[column.name] = column.typ
+	}
+	return m
 }
 
 // newTestDataEvent returns an event of the TRACKS table with the given data and no columns.
@@ -4334,7 +4353,7 @@ func refDecoded(tb testing.TB, e *hpEvent, uuidTS string) *event {
 	var decoded event
 	decoded.Metadata.JobID, decoded.Message.Metadata.Table = e.jobID, e.table
 	if e.columns != nil {
-		decoded.Message.Metadata.Columns = maps.Clone(e.columns.types)
+		decoded.Message.Metadata.Columns = columnsMap(e.columns)
 	}
 	if e.data != nil {
 		require.NoError(tb, jsonrs.Unmarshal(e.data, &decoded.Message.Data))
@@ -4885,6 +4904,14 @@ func TestReadBatch(t *testing.T) {
 		events, err := read(t, "")
 		require.NoError(t, err)
 		require.Empty(t, events)
+	})
+	t.Run("columns by name, as decoding them into a map returns them, their names shared", func(t *testing.T) {
+		events, err := read(t, hpLine("T", `{"B":"string","A":"int","B":"float"}`, "", 1)+"\n"+hpLine("T", `{"A":"int","C":"string"}`, "", 2))
+		require.NoError(t, err)
+		require.Equal(t, []columnType{{name: "A", typ: "int"}, {name: "B", typ: "float"}}, events[0].columns.columns, "the last of the same name")
+		require.Equal(t, []columnType{{name: "A", typ: "int"}, {name: "C", typ: "string"}}, events[1].columns.columns)
+		require.Same(t, unsafe.StringData(events[0].columns.columns[0].name), unsafe.StringData(events[1].columns.columns[0].name),
+			"the columns read by a decoder share their names")
 	})
 	for _, c := range []struct{ name, content string }{
 		{name: "invalid JSON", content: `{"message":` + "\n"},

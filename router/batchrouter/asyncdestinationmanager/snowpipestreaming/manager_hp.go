@@ -690,10 +690,16 @@ type hpEvent struct {
 	lineBytes int // the size of the event's line: see [uploadInfo.rawBytes]
 }
 
-// hpColumns are the columns of events, with their types. The events of a table mostly have the same, which they share.
+// hpColumns are the columns of events, with their types, by name. The events of a table mostly have the same, which
+// they share. A list rather than a map, as the columns are only ever gone through, their names and types shared with the
+// other columns read by the same decoder (see [lineDecoder.intern]): a batch's events may have hundreds of thousands of
+// different columns, with the same few names.
 type hpColumns struct {
-	types map[string]string
+	columns []columnType
 }
+
+// columnType is a column with its type.
+type columnType struct{ name, typ string }
 
 // hpEventLine is what is decoded of a line of the batch file: the event but for its data, which is kept as its JSON.
 // Its fields are those of [event], so that a line is read as the classic path reads it, or fails as it does.
@@ -732,7 +738,7 @@ func (m *ManagerV2) readBatch(fileName string, eventsCount int) ([]*hpEvent, str
 	decoders := make([]*lineDecoder, runtime.GOMAXPROCS(0))
 	columns := &columnsCache{}
 	for i := range decoders {
-		decoders[i] = &lineDecoder{shared: columns, local: make(map[string]*hpColumns)}
+		decoders[i] = &lineDecoder{shared: columns, local: make(map[string]*hpColumns), names: make(map[string]string)}
 	}
 	buf := make([]byte, readBlockBytes)
 	pending := 0 // bytes of a line not read whole yet, at the start of buf
@@ -800,9 +806,11 @@ func decodeLines(events []*hpEvent, block []byte, decoders []*lineDecoder) ([]*h
 
 // lineDecoder decodes lines of the batch file, one at a time.
 type lineDecoder struct {
-	line   hpEventLine
-	shared *columnsCache
-	local  map[string]*hpColumns // the columns this decoder found, by their JSON, not to lock the cache for each line
+	line    hpEventLine
+	shared  *columnsCache
+	local   map[string]*hpColumns // the columns this decoder found, by their JSON, not to lock the cache for each line
+	names   map[string]string     // the column names and types this decoder found, each kept once: see [lineDecoder.intern]
+	decoded map[string]string     // reused: the columns being decoded
 }
 
 // decodeAll decodes the lines of part, which ends with the end of a line, as a scanner of lines splits them: by \n, a
@@ -856,12 +864,40 @@ func (d *lineDecoder) columns(raw []byte) (*hpColumns, error) {
 	if c, ok := d.local[string(raw)]; ok {
 		return c, nil
 	}
-	c, err := d.shared.get(raw)
+	c, err := d.shared.get(raw, d.decodeColumns)
 	if err != nil {
 		return nil, err
 	}
 	d.local[string(raw)] = c
 	return c, nil
+}
+
+// decodeColumns decodes columns as decoding them into a map does (of the columns of the same name, the last one), and
+// returns them by name, their names and types interned.
+func (d *lineDecoder) decodeColumns(raw []byte) (*hpColumns, error) {
+	if d.decoded == nil {
+		d.decoded = make(map[string]string)
+	}
+	clear(d.decoded)
+	if err := jsonrs.Unmarshal(raw, &d.decoded); err != nil {
+		return nil, err
+	}
+	c := &hpColumns{columns: make([]columnType, 0, len(d.decoded))}
+	for name, typ := range d.decoded {
+		c.columns = append(c.columns, columnType{name: d.intern(name), typ: d.intern(typ)})
+	}
+	slices.SortFunc(c.columns, func(a, b columnType) int { return strings.Compare(a.name, b.name) })
+	return c, nil
+}
+
+// intern returns the decoder's string equal to s, s itself the first time: the columns of a batch's events share their
+// names and types rather than each holding a copy of them.
+func (d *lineDecoder) intern(s string) string {
+	if kept, ok := d.names[s]; ok {
+		return kept
+	}
+	d.names[s] = s
+	return s
 }
 
 // columnsCache holds the columns of a batch's events, by their JSON, for the events of the same columns to share them.
@@ -873,13 +909,13 @@ type columnsCache struct {
 
 // get returns the columns of the given JSON. When two decoders decode the same columns at once, the first to store them
 // wins, for the events of the same columns to share them still.
-func (c *columnsCache) get(raw []byte) (*hpColumns, error) {
+func (c *columnsCache) get(raw []byte, decode func([]byte) (*hpColumns, error)) (*hpColumns, error) {
 	key := string(raw)
 	if columns, ok := c.byJSON.Load(key); ok {
 		return columns.(*hpColumns), nil
 	}
-	decoded := &hpColumns{}
-	if err := jsonrs.Unmarshal(raw, &decoded.types); err != nil {
+	decoded, err := decode(raw)
+	if err != nil {
 		return nil, err
 	}
 	columns, _ := c.byJSON.LoadOrStore(key, decoded)
@@ -896,7 +932,8 @@ func schemaOfColumns(events []*hpEvent) whutils.ModelTableSchema {
 			continue
 		}
 		last = e.columns
-		for column, typ := range e.columns.types {
+		for _, c := range e.columns.columns {
+			column, typ := c.name, c.typ
 			if _, ok := schema[column]; !ok {
 				schema[column] = typ
 			}
