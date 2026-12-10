@@ -97,6 +97,8 @@ func BenchmarkFindWorkerSlot(b *testing.B) {
 					config.SingleValueLoader(scalingFactor),
 					noOfJobsPerChannel,
 					config.SingleValueLoader(dynamicMinSize),
+					config.SingleValueLoader(1),
+					func() bool { return false },
 				)
 				return newWorkerBuffer(maxNoOfJobsPerChannel, calc, newBufferStats()), calc()
 			},
@@ -113,6 +115,8 @@ func BenchmarkFindWorkerSlot(b *testing.B) {
 					config.SingleValueLoader(scalingFactor),
 					noOfJobsPerChannel,
 					config.SingleValueLoader(dynamicMinSize),
+					config.SingleValueLoader(1),
+					func() bool { return false },
 				)
 				return newWorkerBuffer(maxNoOfJobsPerChannel, calc, newBufferStats()), calc()
 			},

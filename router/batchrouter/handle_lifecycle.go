@@ -38,6 +38,8 @@ import (
 	"github.com/rudderlabs/rudder-server/services/transientsource"
 	"github.com/rudderlabs/rudder-server/utils/crash"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
 	"github.com/rudderlabs/rudder-server/warehouse/client"
@@ -364,10 +366,21 @@ func (brt *Handle) crashRecover() {
 				brt.jobsDB.JournalDeleteEntry(entry.OpID)
 				continue
 			}
+			if err := testconfig.CheckObjectStorage(brt.conf, stats.Default, testconfig.Dest{
+				Type: brt.destType,
+				ID:   object.DestinationID,
+			}, object.Provider, object.Config); err != nil {
+				// The journaled config is refused, so its files cannot be listed. The entry stays so that
+				// recovery runs normally once the refusal no longer applies; recovery is what keeps events
+				// already uploaded before the crash from being uploaded again.
+				continue
+			}
+			dialer := privateip.NewFileManagerDialer(brt.conf, object.Provider)
 			downloader, err := brt.fileManagerFactory(&filemanager.Settings{
 				Provider: object.Provider,
 				Config:   object.Config,
 				Conf:     brt.conf,
+				Dialer:   dialer,
 			})
 			if err != nil {
 				panic(err)

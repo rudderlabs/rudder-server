@@ -13,6 +13,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
+	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
 const (
@@ -63,6 +64,13 @@ func Validate(ctx context.Context, req *model.ValidationRequest) (*model.Validat
 	f, ok := validationFunctions()[req.Path]
 	if !ok {
 		return res, fmt.Errorf("invalid path: %s", req.Path)
+	}
+
+	// The destination type comes from the request, so reject unknown types before it is used anywhere.
+	destType := req.Destination.DestinationDefinition.Name
+	if _, ok := warehouseutils.PseudoWarehouseDestinationMap[destType]; !ok {
+		res.Error = fmt.Sprintf("unsupported destination type: %q", destType)
+		return res, nil
 	}
 
 	result, requestError := f.Func(ctx, req.Destination, req.Step)

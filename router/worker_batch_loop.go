@@ -6,6 +6,7 @@ import (
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/rudder-go-kit/stats/metric"
 
 	"github.com/rudderlabs/rudder-server/router/types"
 )
@@ -21,6 +22,7 @@ type workerBatchLoop struct {
 	process                  func(destinationJobs []types.DestinationJobT)               // function to process the transformed destination jobs
 	acceptWorkerJob          func(workerJob workerJob) *types.RouterJobT                 // function to accept a worker job and return a router job if applicable
 	throughputStat           stats.Histogram                                             // stat to record throughput of the loop
+	maxJobsPerCall           metric.SimpleMovingAverage                                  // average of the most jobs a transformer call carried per batch, observed after each transform that returns destination jobs
 }
 
 // runLoop processes jobs from the input channel, batching them if it is enabled.
@@ -43,6 +45,13 @@ func (wl *workerBatchLoop) runLoop() {
 				destinationJobs = wl.batchTransform(routerJobs)
 			} else {
 				destinationJobs = wl.transform(routerJobs)
+			}
+			if len(destinationJobs) > 0 {
+				maxJobs := 1
+				for i := range destinationJobs {
+					maxJobs = max(maxJobs, len(destinationJobs[i].JobMetadataArray))
+				}
+				wl.maxJobsPerCall.Observe(float64(maxJobs))
 			}
 			wl.process(destinationJobs)
 			captureThroughput(start, len(routerJobs))

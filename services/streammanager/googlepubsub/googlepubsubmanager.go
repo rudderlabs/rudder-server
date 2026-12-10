@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -22,18 +24,27 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/googleutil"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
 	"github.com/rudderlabs/rudder-server/utils/backoffvoid"
+	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 type PubSubConfig struct {
-	Credentials     string              `json:"credentials"`
-	ProjectId       string              `json:"projectId"`
-	EventToTopicMap []map[string]string `json:"eventToTopicMap"`
-	TestConfig      TestConfig          `json:"testConfig"`
+	Credentials                          string              `json:"credentials"`
+	ProjectId                            string              `json:"projectId"`
+	EventToTopicMap                      []map[string]string `json:"eventToTopicMap"`
+	TestConfig                           TestConfig          `json:"testConfig"`
+	AuthMethod                           string              `json:"authMethod"`
+	WorkloadIdentityProjectNumber        string              `json:"workloadIdentityProjectNumber"`
+	WorkloadIdentityPoolID               string              `json:"workloadIdentityPoolId"`
+	WorkloadIdentityProviderID           string              `json:"workloadIdentityProviderId"`
+	WorkloadIdentityTargetServiceAccount string              `json:"workloadIdentityTargetServiceAccount"`
 }
 
 type TestConfig struct {
@@ -65,6 +76,13 @@ type GooglePubSubProducer struct {
 
 // NewProducer creates a producer based on destination config
 func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*GooglePubSubProducer, error) {
+	return newProducer(config.Default, stats.Default, destination, o)
+}
+
+func newProducer(conf *config.Config, stat stats.Stats, destination *backendconfig.DestinationT, o common.Opts) (*GooglePubSubProducer, error) {
+	if err := testconfig.CheckField(conf, stat, testconfig.DestOf(destination), destination.Config, testconfig.TestConfigField); err != nil {
+		return nil, fmt.Errorf("[GooglePubSub] invalid destination config :: %w", err)
+	}
 	var pubsubConfig PubSubConfig
 	ctx := context.Background()
 	jsonConfig, err := jsonrs.Marshal(destination.Config)
@@ -81,12 +99,33 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Googl
 	var client *pubsub.Client
 	var options []option.ClientOption
 	if pubsubConfig.TestConfig.Endpoint != "" { // Normal configuration requires credentials
-		opts := []option.ClientOption{
+		options = append(options,
 			option.WithoutAuthentication(),
 			option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
 			option.WithEndpoint(pubsubConfig.TestConfig.Endpoint),
+		)
+		// A custom gRPC dialer bypasses gRPC's proxy support, so it is only installed when blocking is enabled.
+		if privateip.Enabled(conf, destination.DestinationDefinition.Name) {
+			dialer := privateip.NewDialer(conf, destination.DestinationDefinition.Name)
+			options = append(options, option.WithGRPCDialOption(grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "tcp", addr)
+			})))
 		}
-		options = append(options, opts...)
+	} else if pubsubConfig.AuthMethod == googleutil.AuthMethodWorkloadIdentityFederation {
+		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(conf)
+		ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
+			ProjectNumber:        pubsubConfig.WorkloadIdentityProjectNumber,
+			PoolID:               pubsubConfig.WorkloadIdentityPoolID,
+			ProviderID:           pubsubConfig.WorkloadIdentityProviderID,
+			TargetServiceAccount: pubsubConfig.WorkloadIdentityTargetServiceAccount,
+			WorkspaceID:          destination.WorkspaceID,
+			RoleARN:              roleARN,
+			Region:               region,
+		}, []string{pubsub.ScopePubSub})
+		if err != nil {
+			return nil, fmt.Errorf("creating Google Pub/Sub workload identity credentials: %w", err)
+		}
+		options = append(options, option.WithTokenSource(ts))
 	} else if !googleutil.ShouldSkipCredentialsInit(pubsubConfig.Credentials) { // Test configuration requires a custom endpoint
 		credsBytes := []byte(pubsubConfig.Credentials)
 		if err := googleutil.CompatibleServiceAccountJSON(credsBytes); err != nil {
@@ -174,7 +213,7 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 	if pbs == nil {
 		respStatus = "Failure"
 		responseMessage = "[GooglePubSub] error :: Could not create producer"
-		return 400, respStatus, responseMessage
+		return http.StatusBadRequest, respStatus, responseMessage
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), pbs.opts.Timeout)
 	defer cancel()
@@ -185,13 +224,13 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 	} else {
 		respStatus = "Failure"
 		responseMessage = "[GooglePubSub] error :: message from payload not found"
-		return 400, respStatus, responseMessage
+		return http.StatusBadRequest, respStatus, responseMessage
 	}
 	value, err := jsonrs.Marshal(data)
 	if err != nil {
 		respStatus = "Failure"
 		pkgLogger.Errorn("[GooglePubSub] error", obskit.Error(err))
-		statusCode := 400
+		statusCode := http.StatusBadRequest
 		responseMessage = "[GooglePubSub] error  :: " + err.Error()
 		return statusCode, respStatus, responseMessage
 	}
@@ -199,24 +238,24 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 	if parsedJSON.Get("topicId").Value() == nil {
 		respStatus = "Failure"
 		responseMessage = "[GooglePubSub] error  :: Topic Id not found"
-		return 400, respStatus, responseMessage
+		return http.StatusBadRequest, respStatus, responseMessage
 	}
 	topicIdString, ok := parsedJSON.Get("topicId").Value().(string)
 	if !ok {
 		respStatus = "Failure"
 		responseMessage = "[GooglePubSub] error :: Could not parse topic id to string"
 		pkgLogger.Errorn("[GooglePubSub] response error", logger.NewStringField("responseMessage", responseMessage))
-		statusCode := 400
+		statusCode := http.StatusBadRequest
 		return statusCode, respStatus, responseMessage
 	}
 	if topicIdString == "" {
 		respStatus = "Failure"
 		responseMessage = "[GooglePubSub] error :: empty topic id string"
-		return 400, respStatus, responseMessage
+		return http.StatusBadRequest, respStatus, responseMessage
 	}
 	topic := pbs.topicMap[topicIdString]
 	if topic == nil {
-		statusCode = 400
+		statusCode = http.StatusBadRequest
 		responseMessage = "[GooglePubSub] error :: Topic not found in project"
 		respStatus = "Failure"
 		return statusCode, respStatus, responseMessage
@@ -249,7 +288,7 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
-			statusCode = 504
+			statusCode = http.StatusGatewayTimeout
 		} else {
 			statusCode = getError(err)
 		}
@@ -260,7 +299,7 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 		responseMessage = "Message publish with serverID" + serverID
 	}
 	respStatus = "Success"
-	return 200, respStatus, responseMessage
+	return http.StatusOK, respStatus, responseMessage
 }
 
 // Close closes a given producer
@@ -279,10 +318,16 @@ func (producer *GooglePubSubProducer) Close() error {
 	return err
 }
 
+// statusClientClosedRequest is the non-standard 499 Client Closed Request status, which net/http has no constant for.
+const statusClientClosedRequest = 499
+
 func getError(err error) (statusCode int) {
+	if status.Code(err) == codes.Unauthenticated && strings.Contains(status.Convert(err).Message(), "per-RPC creds failed") {
+		return http.StatusServiceUnavailable
+	}
 	switch status.Code(err) {
 	case codes.Canceled:
-		statusCode = 499
+		statusCode = statusClientClosedRequest
 	case codes.Unknown:
 	case codes.InvalidArgument:
 	case codes.FailedPrecondition:
@@ -290,25 +335,25 @@ func getError(err error) (statusCode int) {
 	case codes.OutOfRange:
 	case codes.Unimplemented:
 	case codes.DataLoss:
-		statusCode = 400
+		statusCode = http.StatusBadRequest
 	case codes.DeadlineExceeded:
-		statusCode = 504
+		statusCode = http.StatusGatewayTimeout
 	case codes.NotFound:
-		statusCode = 404
+		statusCode = http.StatusNotFound
 	case codes.AlreadyExists:
-		statusCode = 409
+		statusCode = http.StatusConflict
 	case codes.PermissionDenied:
-		statusCode = 403
+		statusCode = http.StatusForbidden
 	case codes.ResourceExhausted:
-		statusCode = 429
+		statusCode = http.StatusTooManyRequests
 	case codes.Internal:
-		statusCode = 500
+		statusCode = http.StatusInternalServerError
 	case codes.Unavailable:
-		statusCode = 503
+		statusCode = http.StatusServiceUnavailable
 	case codes.Unauthenticated:
-		statusCode = 401
+		statusCode = http.StatusUnauthorized
 	default:
-		statusCode = 400
+		statusCode = http.StatusBadRequest
 	}
 	return statusCode
 }

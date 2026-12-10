@@ -2,12 +2,19 @@ package bqstream_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -27,6 +34,7 @@ import (
 	mock_bqstream "github.com/rudderlabs/rudder-server/mocks/services/streammanager/bqstream"
 	"github.com/rudderlabs/rudder-server/services/streammanager/bqstream"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	bqhelper "github.com/rudderlabs/rudder-server/warehouse/integrations/bigquery/testhelper"
 )
 
@@ -424,4 +432,60 @@ func TestProduceFailedCase(t *testing.T) {
 	assert.Equal(t, 400, statusCode)
 	assert.Equal(t, "Failure", statusMsg)
 	assert.Contains(t, respMsg, "error in unmarshalling data")
+}
+
+func TestProduceBlocksPrivateIPTokenURI(t *testing.T) {
+	initBQTest()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+
+	var tokenRequests atomic.Int64
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tokenRequests.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer tokenSrv.Close()
+
+	creds, err := jsonrs.Marshal(map[string]string{
+		"type":           "service_account",
+		"project_id":     "my-project",
+		"private_key_id": "key-id",
+		"private_key":    string(keyPEM),
+		"client_email":   "producer@my-project.iam.gserviceaccount.com",
+		"client_id":      "1234",
+		"token_uri":      tokenSrv.URL,
+	})
+	require.NoError(t, err)
+
+	produce := func(t *testing.T, blockPrivateIPs bool) (int, string) {
+		config.Set("Router.BQSTREAM.blockPrivateIPs", blockPrivateIPs)
+		t.Cleanup(config.Reset)
+		tokenRequests.Store(0)
+		producer, err := bqstream.NewProducer(&backendconfig.DestinationT{
+			Config:                map[string]any{"Credentials": string(creds), "ProjectId": "my-project"},
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "BQSTREAM"},
+		}, common.Opts{Timeout: 10 * time.Second})
+		require.NoError(t, err)
+		defer func() { _ = producer.Close() }()
+		statusCode, respStatus, responseMessage := producer.Produce([]byte(`{"datasetId":"dataset","tableId":"table","properties":{"id":"1"}}`), nil)
+		require.Equal(t, "Failure", respStatus)
+		return statusCode, responseMessage
+	}
+
+	t.Run("blocked", func(t *testing.T) {
+		statusCode, responseMessage := produce(t, true)
+		require.Equal(t, http.StatusForbidden, statusCode)
+		require.Contains(t, responseMessage, privateip.ErrDenied.Error())
+		require.Zero(t, tokenRequests.Load())
+	})
+
+	t.Run("allowed", func(t *testing.T) {
+		statusCode, responseMessage := produce(t, false)
+		require.NotEqual(t, http.StatusForbidden, statusCode)
+		require.NotContains(t, responseMessage, privateip.ErrDenied.Error())
+		require.Positive(t, tokenRequests.Load())
+	})
 }

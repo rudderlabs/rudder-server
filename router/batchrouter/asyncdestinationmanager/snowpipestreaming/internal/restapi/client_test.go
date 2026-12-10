@@ -893,14 +893,28 @@ func TestStream(t *testing.T) {
 		const maxBody = 1_000_000
 		rows := benchRows(12_000, false, 10)
 		c := &Chunker{maxRawBytes: 32 << 20, maxBodyBytes: maxBody}
-		var last Chunk
-		first := c.Stream(func(ch Chunk) { last = ch }, func(int) {})
+		var emitted []Chunk
+		first := c.Stream(func(ch Chunk) { emitted = append(emitted, ch) }, func(int) {})
 		for _, row := range rows[:6000] {
 			first.Add(row)
 		}
 		first.Flush()
 		ratio := first.Ratio()
-		require.InDelta(t, 0.75, ratio, 0.02, "the ratio of the full chunks")
+		// Compared with the ratios the full chunks were sent at, rather than a fixed value: those depend on the zstd version.
+		chunkRatio := func(ch Chunk) float64 {
+			raw := 0
+			for _, row := range rows[ch.First : ch.Last+1] {
+				raw += len(row) + 1
+			}
+			return float64(len(ch.Body)) / float64(raw)
+		}
+		require.Greater(t, len(emitted), 2)
+		full, last := emitted[:len(emitted)-1], emitted[len(emitted)-1]
+		lo, hi := chunkRatio(full[0]), chunkRatio(full[0])
+		for _, ch := range full {
+			lo, hi = min(lo, chunkRatio(ch)), max(hi, chunkRatio(ch))
+		}
+		require.InDelta(t, (lo+hi)/2, ratio, (hi-lo)/2+0.01, "the ratio of the full chunks")
 		require.Less(t, len(last.Body), maxBody/2, "and not that of the smaller last one")
 
 		seeded := NewChunker(32<<20, WithRatio(ratio))

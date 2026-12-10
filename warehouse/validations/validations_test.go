@@ -101,8 +101,8 @@ func TestValidate(t *testing.T) {
 				},
 			})
 			require.NoError(t, err)
-			require.Empty(t, res.Error)
-			require.JSONEq(t, res.Data, `{"success":false,"error":"creating validator: create manager: getting manager: provider of type invalid is not configured for WarehouseManager","steps":[{"id":2,"name":"Verifying Connections","success":false,"error":"creating validator: create manager: getting manager: provider of type invalid is not configured for WarehouseManager"}]}`)
+			require.Equal(t, `unsupported destination type: "invalid"`, res.Error)
+			require.Empty(t, res.Data)
 		})
 
 		t.Run("step error", func(t *testing.T) {
@@ -117,21 +117,6 @@ func TestValidate(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, res.Error)
 			require.JSONEq(t, res.Data, `{"success":false,"error":"upload file: creating file manager: service provider not supported: ","steps":[{"id":1,"name":"Verifying Object Storage","success":false,"error":"upload file: creating file manager: service provider not supported: "},{"id":2,"name":"Verifying Connections","success":false,"error":""},{"id":3,"name":"Verifying Create Schema","success":false,"error":""},{"id":4,"name":"Verifying Create and Alter Table","success":false,"error":""},{"id":5,"name":"Verifying Fetch Schema","success":false,"error":""},{"id":6,"name":"Verifying Load Table","success":false,"error":""}]}`)
-		})
-
-		t.Run("invalid destination", func(t *testing.T) {
-			res, err := validations.Validate(ctx, &model.ValidationRequest{
-				Path: "validate",
-				Step: "2",
-				Destination: &backendconfig.DestinationT{
-					DestinationDefinition: backendconfig.DestinationDefinitionT{
-						Name: "invalid",
-					},
-				},
-			})
-			require.NoError(t, err)
-			require.Empty(t, res.Error)
-			require.JSONEq(t, res.Data, `{"success":false,"error":"creating validator: create manager: getting manager: provider of type invalid is not configured for WarehouseManager","steps":[{"id":2,"name":"Verifying Connections","success":false,"error":"creating validator: create manager: getting manager: provider of type invalid is not configured for WarehouseManager"}]}`)
 		})
 
 		t.Run("empty step", func(t *testing.T) {

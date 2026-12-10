@@ -52,6 +52,7 @@ func createTestWorker(destType string, transformProxy bool, stat stats.Stats) *w
 			reloadableConfig: &reloadableConfig{
 				transformerProxy: config.SingleValueLoader(transformProxy),
 			},
+			telemetry: &Diagnostic{},
 		},
 		deliveryLatencyStatsCache: cache.NewStatsCache(func(labels deliveryMetricLabels) stats.Measurement {
 			return stat.NewTaggedStat("transformer_outgoing_request_latency", stats.TimerType, labels.ToStatTags())

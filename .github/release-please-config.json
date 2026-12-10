@@ -1,0 +1,18 @@
+{
+  "last-release-sha": "435c7cc7b54faa458a16656bce9755bc3b377540",
+  "packages": {
+    ".": {
+      "release-type": "go",
+      "include-component-in-tag": false,
+      "pull-request-title-pattern": "chore: release ${version}",
+      "changelog-sections": [
+        {"type": "feat", "section": "Features", "hidden": false},
+        {"type": "fix", "section": "Bug Fixes", "hidden": false},
+        {"type": "chore", "section": "Miscellaneous", "hidden": false},
+        {"type": "refactor", "section": "Miscellaneous", "hidden": false},
+        {"type": "test", "section": "Miscellaneous", "hidden": false},
+        {"type": "doc", "section": "Documentation", "hidden": false}
+      ]
+    }
+  }
+}

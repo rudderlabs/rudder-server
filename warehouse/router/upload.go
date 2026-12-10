@@ -27,6 +27,8 @@ import (
 	"github.com/rudderlabs/rudder-server/rruntime"
 	"github.com/rudderlabs/rudder-server/services/alerta"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/utils/types"
 	"github.com/rudderlabs/rudder-server/warehouse/encoding"
@@ -498,6 +500,10 @@ func (job *UploadJob) cleanupObjectStorageFiles() error {
 	log := job.logger.Withn(logger.NewStringField("storageProvider", storageProvider))
 	log.Infon("Starting object storage cleanup")
 
+	if err := testconfig.CheckDestinationStorage(job.conf, job.statsFactory, &destination, storageProvider, job.upload.UseRudderStorage); err != nil {
+		return fmt.Errorf("creating file manager: %w", err)
+	}
+	dialer := privateip.NewFileManagerDialer(job.conf, storageProvider)
 	fm, err := job.fileManagerFactory(&filemanager.Settings{
 		Provider: storageProvider,
 		Config: misc.GetObjectStorageConfig(misc.ObjectStorageOptsT{
@@ -506,7 +512,8 @@ func (job *UploadJob) cleanupObjectStorageFiles() error {
 			UseRudderStorage: job.upload.UseRudderStorage,
 			WorkspaceID:      job.upload.WorkspaceID,
 		}),
-		Conf: job.conf,
+		Conf:   job.conf,
+		Dialer: dialer,
 	})
 	if err != nil {
 		return fmt.Errorf("creating file manager: %w", err)
@@ -918,21 +925,21 @@ func (job *UploadJob) validateDestinationCredentials() (bool, error) {
 }
 
 func (job *UploadJob) GetLoadFilesMetadata(ctx context.Context, options whutils.GetLoadFilesOptions) (loadFiles []whutils.LoadFile, err error) {
-	var tableFilterSQL string
+	sqlStatement := `SELECT location, metadata FROM ` + whutils.WarehouseLoadFilesTable + ` WHERE upload_id = $1`
+	args := []any{job.upload.ID}
 	if options.Table != "" {
-		tableFilterSQL = fmt.Sprintf(` AND table_name='%s'`, options.Table)
+		args = append(args, options.Table)
+		sqlStatement += fmt.Sprintf(` AND table_name = $%d`, len(args))
 	}
-
-	var limitSQL string
 	if options.Limit != 0 {
-		limitSQL = fmt.Sprintf(`LIMIT %d`, options.Limit)
+		args = append(args, options.Limit)
+		sqlStatement += fmt.Sprintf(` LIMIT $%d`, len(args))
 	}
-	sqlStatement := job.getLoadFilesMetadataQuery(tableFilterSQL, limitSQL)
 
 	job.logger.Debugn("Fetching loadFileLocations", logger.NewStringField("sqlStatement", sqlStatement))
-	rows, err := job.db.QueryContext(ctx, sqlStatement)
+	rows, err := job.db.QueryContext(ctx, sqlStatement, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query: %s\nfailed with Error : %w", sqlStatement, err)
+		return nil, fmt.Errorf("querying load files metadata for upload %d, table %q: %w", job.upload.ID, options.Table, err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -941,7 +948,7 @@ func (job *UploadJob) GetLoadFilesMetadata(ctx context.Context, options whutils.
 		var metadata json.RawMessage
 		err := rows.Scan(&location, &metadata)
 		if err != nil {
-			return nil, fmt.Errorf("failed to scan result from query: %s\nwith Error : %w", sqlStatement, err)
+			return nil, fmt.Errorf("scanning load files metadata for upload %d, table %q: %w", job.upload.ID, options.Table, err)
 		}
 		loadFiles = append(loadFiles, whutils.LoadFile{
 			Location: location,
@@ -949,28 +956,9 @@ func (job *UploadJob) GetLoadFilesMetadata(ctx context.Context, options whutils.
 		})
 	}
 	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate query results: %s\nwith Error : %w", sqlStatement, err)
+		return nil, fmt.Errorf("iterating load files metadata for upload %d, table %q: %w", job.upload.ID, options.Table, err)
 	}
 	return loadFiles, err
-}
-
-func (job *UploadJob) getLoadFilesMetadataQuery(tableFilterSQL, limitSQL string) string {
-	return fmt.Sprintf(`
-		SELECT
-		  location,
-		  metadata
-		FROM
-		  %[1]s
-		WHERE
-		  upload_id = %[2]d
-		%[3]s
-		%[4]s;
-		`,
-		whutils.WarehouseLoadFilesTable,
-		job.upload.ID,
-		tableFilterSQL,
-		limitSQL,
-	)
 }
 
 func (job *UploadJob) GetSampleLoadFileLocation(ctx context.Context, tableName string) (location string, err error) {

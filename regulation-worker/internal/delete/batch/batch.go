@@ -6,6 +6,7 @@ package batch
 // returns final status,error ({successful, failure}, err)
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -31,6 +32,8 @@ import (
 	"github.com/rudderlabs/rudder-server/regulation-worker/internal/delete/batch/filehandler"
 	"github.com/rudderlabs/rudder-server/regulation-worker/internal/model"
 	"github.com/rudderlabs/rudder-server/utils/backoffvoid"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 var (
@@ -57,7 +60,7 @@ func (b *Batch) listFiles(ctx context.Context, prefix string, limit int) (fileOb
 	}
 
 	if fileObjects, err = b.session.Next(); err != nil {
-		return []*filemanager.FileInfo{}, fmt.Errorf("list files under prefix: %s and limit: %d from filemanager: %v", prefix, limit, err)
+		return []*filemanager.FileInfo{}, fmt.Errorf("list files under prefix: %s and limit: %d from filemanager: %w", prefix, limit, err)
 	}
 
 	return fileObjects, err
@@ -339,7 +342,15 @@ func (bm *BatchManager) Delete(
 		obskit.DestinationID(job.DestinationID),
 		logger.NewStringField("destinationName", destName))
 
-	fm, err := bm.FMFactory(&filemanager.Settings{Provider: destName, Config: destConfig, Conf: config.Default})
+	if err := testconfig.CheckObjectStorage(config.Default, stats.Default, testconfig.Dest{
+		Type:        destName,
+		WorkspaceID: job.WorkspaceID,
+		ID:          destination.ID,
+	}, destName, destConfig); err != nil {
+		return model.JobStatus{Status: model.JobStatusAborted, Error: err}
+	}
+	dialer := privateip.NewFileManagerDialer(config.Default, destName)
+	fm, err := bm.FMFactory(&filemanager.Settings{Provider: destName, Config: destConfig, Conf: config.Default, Dialer: dialer})
 	if err != nil {
 		pkgLogger.Errorn("fetching file manager for destination",
 			logger.NewStringField("destinationName", destName),
@@ -371,7 +382,7 @@ func (bm *BatchManager) Delete(
 		files, err := batch.listFiles(ctx, prefix, bm.FilesLimit)
 		if err != nil {
 			pkgLogger.Errorn("error while getting files list", obskit.Error(err))
-			return model.JobStatus{Status: model.JobStatusFailed, Error: err}
+			return fileManagerErrorStatus(err)
 		}
 
 		if len(files) == 0 {
@@ -381,13 +392,13 @@ func (bm *BatchManager) Delete(
 
 		fName, err := batch.download(ctx, filepath.Join(prefix, StatusTrackerFileName))
 		if err != nil {
-			return model.JobStatus{Status: model.JobStatusFailed, Error: err}
+			return fileManagerErrorStatus(err)
 		}
 
 		cleanedFiles, err := batch.cleanedFiles(ctx, fName, &job)
 		if err != nil {
 			pkgLogger.Errorn("error while getting status tracker file", obskit.Error(err))
-			return model.JobStatus{Status: model.JobStatusFailed, Error: err}
+			return fileManagerErrorStatus(err)
 		}
 
 		if len(cleanedFiles) != 0 {
@@ -452,13 +463,22 @@ func (bm *BatchManager) Delete(
 		err = g.Wait()
 		if err != nil {
 			pkgLogger.Errorn("user identity deletion job failed with error", obskit.Error(err))
-			return model.JobStatus{Status: model.JobStatusFailed, Error: err}
+			return fileManagerErrorStatus(err)
 		}
 
 		pkgLogger.Infon("successfully completed loop of ")
 	}
 
 	return model.JobStatus{Status: model.JobStatusComplete}
+}
+
+// fileManagerErrorStatus maps a failed file-manager operation to a job status. A refused private
+// address is permanent for the destination's config, so the job is aborted; other errors are retried.
+func fileManagerErrorStatus(err error) model.JobStatus {
+	if errors.Is(err, privateip.ErrDenied) {
+		return model.JobStatus{Status: model.JobStatusAborted, Error: err}
+	}
+	return model.JobStatus{Status: model.JobStatusFailed, Error: err}
 }
 
 func LocalFileHandlerFactory(dest, upstreamFilePath string) filehandler.LocalFileHandler {

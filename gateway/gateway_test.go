@@ -1968,6 +1968,21 @@ func TestGateway(t *testing.T) {
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 		})
 
+		t.Run("Successful request from a replay source records no pickup lag", func(t *testing.T) {
+			f := newInternalBatchFixture(t)
+			f.mockSuppressUser.EXPECT().GetSuppressedUser(WorkspaceID, NormalUserID, ReplaySourceID).Return(nil).AnyTimes()
+			f.srcDebugger.EXPECT().RecordEvent(gomock.Any(), gomock.Any()).AnyTimes()
+			f.mockJobsDB.EXPECT().WithStoreSafeTx(gomock.Any(), gomock.Any()).Times(1)
+			payload := createInternalBatchPayload(NormalUserID, ReplaySourceID)
+			req, err := http.NewRequest(http.MethodPost, f.internalBatchEndpoint, bytes.NewBuffer(payload))
+			require.NoError(t, err)
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Empty(t, f.statStore.GetByName("gateway.event_pickup_lag_seconds"))
+		})
+
 		t.Run("request failed 0 messages", func(t *testing.T) {
 			f := newInternalBatchFixture(t)
 			req, err := http.NewRequest(http.MethodPost, f.internalBatchEndpoint, bytes.NewBuffer([]byte(`[]`)))

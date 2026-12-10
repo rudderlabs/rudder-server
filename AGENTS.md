@@ -132,7 +132,7 @@ sql/                        SQL migration files (golang-migrate) — never delet
 
 <!-- AGENTS-GENERATED:START repo-settings -->
 
-- Default branch: `master`; release branches: `release/*`. Releases via release-please.
+- Default branch: `master`, always releasable; releases via release-please, see [releases.md](releases.md). `release/*` branches only for urgent fixes that cannot ship with `master`.
 - PR titles must be conventional commits (enforced by semantic-pr workflow). Allowed types:
   `fix feat chore refactor exp doc test`. Optional scopes:
   `core multi-tenant tooling gateway jobsdb warehouse processor router batchrouter destination startup shutdown ci`.
