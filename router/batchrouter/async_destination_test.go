@@ -35,6 +35,7 @@ func TestNewAsyncDestinations(t *testing.T) {
 		{name: "a revision gets its own manager", previous: manager, revision: "rev-2"},
 		{name: "an invalid manager is kept until its retry is due", previous: invalid(retryInterval / 2), revision: "rev-1", keeps: true},
 		{name: "an invalid manager is replaced when its retry is due", previous: invalid(retryInterval), revision: "rev-1"},
+		{name: "an invalid manager is replaced by a revision before its retry is due", previous: invalid(0), revision: "rev-2"},
 		{name: "an invalid manager without a failure time is replaced", previous: &asynccommon.InvalidManager{Error: errors.New("invalid")}, revision: "rev-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -43,6 +44,9 @@ func TestNewAsyncDestinations(t *testing.T) {
 			brt.now = func() time.Time { return now }
 			brt.invalidManagerRetryInterval = config.SingleValueLoader(retryInterval)
 			brt.asyncManagerFactory = func(*config.Config, logger.Logger, stats.Stats, *backendconfig.DestinationT, backendconfig.BackendConfig, oauthv2.SecretVersionProvider) (asynccommon.AsyncDestinationManager, error) {
+				if tc.keeps {
+					t.Fatal("a kept manager must not be created again")
+				}
 				return created, nil
 			}
 			if tc.previous != nil {
