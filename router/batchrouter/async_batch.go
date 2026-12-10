@@ -28,7 +28,8 @@ type asyncBatch struct {
 	size          int
 	full          bool // it takes no more jobs
 	fileName      string
-	file          *os.File // the upload file, while it is open
+	file          *os.File       // the upload file, while it is open
+	payloads      *asyncPayloads // the payloads of its jobs, unless the jobs hold them
 	createdAt     time.Time
 }
 
@@ -52,6 +53,9 @@ func (b *asyncBatch) add(job *jobsdb.JobT, line string) (bool, error) {
 		if err := b.nameFile(); err != nil {
 			return false, fmt.Errorf("naming the upload file: %w", err)
 		}
+		if b.payloads != nil {
+			b.payloads.fileName = b.fileName + ".payloads"
+		}
 		b.createdAt = timeutil.Now()
 	}
 	if b.file == nil {
@@ -62,6 +66,9 @@ func (b *asyncBatch) add(job *jobsdb.JobT, line string) (bool, error) {
 	}
 	if _, err := b.file.WriteString(line); err != nil {
 		return false, fmt.Errorf("writing the upload file: %w", err)
+	}
+	if err := b.payloads.add(job); err != nil {
+		return false, fmt.Errorf("writing the payloads file: %w", err)
 	}
 	b.jobs = append(b.jobs, job)
 	b.size += len(line)
@@ -78,15 +85,18 @@ func (b *asyncBatch) nameFile() error {
 	return os.MkdirAll(filepath.Dir(b.fileName), os.ModePerm)
 }
 
-// closeFile closes the upload file. Adding a job opens it again.
+// closeFile closes the upload file and the payloads file. Adding a job opens them again.
 func (b *asyncBatch) closeFile() {
 	if b.file != nil {
 		_ = b.file.Close()
 		b.file = nil
 	}
+	b.payloads.close()
 }
 
+// removeFile removes the upload file and the payloads file
 func (b *asyncBatch) removeFile() {
 	b.closeFile()
 	misc.RemoveFilePaths(b.fileName)
+	b.payloads.remove()
 }

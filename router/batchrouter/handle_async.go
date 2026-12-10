@@ -56,14 +56,15 @@ func (brt *Handle) getImportingJobs(ctx context.Context, destinationID string) (
 	return jobs, nil
 }
 
-func (brt *Handle) updateJobStatuses(ctx context.Context, destinationID string, allJobs, completedJobs []*jobsdb.JobT, statusList []*jobsdb.JobStatusT) error {
+func (brt *Handle) updateJobStatuses(ctx context.Context, params updateImportStatusesParams, completedJobs []*jobsdb.JobT, statusList []*jobsdb.JobStatusT) error {
 	reportMetrics := brt.getReportMetrics(getReportMetricsParams{
 		StatusList:    statusList,
-		ParametersMap: brt.getParamertsFromJobs(allJobs),
-		JobsList:      allJobs,
+		ParametersMap: brt.getParamertsFromJobs(params.importingList),
+		JobsList:      params.importingList,
+		Payloads:      params.payloads,
 	})
 
-	defer brt.asyncDestinationTimer("async_poll_status_update_time", destinationID).RecordDuration()()
+	defer brt.asyncDestinationTimer("async_poll_status_update_time", params.destinationID).RecordDuration()()
 	return misc.RetryWithNotify(ctx, brt.jobsDBCommandTimeout.Load(), brt.jobdDBMaxRetries.Load(), func(ctx context.Context) error {
 		return brt.jobsDB.WithUpdateSafeTx(ctx, func(tx jobsdb.UpdateSafeTx) error {
 			err := brt.jobsDB.UpdateJobStatusInTx(ctx, tx, statusList)
@@ -178,6 +179,7 @@ type updateImportStatusesParams struct {
 	sourceID         string
 	importParameters stdjson.RawMessage // importing parameters of the import, with its import ID unless it could not be found
 	importingList    []*jobsdb.JobT     // all jobs of the import
+	payloads         *asyncPayloads     // the payloads of the jobs, unless the jobs hold them
 	pollResp         common.PollStatusResponse
 }
 
@@ -189,7 +191,7 @@ func (brt *Handle) updateImportStatuses(ctx context.Context, params updateImport
 	if params.pollResp.StatusCode == http.StatusOK && params.pollResp.Complete {
 		if !params.pollResp.HasFailed && !params.pollResp.HasWarning {
 			statusList, _, jobIDConnectionDetailsMap = brt.prepareJobStatusList(params.importingList, jobsdb.JobStatusT{JobState: jobsdb.Succeeded.State}, params.sourceID, params.destinationID)
-			if err := brt.updateJobStatuses(ctx, params.destinationID, params.importingList, params.importingList, statusList); err != nil {
+			if err := brt.updateJobStatuses(ctx, params, params.importingList, statusList); err != nil {
 				brt.logger.Errorn("[Batch Router] Failed to update job status", obskit.DestinationType(brt.destType), obskit.Error(err))
 				return statusList, err
 			}
@@ -296,14 +298,14 @@ func (brt *Handle) updateImportStatuses(ctx context.Context, params updateImport
 			brt.asyncDestinationCounter("async_successful_job_count", params.destinationID).Count(len(statusList) - len(failedJobs) - len(abortedJobs))
 			brt.asyncDestinationCounter("async_failed_job_count", params.destinationID).Count(len(failedJobs))
 			brt.asyncDestinationCounter("async_aborted_job_count", params.destinationID).Count(len(abortedJobs))
-			if err := brt.updateJobStatuses(ctx, params.destinationID, params.importingList, completedJobsList, statusList); err != nil {
+			if err := brt.updateJobStatuses(ctx, params, completedJobsList, statusList); err != nil {
 				brt.logger.Errorn("[Batch Router] Failed to update job status", obskit.DestinationType(brt.destType), obskit.Error(err))
 				return statusList, err
 			}
 		}
 	} else if params.pollResp.StatusCode == http.StatusBadRequest {
 		statusList, _, jobIDConnectionDetailsMap = brt.prepareJobStatusList(params.importingList, jobsdb.JobStatusT{JobState: jobsdb.Aborted.State, ErrorResponse: misc.UpdateJSONWithNewKeyVal(routerutils.EmptyPayload, "error", params.pollResp.Error)}, params.sourceID, params.destinationID)
-		if err := brt.updateJobStatuses(ctx, params.destinationID, params.importingList, params.importingList, statusList); err != nil {
+		if err := brt.updateJobStatuses(ctx, params, params.importingList, statusList); err != nil {
 			brt.logger.Errorn("[Batch Router] Failed to update job status", obskit.DestinationType(brt.destType), obskit.Error(err))
 			return statusList, err
 		}
@@ -311,7 +313,7 @@ func (brt *Handle) updateImportStatuses(ctx context.Context, params updateImport
 	} else {
 		var abortedJobsList []*jobsdb.JobT
 		statusList, abortedJobsList, jobIDConnectionDetailsMap = brt.prepareJobStatusList(params.importingList, jobsdb.JobStatusT{JobState: jobsdb.Failed.State, ErrorCode: strconv.Itoa(params.pollResp.StatusCode), ErrorResponse: misc.UpdateJSONWithNewKeyVal(routerutils.EmptyPayload, "error", params.pollResp.Error)}, params.sourceID, params.destinationID)
-		if err := brt.updateJobStatuses(ctx, params.destinationID, params.importingList, abortedJobsList, statusList); err != nil {
+		if err := brt.updateJobStatuses(ctx, params, abortedJobsList, statusList); err != nil {
 			brt.logger.Errorn("[Batch Router] Failed to update job status", obskit.DestinationType(brt.destType), obskit.Error(err))
 			return statusList, err
 		}
@@ -368,7 +370,11 @@ func (brt *Handle) getReportMetrics(params getReportMetricsParams) []*utilTypes.
 			}
 			sampleEvent := routerutils.EmptyPayload
 			if job, ok := jobsMap[status.JobID]; ok {
-				sampleEvent = job.EventPayload
+				if payload, err := params.Payloads.payload(job); err != nil {
+					brt.logger.Warnn("Failed to read the sample event of a report", obskit.DestinationType(brt.destType), obskit.Error(err))
+				} else {
+					sampleEvent = payload
+				}
 			}
 			sd = &utilTypes.StatusDetail{
 				Status:         status.JobState,
