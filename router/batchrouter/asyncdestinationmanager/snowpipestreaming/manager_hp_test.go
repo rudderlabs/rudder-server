@@ -4279,7 +4279,7 @@ func refReadEvents(tb testing.TB, path, uuidTS string) []*event {
 	b, err := os.ReadFile(path)
 	require.NoError(tb, err)
 	var events []*event
-	for _, line := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(b), "\n"), "\n") {
 		var e event
 		require.NoError(tb, jsonrs.Unmarshal([]byte(line), &e))
 		e.setUUIDTimestamp(uuidTS)
@@ -4902,7 +4902,7 @@ func TestReadBatch(t *testing.T) {
 		t.Run("fails on "+c.name+" as the classic path does", func(t *testing.T) {
 			_, err := read(t, c.content)
 			require.Error(t, err)
-			for _, line := range strings.Split(strings.TrimSuffix(c.content, "\n"), "\n") {
+			for line := range strings.SplitSeq(strings.TrimSuffix(c.content, "\n"), "\n") {
 				if jsonrs.Unmarshal([]byte(line), &event{}) != nil {
 					return
 				}
