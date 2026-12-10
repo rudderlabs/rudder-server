@@ -30,6 +30,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
 	"github.com/snowflakedb/gosnowflake/v2"
@@ -48,6 +49,8 @@ import (
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/model"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/restapi"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	sqlmw "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
+	"github.com/rudderlabs/rudder-server/warehouse/integrations/snowflake"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -272,9 +275,14 @@ type fakeWarehouse struct {
 	namespaceReads    int
 	truncateNamespace bool
 	namespaceErr      error
-	addedColumns      []string
-	loseColumns       bool // AddColumns succeeds without adding anything
-	addColumnsErr     error
+
+	// Namespace reads from INFORMATION_SCHEMA, once SHOW COLUMNS IN SCHEMA is truncated.
+	informationSchemaReads int
+	informationSchemaErr   error
+
+	addedColumns  []string
+	loseColumns   bool // AddColumns succeeds without adding anything
+	addColumnsErr error
 }
 
 func newFakeWarehouse() *fakeWarehouse {
@@ -313,6 +321,16 @@ func (w *fakeWarehouse) NamespaceColumns(context.Context) (map[string]whutils.Mo
 	return w.allTables(), false, nil
 }
 
+func (w *fakeWarehouse) InformationSchemaColumns(context.Context) (map[string]whutils.ModelTableSchema, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.informationSchemaReads++
+	if w.informationSchemaErr != nil {
+		return nil, w.informationSchemaErr
+	}
+	return w.allTables(), nil
+}
+
 func (w *fakeWarehouse) CreateSchema(context.Context) error { return nil }
 
 func (w *fakeWarehouse) CreateTable(_ context.Context, table string, schema whutils.ModelTableSchema) error {
@@ -346,6 +364,9 @@ type warnCounter struct {
 }
 
 func (w *warnCounter) Warnn(string, ...logger.Field) { w.n.Add(1) }
+
+// Withn keeps counting the warnings of the loggers derived from it.
+func (w *warnCounter) Withn(...logger.Field) logger.Logger { return w }
 
 // Test managers, batches and their upload, poll and stats.
 
@@ -3896,24 +3917,55 @@ func TestNamespaceSchemaRead(t *testing.T) {
 		file, jobIDs := batch(t, 1)
 		require.ElementsMatch(t, jobIDs, upload(m, file, jobIDs).ImportingJobIDs)
 		require.Equal(t, 1, wh.namespaceReads)
+		require.Zero(t, wh.informationSchemaReads, "SHOW COLUMNS wasn't truncated")
 		require.Zero(t, wh.columnReads, "every table came from the namespace read")
 	})
 
-	t.Run("SHOW COLUMNS at its row limit is replaced by reading the batch's tables, in parallel", func(t *testing.T) {
+	t.Run("SHOW COLUMNS at its row limit is replaced by one INFORMATION_SCHEMA read of the whole namespace", func(t *testing.T) {
 		wh := existing()
+		wh.tables["IDENTIFIES"] = maps.Clone(trackColumns) // not in the batch
 		wh.truncateNamespace = true
 		statsStore, err := memstats.New()
 		require.NoError(t, err)
 		m := newTestManagerV2(t, newFakeHP(), wh, statsStore, nil)
 		file, jobIDs := batch(t, 1)
 		require.ElementsMatch(t, jobIDs, upload(m, file, jobIDs).ImportingJobIDs)
+		require.Equal(t, 1, wh.informationSchemaReads)
+		require.Zero(t, wh.columnReads, "no table read on its own")
+		require.EqualValues(t, 1, statsStore.Get("snowpipe_streaming_schema_cache_refresh", hpTestTags(stats.Tags{"trigger": "namespace_information_schema"})).LastValue())
+		require.Nil(t, statsStore.Get("snowpipe_streaming_schema_cache_refresh", hpTestTags(stats.Tags{"trigger": "namespace_per_table"})))
+		cachedTables := lo.Map(lo.Keys(m.schemas.cache), func(key string, _ int) string { return key[strings.LastIndex(key, ".")+1:] })
+		require.ElementsMatch(t, []string{"TRACKS", "PAGES", "SCREENS", "IDENTIFIES"}, cachedTables, "every table of the namespace is cached")
+
+		file, jobIDs = batch(t, 10)
+		upload(m, file, jobIDs)
+		require.Equal(t, 1, wh.namespaceReads, "cached until the TTL")
+		require.Equal(t, 1, wh.informationSchemaReads)
+		require.Zero(t, wh.columnReads)
+	})
+
+	t.Run("if INFORMATION_SCHEMA fails too, the batch's tables are read one at a time, with one warning", func(t *testing.T) {
+		wh := existing()
+		wh.truncateNamespace = true
+		wh.informationSchemaErr = errors.New("No active warehouse selected in the current session")
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		m := newTestManagerV2(t, newFakeHP(), wh, statsStore, nil)
+		warnings := &warnCounter{Logger: logger.NOP}
+		m.logger = warnings
+		file, jobIDs := batch(t, 1)
+		require.ElementsMatch(t, jobIDs, upload(m, file, jobIDs).ImportingJobIDs)
+		require.Equal(t, 1, wh.informationSchemaReads)
 		require.Equal(t, 4, wh.columnReads, "the batch's three tables and the discards table, each once")
+		require.EqualValues(t, 1, warnings.n.Load())
 		require.EqualValues(t, 1, statsStore.Get("snowpipe_streaming_schema_cache_refresh", hpTestTags(stats.Tags{"trigger": "namespace_per_table"})).LastValue())
+		require.Nil(t, statsStore.Get("snowpipe_streaming_schema_cache_refresh", hpTestTags(stats.Tags{"trigger": "namespace_information_schema"})))
 
 		file, jobIDs = batch(t, 10)
 		upload(m, file, jobIDs)
 		require.Equal(t, 4, wh.columnReads, "cached until the TTL")
 		require.Equal(t, 1, wh.namespaceReads)
+		require.Equal(t, 1, wh.informationSchemaReads)
 	})
 
 	t.Run("if the namespace can't be read, tables are read one at a time and the batch is still sent", func(t *testing.T) {
@@ -4025,6 +4077,131 @@ func TestNormaliseShowColumnsType(t *testing.T) {
 	require.False(t, ok)
 	_, ok = normaliseShowColumnsType(`not json`)
 	require.False(t, ok)
+}
+
+// The same column, read by SHOW COLUMNS or by INFORMATION_SCHEMA.COLUMNS, must have the same data type: the namespace is
+// read one way or the other depending on its size, and tables one at a time with SHOW COLUMNS.
+func TestInformationSchemaTypesMatchShowColumns(t *testing.T) {
+	type informationSchemaType struct {
+		dataType string
+		scale    sql.NullInt64 // NULL for types other than numbers
+	}
+	scale := func(n int64) sql.NullInt64 { return sql.NullInt64{Int64: n, Valid: true} }
+	testCases := []struct {
+		name              string
+		show              string
+		informationSchema informationSchemaType
+		want              string // empty for types we can't map
+	}{
+		{name: "number", show: `{"type":"FIXED","precision":38,"scale":0,"nullable":true}`, informationSchema: informationSchemaType{"NUMBER", scale(0)}, want: "int"},
+		{name: "number with a scale", show: `{"type":"FIXED","precision":38,"scale":2,"nullable":true}`, informationSchema: informationSchemaType{"NUMBER", scale(2)}, want: "float"},
+		{name: "float", show: `{"type":"REAL","nullable":true}`, informationSchema: informationSchemaType{"FLOAT", sql.NullInt64{}}, want: "float"},
+		{name: "text", show: `{"type":"TEXT","length":16777216,"nullable":true}`, informationSchema: informationSchemaType{"TEXT", sql.NullInt64{}}, want: "string"},
+		{name: "binary", show: `{"type":"BINARY","length":8388608,"nullable":true}`, informationSchema: informationSchemaType{"BINARY", sql.NullInt64{}}, want: "string"},
+		{name: "boolean", show: `{"type":"BOOLEAN","nullable":true}`, informationSchema: informationSchemaType{"BOOLEAN", sql.NullInt64{}}, want: "boolean"},
+		{name: "date", show: `{"type":"DATE","nullable":true}`, informationSchema: informationSchemaType{"DATE", sql.NullInt64{}}, want: "datetime"},
+		{name: "time", show: `{"type":"TIME","precision":0,"scale":9,"nullable":true}`, informationSchema: informationSchemaType{"TIME", sql.NullInt64{}}, want: "datetime"},
+		{name: "timestamp_ntz", show: `{"type":"TIMESTAMP_NTZ","precision":0,"scale":9}`, informationSchema: informationSchemaType{"TIMESTAMP_NTZ", sql.NullInt64{}}, want: "datetime"},
+		{name: "timestamp_ltz", show: `{"type":"TIMESTAMP_LTZ","precision":0,"scale":9}`, informationSchema: informationSchemaType{"TIMESTAMP_LTZ", sql.NullInt64{}}, want: "datetime"},
+		{name: "timestamp_tz", show: `{"type":"TIMESTAMP_TZ","precision":0,"scale":9}`, informationSchema: informationSchemaType{"TIMESTAMP_TZ", sql.NullInt64{}}, want: "datetime"},
+		{name: "timestamp with a scale is not a float", show: `{"type":"TIMESTAMP_NTZ","precision":0,"scale":9}`, informationSchema: informationSchemaType{"TIMESTAMP_NTZ", scale(9)}, want: "datetime"},
+		{name: "variant", show: `{"type":"VARIANT","nullable":true}`, informationSchema: informationSchemaType{"VARIANT", sql.NullInt64{}}, want: "json"},
+		{name: "object", show: `{"type":"OBJECT","nullable":true}`, informationSchema: informationSchemaType{"OBJECT", sql.NullInt64{}}, want: "json"},
+		{name: "array", show: `{"type":"ARRAY","nullable":true}`, informationSchema: informationSchemaType{"ARRAY", sql.NullInt64{}}, want: "json"},
+		// The types the Iceberg table manager creates: number(10,0), number(19,0), double precision, unbounded varchar
+		// (used for json too) and timestamp_ntz(6).
+		{name: "iceberg int", show: `{"type":"FIXED","precision":10,"scale":0,"nullable":true}`, informationSchema: informationSchemaType{"NUMBER", scale(0)}, want: "int"},
+		{name: "iceberg bigint", show: `{"type":"FIXED","precision":19,"scale":0,"nullable":true}`, informationSchema: informationSchemaType{"NUMBER", scale(0)}, want: "int"},
+		{name: "iceberg double", show: `{"type":"REAL","nullable":true}`, informationSchema: informationSchemaType{"FLOAT", sql.NullInt64{}}, want: "float"},
+		{name: "iceberg varchar", show: `{"type":"TEXT","length":134217728,"nullable":true}`, informationSchema: informationSchemaType{"TEXT", sql.NullInt64{}}, want: "string"},
+		{name: "iceberg timestamp", show: `{"type":"TIMESTAMP_NTZ","precision":0,"scale":6}`, informationSchema: informationSchemaType{"TIMESTAMP_NTZ", sql.NullInt64{}}, want: "datetime"},
+		{name: "iceberg map", show: `{"type":"MAP","nullable":true}`, informationSchema: informationSchemaType{"MAP", sql.NullInt64{}}},
+		{name: "geography", show: `{"type":"GEOGRAPHY","nullable":true}`, informationSchema: informationSchemaType{"GEOGRAPHY", sql.NullInt64{}}},
+		{name: "geometry", show: `{"type":"GEOMETRY","nullable":true}`, informationSchema: informationSchemaType{"GEOMETRY", sql.NullInt64{}}},
+		{name: "vector", show: `{"type":"VECTOR","nullable":true}`, informationSchema: informationSchemaType{"VECTOR", sql.NullInt64{}}},
+		{name: "decfloat", show: `{"type":"DECFLOAT","nullable":true}`, informationSchema: informationSchemaType{"DECFLOAT", sql.NullInt64{}}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			shown, _, err := scanShowColumnsByTable(&showRows{
+				cols: []string{"table_name", "column_name", "data_type"},
+				rows: [][]string{{"T", "C", tc.show}},
+			})
+			require.NoError(t, err)
+			fromShow := shown["T"]["C"]
+			fromInformationSchema := normaliseInformationSchemaType(tc.informationSchema.dataType, tc.informationSchema.scale.Int64)
+
+			if tc.want == "" {
+				// Both keep the column, marked unsupported: what follows the prefix is only for people reading it.
+				require.True(t, strings.HasPrefix(fromShow, unsupportedDataTypePrefix), fromShow)
+				require.Equal(t, unsupportedDataTypePrefix+tc.informationSchema.dataType, fromInformationSchema)
+				return
+			}
+			require.Equal(t, tc.want, fromShow)
+			require.Equal(t, tc.want, fromInformationSchema)
+		})
+	}
+}
+
+func TestSQLWarehouseSession_InformationSchemaColumns(t *testing.T) {
+	const (
+		database  = `my"db`
+		namespace = `Weird"Ns'; DROP SCHEMA x; --`
+		query     = `SELECT table_name, column_name, data_type, numeric_scale FROM "my""db".INFORMATION_SCHEMA.COLUMNS WHERE table_schema = ?`
+	)
+	newSession := func(t *testing.T) (*sqlWarehouseSession, sqlmock.Sqlmock) {
+		t.Helper()
+		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		sf := snowflake.New(config.New(), logger.NOP, stats.NOP)
+		sf.DB = sqlmw.New(db)
+		return &sqlWarehouseSession{
+			database:  database,
+			namespace: namespace,
+			connect:   func(context.Context) (*snowflake.Snowflake, error) { return sf, nil },
+		}, mock
+	}
+
+	t.Run("the database is quoted, the namespace bound as is, and every table read in one query", func(t *testing.T) {
+		session, mock := newSession(t)
+		mock.ExpectQuery(query).WithArgs(namespace).WillReturnRows(
+			sqlmock.NewRows([]string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NUMERIC_SCALE"}).
+				AddRow("TRACKS", "ID", "TEXT", nil).
+				AddRow("TRACKS", "N", "NUMBER", 0).
+				AddRow("TRACKS", "F", "NUMBER", 2).
+				AddRow("PAGES", "PROPS", "OBJECT", nil).
+				AddRow("PAGES", "AT", "TIMESTAMP_NTZ", nil).
+				AddRow("PAGES", "LOCATION", "GEOGRAPHY", nil),
+		)
+		tables, err := session.InformationSchemaColumns(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, map[string]whutils.ModelTableSchema{
+			"TRACKS": {"ID": "string", "N": "int", "F": "float"},
+			"PAGES":  {"PROPS": "json", "AT": "datetime", "LOCATION": unsupportedDataTypePrefix + "GEOGRAPHY"},
+		}, tables)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a namespace with no columns has no tables", func(t *testing.T) {
+		session, mock := newSession(t)
+		mock.ExpectQuery(query).WithArgs(namespace).WillReturnRows(
+			sqlmock.NewRows([]string{"TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "NUMERIC_SCALE"}),
+		)
+		tables, err := session.InformationSchemaColumns(t.Context())
+		require.NoError(t, err)
+		require.Empty(t, tables)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a failed query is returned", func(t *testing.T) {
+		session, mock := newSession(t)
+		noWarehouse := &gosnowflake.SnowflakeError{Number: 606, Message: "No active warehouse selected in the current session."}
+		mock.ExpectQuery(query).WithArgs(namespace).WillReturnError(noWarehouse)
+		_, err := session.InformationSchemaColumns(t.Context())
+		require.ErrorIs(t, err, noWarehouse)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }
 
 // racingWarehouse simulates another pod adding the same columns: AddColumns fails, but the columns exist afterwards.

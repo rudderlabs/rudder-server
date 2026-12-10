@@ -25,14 +25,18 @@ import (
 var errTableNotFound = errors.New("table not found")
 
 // warehouseSession runs the SQL the high-performance path needs: reading columns, and creating schemas, tables and
-// columns. None of it needs a running warehouse, so the customer's warehouse is never resumed. Its methods may be called
-// concurrently, for different tables.
+// columns. Only [warehouseSession.InformationSchemaColumns] needs a running warehouse, so the customer's warehouse is
+// resumed only for namespaces too large for SHOW COLUMNS IN SCHEMA. Its methods may be called concurrently, for
+// different tables.
 type warehouseSession interface {
 	// Columns returns the columns of a table, or [errTableNotFound].
 	Columns(ctx context.Context, table string) (whutils.ModelTableSchema, error)
 	// NamespaceColumns returns the columns of every table in the namespace, with SHOW COLUMNS IN SCHEMA, which needs no
 	// warehouse. truncated is set when it hit Snowflake's limit of rows per SHOW, so some columns may be missing.
 	NamespaceColumns(ctx context.Context) (tables map[string]whutils.ModelTableSchema, truncated bool, err error)
+	// InformationSchemaColumns returns the columns of every table in the namespace from INFORMATION_SCHEMA.COLUMNS,
+	// which has no row limit but needs a running warehouse: the one of the destination's config.
+	InformationSchemaColumns(ctx context.Context) (map[string]whutils.ModelTableSchema, error)
 	CreateSchema(ctx context.Context) error
 	CreateTable(ctx context.Context, table string, schema whutils.ModelTableSchema) error
 	AddColumns(ctx context.Context, table string, columns []whutils.ColumnInfo) error
@@ -124,6 +128,29 @@ func (s *sqlWarehouseSession) NamespaceColumns(ctx context.Context) (map[string]
 		return nil, false, err
 	}
 	return tables, count >= showColumnsLimit, nil
+}
+
+// InformationSchemaColumns reads every table's columns in one query, however many there are. The namespace is matched
+// exactly, as SHOW COLUMNS IN SCHEMA matches it quoted, so both read the same tables. A namespace that doesn't exist
+// has no rows, so no tables.
+func (s *sqlWarehouseSession) InformationSchemaColumns(ctx context.Context) (map[string]whutils.ModelTableSchema, error) {
+	sf, err := s.manager(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := sf.DB.QueryContext(ctx, informationSchemaColumnsQuery(s.database), s.namespace)
+	if err != nil {
+		return nil, fmt.Errorf("querying information schema columns of namespace %s: %w", s.namespace, err)
+	}
+	defer func() { _ = rows.Close() }()
+	return scanInformationSchemaColumns(rows)
+}
+
+// informationSchemaColumnsQuery selects the columns of a namespace, bound as its only parameter, from the database's
+// INFORMATION_SCHEMA. The database is quoted as in the SHOW COLUMNS queries.
+func informationSchemaColumnsQuery(database string) string {
+	return `SELECT table_name, column_name, data_type, numeric_scale FROM ` +
+		whutils.DoubleQuoteIdentifier(database) + `.INFORMATION_SCHEMA.COLUMNS WHERE table_schema = ?`
 }
 
 func (s *sqlWarehouseSession) CreateSchema(ctx context.Context) error {
@@ -239,10 +266,40 @@ func scanShowColumnsByTable(rows sqlRows) (map[string]whutils.ModelTableSchema, 
 	return tables, count, nil
 }
 
+// scanInformationSchemaColumns reads the table_name, column_name, data_type and numeric_scale, in that order, of every
+// row of an INFORMATION_SCHEMA.COLUMNS query, and maps the types as [scanShowColumnsByTable] does.
+func scanInformationSchemaColumns(rows sqlRows) (map[string]whutils.ModelTableSchema, error) {
+	tables := make(map[string]whutils.ModelTableSchema)
+	for rows.Next() {
+		var (
+			table, column, dataType string
+			scale                   sql.NullInt64 // NULL for types other than numbers
+		)
+		if err := rows.Scan(&table, &column, &dataType, &scale); err != nil {
+			return nil, fmt.Errorf("scanning information schema columns: %w", err)
+		}
+		if tables[table] == nil {
+			tables[table] = make(whutils.ModelTableSchema)
+		}
+		tables[table][column] = normaliseInformationSchemaType(dataType, scale.Int64)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading information schema columns: %w", err)
+	}
+	return tables, nil
+}
+
+// normaliseInformationSchemaType converts the data_type and numeric_scale of INFORMATION_SCHEMA.COLUMNS, such as NUMBER
+// and 0, to our data type. A type we can't map is still a column, marked as in [scanShowColumnsByTable].
+func normaliseInformationSchemaType(dataType string, scale int64) string {
+	if columnType, ok := columnDataType(dataType, scale); ok {
+		return columnType
+	}
+	return unsupportedDataTypePrefix + dataType
+}
+
 // normaliseShowColumnsType converts the data_type of SHOW COLUMNS, a JSON object such as
 // {"type":"FIXED","precision":38,"scale":0,"nullable":true}, to our data type.
-// SHOW COLUMNS reports type families (FIXED for every fixed-point number, OBJECT and ARRAY for semi-structured
-// columns) that the shared Snowflake type map doesn't know, so they are mapped here rather than changing that map.
 func normaliseShowColumnsType(dataType string) (string, bool) {
 	var parsed struct {
 		Type  string `json:"type"`
@@ -251,14 +308,22 @@ func normaliseShowColumnsType(dataType string) (string, bool) {
 	if err := jsonrs.Unmarshal([]byte(dataType), &parsed); err != nil {
 		return "", false
 	}
-	columnType := strings.ToUpper(parsed.Type)
+	return columnDataType(parsed.Type, parsed.Scale)
+}
+
+// columnDataType converts a Snowflake type, as SHOW COLUMNS or INFORMATION_SCHEMA.COLUMNS names it, to our data type
+// with the shared Snowflake type map. SHOW COLUMNS reports type families (FIXED for every fixed-point number), and both
+// report OBJECT and ARRAY for semi-structured columns, which that map doesn't know: they are mapped here rather than in
+// that map, which the warehouse integration also uses.
+func columnDataType(columnType string, scale int64) (string, bool) {
+	columnType = strings.ToUpper(columnType)
 	switch columnType {
 	case "FIXED":
 		columnType = "NUMBER"
 	case "OBJECT", "ARRAY":
 		columnType = "VARIANT"
 	}
-	return snowflake.CalculateDataType(columnType, parsed.Scale)
+	return snowflake.CalculateDataType(columnType, scale)
 }
 
 // sqlCodeObjectDoesNotExist is Snowflake's SQL error 002003: the object doesn't exist, or isn't visible to the role.
@@ -388,8 +453,9 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 
 // readNamespace fills the cache with every table of the namespace in one read, when the namespace was never read or
 // its last read is older than schemaCacheTTL. SHOW COLUMNS needs no warehouse but returns at most 10,000 rows, with no
-// pagination; a truncated result is replaced by one SHOW COLUMNS IN TABLE per table of the batch, prepareConcurrency at
-// a time. Tables it can't read are left to [ManagerV2.ensureSchema], which reads (or creates) them on its own.
+// pagination. A truncated result is replaced by one INFORMATION_SCHEMA.COLUMNS query for the whole namespace, which
+// resumes the warehouse; if that fails, by one SHOW COLUMNS IN TABLE per table of the batch, prepareConcurrency at a
+// time. Tables it can't read are left to [ManagerV2.ensureSchema], which reads (or creates) them on its own.
 func (m *ManagerV2) readNamespace(ctx context.Context, session warehouseSession, namespace string, tables []string) {
 	if read, ok := m.schemas.namespaces[namespace]; ok && m.now().Sub(read) <= m.config.schemaCacheTTL.Load() {
 		return
@@ -399,16 +465,21 @@ func (m *ManagerV2) readNamespace(ctx context.Context, session warehouseSession,
 
 	source := "namespace_show_columns"
 	read, truncated, err := session.NamespaceColumns(ctx)
-	if err == nil && truncated {
-		log.Infon("SHOW COLUMNS reached its row limit, reading the batch's tables one at a time instead",
-			logger.NewIntField("limit", showColumnsLimit), logger.NewIntField("tables", int64(len(tables))))
-		source = "namespace_per_table"
-		read = m.readTables(ctx, session, tables)
-	}
 	if err != nil {
 		log.Warnn("Failed to read the namespace's columns, reading tables one at a time", obskit.Error(err))
 		m.stats.schemaCacheRefresh("namespace_failed").Increment()
 		return
+	}
+	if truncated {
+		log.Infon("SHOW COLUMNS reached its row limit, reading the namespace from INFORMATION_SCHEMA instead",
+			logger.NewIntField("limit", showColumnsLimit))
+		source = "namespace_information_schema"
+		if read, err = session.InformationSchemaColumns(ctx); err != nil {
+			log.Warnn("Failed to read the namespace's columns from INFORMATION_SCHEMA, reading the batch's tables one at a time instead",
+				logger.NewIntField("tables", int64(len(tables))), obskit.Error(err))
+			source = "namespace_per_table"
+			read = m.readTables(ctx, session, tables)
+		}
 	}
 	m.stats.schemaCacheRefresh(source).Increment()
 	m.schemas.replaceNamespace(namespace, read, m.now())
