@@ -39,10 +39,13 @@ type hpStats struct {
 
 	// uploadTables is the number of tables in each upload.
 	uploadTables stats.Histogram
-	// tableChunks is the number of appends each table needed in an upload: they go one after another on its channel.
+	// tableChunks is the number of appends each lane of a table needed in an upload: they go one after another on the
+	// lane's channel.
 	tableChunks stats.Histogram
-	// slowestTable is the time the slowest table of each upload took to marshal, chunk and append its rows, with its
-	// row count: tables are sent in parallel, so it bounds the send_rows step from below.
+	// tableLanes is the number of lanes, each on its own channel, each table's rows were split across in an upload.
+	tableLanes stats.Histogram
+	// slowestTable is the time the slowest lane of a table took in each upload to marshal, chunk and append its rows,
+	// with its row count: lanes are sent in parallel, so it bounds the send_rows step from below.
 	slowestTable     stats.Timer
 	slowestTableRows stats.Histogram
 	// pollImports is the number of imports each poll still had to check.
@@ -80,6 +83,7 @@ func newHPStats(factory stats.Stats, destination *backendconfig.DestinationT) hp
 	s.schemaCacheMissOnSend = factory.NewTaggedStat("snowpipe_streaming_schema_cache_miss_on_send", stats.CountType, s.tags)
 	s.uploadTables = factory.NewTaggedStat("snowpipe_streaming_upload_tables", stats.HistogramType, s.tags)
 	s.tableChunks = factory.NewTaggedStat("snowpipe_streaming_table_chunks", stats.HistogramType, s.tags)
+	s.tableLanes = factory.NewTaggedStat("snowpipe_streaming_table_lanes", stats.HistogramType, s.tags)
 	s.slowestTable = factory.NewTaggedStat("snowpipe_streaming_upload_slowest_table_duration", stats.TimerType, s.tags)
 	s.slowestTableRows = factory.NewTaggedStat("snowpipe_streaming_upload_slowest_table_rows", stats.HistogramType, s.tags)
 	s.pollImports = factory.NewTaggedStat("snowpipe_streaming_poll_imports", stats.HistogramType, s.tags)

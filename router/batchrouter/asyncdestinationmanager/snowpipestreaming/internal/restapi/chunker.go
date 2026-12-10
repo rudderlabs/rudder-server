@@ -123,6 +123,15 @@ func NewChunker(maxRawBytes int, opts ...ChunkerOpt) *Chunker {
 	return c
 }
 
+// ChunkRawBytes returns the uncompressed size the chunks are cut at, at the compression ratio the chunker starts from:
+// as much as should fill a request, within maxRawBytes, or maxRawBytes if the ratio is unknown.
+func (c *Chunker) ChunkRawBytes() int {
+	if c.ratio <= 0 {
+		return max(1, c.maxRawBytes)
+	}
+	return max(1, min(c.maxRawBytes, int(float64(c.maxBodyBytes)*splitMargin/c.ratio)))
+}
+
 // Chunk returns the chunks for the given JSON-encoded rows, in order. Each row must be a single line of JSON.
 // Rows that don't fit in a request even on their own are left out of every chunk, and their indexes returned as oversized.
 // Every chunk is held at once: [Chunker.Stream] sends each as soon as it is complete instead.

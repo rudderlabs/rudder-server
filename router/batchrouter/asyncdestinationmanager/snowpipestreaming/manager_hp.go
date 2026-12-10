@@ -47,9 +47,13 @@ type (
 		BulkChannelStatus(ctx context.Context, pipe restapi.PipeRef, channelNames []string) (map[string]restapi.ChannelStatus, error)
 	}
 
-	// hpChannel is an open channel, one per table. There is at most one append in flight per channel.
+	// hpChannel is an open channel, one per lane of a table (see [ManagerV2.laneName]). There is at most one append in
+	// flight per channel.
 	hpChannel struct {
 		ref restapi.ChannelRef
+		// usedInBatch is the upload ([hpState.batches]) that last sent on the channel, or that poll reopened it in: a lane
+		// unused for laneIdleBatches uploads is forgotten.
+		usedInBatch int64
 		// continuationToken is the latest token Snowflake returned for the channel. Appending with an older one
 		// makes Snowflake drop the rows silently, so it is replaced after every successful call.
 		continuationToken string
@@ -92,7 +96,7 @@ type (
 		statsFactory stats.Stats
 		destination  *backendconfig.DestinationT
 		now          func() time.Time
-		channelName  string // <destinationID>-<instanceID>: each pod writes only its own channels
+		channelName  string // <destinationID>-<instanceID>: each pod writes only its own channels. See [ManagerV2.laneName].
 
 		// newAPI builds the REST client for the destination's credentials.
 		newAPI func(creds hpCredentials) (hpAPI, error)
@@ -116,7 +120,8 @@ type (
 			sessionIdleTimeout config.ValueLoader[time.Duration] // an SQL session unused for this long is closed; 0 closes it after every upload
 			sessionMaxAge      config.ValueLoader[time.Duration] // an SQL session opened this long ago is replaced at the next upload; 0 for no limit
 			pollConcurrency    config.ValueLoader[int]           // concurrent channel status calls, then reopens, per poll
-			uploadConcurrency  config.ValueLoader[int]           // tables whose rows are appended at the same time per upload
+			uploadConcurrency  config.ValueLoader[int]           // table lanes whose rows are appended at the same time per upload
+			channelsPerTable   config.ValueLoader[int]           // lanes a table's rows can be split across, each on its own channel
 			prepareConcurrency config.ValueLoader[int]           // tables prepared (schema, channel) at the same time per upload
 			maxRetries         int                               // retries of a retryable REST call
 			retryWaitMin       time.Duration                     // minimum backoff between retries
@@ -195,6 +200,12 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	m.config.pollConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.pollConcurrency")
 	m.config.uploadConcurrency = conf.GetReloadableIntVar(8, 1, "SnowpipeStreaming.HP.uploadConcurrency")
 	m.config.prepareConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.prepareConcurrency")
+	// A channel takes at most 20 MB/s of uncompressed rows and 10 requests/s: a table larger than a chunk can be sent on
+	// up to this many channels at once. Read once per upload.
+	m.config.channelsPerTable = conf.GetReloadableIntVar(1, 1,
+		"SnowpipeStreaming."+destination.ID+".HP.channelsPerTable",
+		"SnowpipeStreaming.HP.channelsPerTable",
+	)
 	m.config.maxRetries = conf.GetIntVar(5, 1, "SnowpipeStreaming.HP.retryMax")
 	m.config.retryWaitMin = conf.GetDurationVar(100, time.Millisecond, "SnowpipeStreaming.HP.retryWaitMin")
 	m.config.retryWaitMax = conf.GetDurationVar(10, time.Second, "SnowpipeStreaming.HP.retryWaitMax")
@@ -299,10 +310,12 @@ func (m *ManagerV2) connectSnowflake(ctx context.Context, namespace string) (*sn
 // aborted for rows Snowflake rejected (its jobs would succeed) nor restart the stuck pipeline timer.
 type hpState struct {
 	mu       sync.Mutex
-	account  string                // the account the channels belong to
-	channels map[string]*hpChannel // by table
-	// polled holds the batch's imports that reached a terminal state, by table, until all of them have.
-	polled map[string]*importInfo
+	account  string                    // the account the channels belong to
+	channels map[channelKey]*hpChannel // by table and channel: a table has one channel per lane
+	// polled holds the batch's imports that reached a terminal state, by table and channel, until all of them have.
+	polled map[channelKey]*importInfo
+	// batches counts the uploads, to forget the lanes unused for laneIdleBatches of them.
+	batches int64
 	// pollingStartTime is when the batch was first found in progress, zero until then.
 	pollingStartTime time.Time
 	// session is the SQL session uploads share, nil when none is open. See [ManagerV2.acquireSession].
@@ -400,10 +413,76 @@ func (s *hpStates) get(destinationID string) *hpState {
 	defer s.mu.Unlock()
 	st, ok := s.byDestination[destinationID]
 	if !ok {
-		st = &hpState{channels: make(map[string]*hpChannel), polled: make(map[string]*importInfo)}
+		st = &hpState{channels: make(map[channelKey]*hpChannel), polled: make(map[channelKey]*importInfo)}
 		s.byDestination[destinationID] = st
 	}
 	return st
+}
+
+// Lanes: a table's rows can be sent on several channels of its pipe at once.
+
+// laneIdleBatches is how many uploads a lane other than the first goes unused before its channel is forgotten. The first
+// lane is the table's channel from before lanes, and is kept as it always was.
+const laneIdleBatches = 10
+
+// channelKey identifies a channel of the pod: the table it writes to, and its name, which tells its lane.
+type channelKey struct {
+	table, channel string
+}
+
+// importKey is the channel an import was written to, which it is polled and recovered on.
+func importKey(info *importInfo) channelKey {
+	return channelKey{table: info.Table, channel: info.ChannelID}
+}
+
+// laneName returns the name of the pod's channel for lane k of a table: <destinationID>-<instanceID> for the first
+// lane, the table's only channel before lanes, so that its imports and offsets carry over; <destinationID>-<instanceID>-<k>
+// for the others.
+func (m *ManagerV2) laneName(k int) string {
+	if k == 0 {
+		return m.channelName
+	}
+	return m.channelName + "-" + strconv.Itoa(k)
+}
+
+// laneCount returns how many lanes the table's rows are sent on, at most maxLanes: as many as the chunks the table is
+// expected to need, from the size of its events and the chunk size at the compression ratio of its rows (0 if
+// unknown). A table that fits a chunk is sent on its first lane only.
+func (m *ManagerV2) laneCount(maxLanes int, info *uploadInfo, ratio float64) int {
+	if maxLanes <= 1 || len(info.events) < 2 {
+		return 1
+	}
+	chunkBytes := restapi.NewChunker(m.config.maxChunkRawBytes.Load(), restapi.WithRatio(ratio)).ChunkRawBytes()
+	chunks := (info.rawBytes + chunkBytes - 1) / chunkBytes
+	return max(1, min(maxLanes, chunks, len(info.events)))
+}
+
+// splitLanes splits a table's events, in job ID order, into n contiguous ranges of about as many events each, one per
+// lane, so that each lane's import holds a range of job IDs that no other lane's overlaps. Events of the same job ID,
+// which a batch shouldn't have, stay in the same range.
+func splitLanes(events []*event, n int) [][]*event {
+	n = max(1, min(n, len(events)))
+	lanes := make([][]*event, 0, n)
+	start := 0
+	for k := range n {
+		end := len(events) * (k + 1) / n
+		for end > start && end < len(events) && events[end].Metadata.JobID == events[end-1].Metadata.JobID {
+			end++
+		}
+		lanes = append(lanes, events[start:end:end])
+		start = end
+	}
+	return slices.DeleteFunc(lanes, func(lane []*event) bool { return len(lane) == 0 })
+}
+
+// pruneLanes forgets the channels of lanes, other than the first, that no upload sent on for laneIdleBatches uploads:
+// a table needs them only while it is large, and channels are reopened on first use.
+func (m *ManagerV2) pruneLanes() {
+	for key, ch := range m.state.channels {
+		if key.channel != m.channelName && m.state.batches-ch.usedInBatch > laneIdleBatches {
+			delete(m.state.channels, key)
+		}
+	}
 }
 
 // Upload: the batch's tables are prepared, their discards sent, then their rows appended.
@@ -494,13 +573,16 @@ func (u *uploadResult) output(destinationID string) (common.AsyncUploadOutput, e
 	return u.out, nil
 }
 
-// Upload sends the batch to Snowflake, one channel per table, and returns the jobs to poll:
+// Upload sends the batch to Snowflake, on one channel per lane of each table, and returns the jobs to poll:
 //  1. The namespace's columns are read at once, when the cache is cold or expired.
 //  2. Tables are prepared in parallel, prepareConcurrency at a time: missing tables and columns are created, discards
-//     detected, channels opened. The schema cache and SQL session are locked; channels are recorded afterwards.
+//     detected, channels opened. A table expected to need more than one chunk is split into up to channelsPerTable
+//     lanes, read once per upload, each a contiguous range of its job IDs on its own channel. The schema cache and SQL
+//     session are locked; channels are recorded afterwards.
 //  3. Channels are recorded, and every table's discards are sent together, in one stream of appends on the one
 //     discards channel, before any rows.
-//  4. Rows are appended in parallel, uploadConcurrency tables at a time, each table on its own channel.
+//  4. Rows are appended in parallel, uploadConcurrency lanes at a time, each lane on its own channel, with one import
+//     per lane.
 func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestinationStruct) common.AsyncUploadOutput {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
@@ -513,6 +595,10 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 	// Likewise its polling state, which a poll that exited early (e.g. on an import ID it couldn't read) may have left:
 	// a stale entry would pass the new batch's import of the same table as already settled.
 	m.resetPolling()
+	m.state.batches++
+	m.pruneLanes()
+	// Read once: every table of the batch is split by the same setting, whatever happens to it during the upload.
+	maxLanes := max(1, m.config.channelsPerTable.Load())
 	m.logger.Infon("Uploading data to snowpipe streaming destination")
 	start := time.Now()
 	defer func() { m.stats.uploadStep("total").Since(start) }()
@@ -550,9 +636,15 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 		result uploadResult
 		ready  []*preparedTable
 	)
-	for _, prep := range m.prepareTables(ctx, session, &destConf, infos) {
+	for _, prep := range m.prepareTables(ctx, session, &destConf, infos, maxLanes) {
 		if prep.ch != nil || prep.chErr != nil {
-			m.recordChannel(prep.info.tableName, prep.ch, prep.chErr)
+			m.recordChannel(prep.info.tableName, m.channelName, prep.ch, prep.chErr)
+		}
+		for _, ch := range prep.lanes[min(1, len(prep.lanes)):] {
+			m.recordChannel(prep.info.tableName, ch.ref.Channel, ch, nil)
+		}
+		for _, name := range prep.unopenedLanes {
+			m.recordChannel(prep.info.tableName, name, nil, nil) // forgotten, to be opened at its next use
 		}
 		if prep.failed != nil {
 			result.add(*prep.failed)
@@ -565,7 +657,7 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 	steps.done("send_discards")
 	for _, sent := range m.sendRows(ctx, ready) {
 		if sent.reopened != nil {
-			m.state.channels[sent.table] = sent.reopened
+			m.recordChannel(sent.table, sent.reopened.ref.Channel, sent.reopened, nil)
 		}
 		result.add(sent.tableResult)
 	}
@@ -613,36 +705,57 @@ func tablesToSend(events []*event) []*uploadInfo {
 			jobIDs:       jobIDsOf(tableEvents),
 			eventsSchema: schemaFromEvents(tableEvents),
 			latestJobID:  tableEvents[len(tableEvents)-1].Metadata.JobID,
+			rawBytes:     lo.SumBy(tableEvents, func(e *event) int { return e.lineBytes }),
 		}
 	})
 	slices.SortFunc(infos, func(a, b *uploadInfo) int { return cmp.Compare(a.latestJobID, b.latestJobID) })
 	return infos
 }
 
-// sentRows is the outcome of appending one table's rows, and the channel reopened along the way, if any.
+// sentRows is the outcome of appending the rows of one lane of a table, and the channel reopened along the way, if any.
 type sentRows struct {
 	tableResult
 	table    string
 	reopened *hpChannel
 }
 
-// preparedTable is a table whose schema, discards and channel were prepared, or the reason it can't be sent.
+// preparedTable is a table whose schema, discards and channels were prepared, or the reason it can't be sent.
 type preparedTable struct {
 	info     *uploadInfo
 	log      func() logger.Logger // see [ManagerV2.tableLogger]
 	discards []discardInfo
 	existing *hpChannel // the table's channel before preparing, read before the tables are prepared in parallel
-	ch       *hpChannel
-	chErr    error // opening the channel failed: it is forgotten
+	ch       *hpChannel // the table's first lane
+	chErr    error      // opening the channel failed: it is forgotten
 	failed   *tableResult
+	// existingLanes are the channels of the table's lanes before preparing, by lane, up to the batch's channelsPerTable;
+	// the first is existing.
+	existingLanes []*hpChannel
+	// lanes are the channels the table's rows are sent on, ch first; nil for ch alone. unopenedLanes are the names of
+	// the lanes that couldn't be opened, which are forgotten: the table is sent on the others.
+	lanes         []*hpChannel
+	unopenedLanes []string
 }
 
-// prepareTables prepares the tables in parallel, prepareConcurrency at a time, and returns them in their order.
-// Each only reads the pod's channels; Upload records them afterwards with [ManagerV2.recordChannel].
-func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession, destConf *destConfig, infos []*uploadInfo) []*preparedTable {
+// laneChannels returns the channels the table's rows are sent on, by lane.
+func (p *preparedTable) laneChannels() []*hpChannel {
+	if len(p.lanes) == 0 {
+		return []*hpChannel{p.ch}
+	}
+	return p.lanes
+}
+
+// prepareTables prepares the tables in parallel, prepareConcurrency at a time, and returns them in their order. Each
+// table may be sent on up to maxLanes lanes. Each only reads the pod's channels; Upload records them afterwards with
+// [ManagerV2.recordChannel].
+func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession, destConf *destConfig, infos []*uploadInfo, maxLanes int) []*preparedTable {
 	prepared := make([]*preparedTable, len(infos))
 	for i, info := range infos {
-		prepared[i] = &preparedTable{info: info, existing: m.state.channels[info.tableName]}
+		lanes := make([]*hpChannel, maxLanes)
+		for k := range lanes {
+			lanes[k] = m.state.channels[channelKey{table: info.tableName, channel: m.laneName(k)}]
+		}
+		prepared[i] = &preparedTable{info: info, existing: lanes[0], existingLanes: lanes}
 	}
 	var g errgroup.Group
 	g.SetLimit(m.config.prepareConcurrency.Load())
@@ -688,6 +801,34 @@ func (m *ManagerV2) prepareTable(ctx context.Context, session warehouseSession, 
 	if prep.chErr != nil {
 		res := failedTable(prep.log(), info, prep.chErr) // the error names the table's pipe
 		prep.failed = &res
+		return
+	}
+	if lanes := m.laneCount(len(prep.existingLanes), info, prep.ch.chunkRatio); lanes > 1 {
+		m.openLanes(ctx, session, destConf, prep, lanes)
+		steps.done("lanes")
+	}
+}
+
+// openLanes opens the channels of the table's lanes after the first, up to lanes in all, or reuses those still open.
+// A lane that can't be opened is skipped: the table's rows are split across the others.
+func (m *ManagerV2) openLanes(ctx context.Context, session warehouseSession, destConf *destConfig, prep *preparedTable, lanes int) {
+	info := prep.info
+	prep.lanes = append(make([]*hpChannel, 0, lanes), prep.ch)
+	for k := 1; k < lanes; k++ {
+		name := m.laneName(k)
+		ch, err := m.laneChannel(ctx, session, destConf, info.tableName, name, info.eventsSchema, prep.existingLanes[k])
+		if err != nil {
+			warnAPIError(prep.log(), "Failed to open a lane's channel, sending the table on its other lanes", err,
+				logger.NewIntField("lane", int64(k)),
+				logger.NewStringField("channel", name),
+			)
+			prep.unopenedLanes = append(prep.unopenedLanes, name)
+			continue
+		}
+		if ch.chunkRatio == 0 {
+			ch.chunkRatio = prep.ch.chunkRatio // the table's rows are as compressible on any of its lanes
+		}
+		prep.lanes = append(prep.lanes, ch)
 	}
 }
 
@@ -719,25 +860,65 @@ func (m *ManagerV2) sendAllDiscards(ctx context.Context, session warehouseSessio
 	return prepared
 }
 
-// sendRows appends each table's rows to its channel, up to uploadConcurrency tables at a time, and returns their
-// outcomes in the tables' order. Each table only touches its own channel, so nothing is shared between them. Each
-// table's likely duplicates are counted first, in parallel too.
+// laneSend is the rows of one lane of a table: a contiguous range of its events, sent on the lane's channel.
+type laneSend struct {
+	table  *preparedTable
+	lane   int
+	ch     *hpChannel
+	events []*event
+	log    func() logger.Logger
+}
+
+// lanesOf splits each table's events across its lanes: see [splitLanes].
+func lanesOf(sends []*preparedTable) []*laneSend {
+	var lanes []*laneSend
+	for _, send := range sends {
+		chs := send.laneChannels()
+		parts := splitLanes(send.info.events, len(chs))
+		for k, events := range parts {
+			lane := &laneSend{table: send, lane: k, ch: chs[k], events: events, log: send.log}
+			if len(parts) > 1 {
+				lane.log = sync.OnceValue(func() logger.Logger {
+					return send.log().Withn(logger.NewIntField("lane", int64(k)), logger.NewStringField("channel", chs[k].ref.Channel))
+				})
+			}
+			lanes = append(lanes, lane)
+		}
+	}
+	return lanes
+}
+
+// sendRows appends each table's rows to its channels, one stream of appends per lane, up to uploadConcurrency lanes at
+// a time, and returns their outcomes in the tables' order, then the lanes'. Each lane only touches its own channel and
+// its own range of the table's events, so nothing is shared between them. Each table's likely duplicates are counted
+// first, in parallel too, before any of its events is released.
 func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sentRows {
-	results := make([]sentRows, len(sends))
+	lanes := lanesOf(sends)
+	concurrency := m.config.uploadConcurrency.Load()
+	var g errgroup.Group
+	g.SetLimit(concurrency)
+	for _, send := range sends {
+		g.Go(func() error {
+			m.countDuplicates(send.log, send.info, lo.Filter(lanes, func(l *laneSend, _ int) bool { return l.table == send }))
+			return nil
+		})
+	}
+	_ = g.Wait() // the goroutines never fail
+
+	results := make([]sentRows, len(lanes))
 	var (
-		g           errgroup.Group
 		mu          sync.Mutex
 		slowest     time.Duration
 		slowestRows int
 	)
-	g.SetLimit(m.config.uploadConcurrency.Load())
-	for i, send := range sends {
+	g = errgroup.Group{}
+	g.SetLimit(concurrency)
+	for i, lane := range lanes {
 		g.Go(func() error {
 			start := time.Now()
-			eventCount := len(send.info.events)
-			m.countDuplicates(send.log, send.ch, send.info)
-			res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, send.info.events, send.log)
-			send.info.events = nil // each event was released as it was sent
+			eventCount := len(lane.events)
+			res, reopened := m.appendRows(ctx, lane.ch, lane.table.info.tableName, lane.events, lane.log)
+			lane.events = nil // each event was released as it was sent
 			if took := time.Since(start); took > 0 {
 				mu.Lock()
 				if took > slowest {
@@ -745,15 +926,21 @@ func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sent
 				}
 				mu.Unlock()
 			}
-			send.log().Infon("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
-			results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
+			lane.log().Infon("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
+			results[i] = sentRows{tableResult: res, table: lane.table.info.tableName, reopened: reopened}
 			return nil
 		})
 	}
 	_ = g.Wait() // the goroutines never fail: every outcome is in results
-	if len(sends) > 0 {
+	for _, send := range sends {
+		send.info.events = nil
+	}
+	if len(lanes) > 0 {
 		m.stats.slowestTable.SendTiming(slowest)
 		m.stats.slowestTableRows.Observe(float64(slowestRows))
+	}
+	for _, send := range sends {
+		m.stats.tableLanes.Observe(float64(len(send.laneChannels())))
 	}
 	return results
 }
@@ -964,8 +1151,8 @@ func (m *ManagerV2) sendDiscards(ctx context.Context, session warehouseSession, 
 	if _, err := m.ensureSchema(ctx, session, destConf.Namespace, table, discardsSchema()); err != nil {
 		return nil, false, fmt.Errorf("preparing discards table: %w", err)
 	}
-	ch, err := m.tableChannel(ctx, session, destConf, table, discardsSchema(), m.state.channels[table])
-	m.recordChannel(table, ch, err)
+	ch, err := m.tableChannel(ctx, session, destConf, table, discardsSchema(), m.state.channels[channelKey{table: table, channel: m.channelName}])
+	m.recordChannel(table, m.channelName, ch, err)
 	if err != nil {
 		return nil, false, fmt.Errorf("opening discards channel: %w", err)
 	}
@@ -1004,9 +1191,9 @@ func (m *ManagerV2) sendDiscards(ctx context.Context, session warehouseSession, 
 }
 
 // countDuplicates reports events that are likely duplicates, without dropping them: job IDs repeated in the batch,
-// and job IDs at or below the channel's committed offset. A job ID below the committed offset doesn't prove that its
-// row landed, so events are never skipped on this basis.
-func (m *ManagerV2) countDuplicates(log func() logger.Logger, ch *hpChannel, info *uploadInfo) {
+// and job IDs at or below the committed offset of the channel of their lane. A job ID below the committed offset
+// doesn't prove that its row landed, so events are never skipped on this basis.
+func (m *ManagerV2) countDuplicates(log func() logger.Logger, info *uploadInfo, lanes []*laneSend) {
 	if info.tableName == whutils.ToProviderCase(whutils.SnowpipeStreaming, whutils.UsersTable) {
 		return
 	}
@@ -1014,11 +1201,14 @@ func (m *ManagerV2) countDuplicates(log func() logger.Logger, ch *hpChannel, inf
 		log().Warnn("Duplicate ids found in the events", logger.NewIntField("duplicateEvents", int64(n)), logger.NewStringField("reason", "batch"))
 		m.stats.duplicateEventsInBatch.Count(n)
 	}
-	committed, err := strconv.ParseInt(ch.committedOffset, 10, 64)
-	if err != nil {
-		return // nothing committed yet
+	var n int
+	for _, lane := range lanes {
+		committed, err := strconv.ParseInt(lane.ch.committedOffset, 10, 64)
+		if err != nil {
+			continue // nothing committed yet
+		}
+		n += lo.CountBy(lane.events, func(e *event) bool { return e.Metadata.JobID >= 0 && e.Metadata.JobID <= committed })
 	}
-	n := lo.CountBy(info.events, func(e *event) bool { return e.Metadata.JobID >= 0 && e.Metadata.JobID <= committed })
 	if n > 0 {
 		log().Warnn("Duplicate ids found in the events", logger.NewIntField("duplicateEvents", int64(n)), logger.NewStringField("reason", "offset"))
 		m.stats.duplicateEventsDueToOffset.Count(n)
@@ -1086,10 +1276,15 @@ func (ch *hpChannel) writesTo(database, schema string) bool {
 // open channel, so unlike the classic path, adding columns never reopens it. It doesn't record the channel, so that
 // tables can be prepared in parallel: see [ManagerV2.recordChannel].
 func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, destConf *destConfig, table string, eventSchema whutils.ModelTableSchema, existing *hpChannel) (*hpChannel, error) {
+	return m.laneChannel(ctx, session, destConf, table, m.channelName, eventSchema, existing)
+}
+
+// laneChannel is [ManagerV2.tableChannel] for the table's channel of the given name: that of one of its lanes.
+func (m *ManagerV2) laneChannel(ctx context.Context, session warehouseSession, destConf *destConfig, table, name string, eventSchema whutils.ModelTableSchema, existing *hpChannel) (*hpChannel, error) {
 	if existing != nil && !existing.isBroken && existing.writesTo(destConf.Database, destConf.Namespace) {
 		return existing, nil
 	}
-	ref := restapi.ChannelRef{PipeRef: restapi.DefaultPipe(destConf.Database, destConf.Namespace, table), Channel: m.channelName}
+	ref := restapi.ChannelRef{PipeRef: restapi.DefaultPipe(destConf.Database, destConf.Namespace, table), Channel: name}
 	ch, err := m.openChannel(ctx, ref)
 	if isTableGone(err) {
 		// The table was dropped after its schema was cached: recreate it and try once more.
@@ -1112,13 +1307,16 @@ func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, 
 	return ch, nil
 }
 
-// recordChannel keeps the table's channel in the pod state, or forgets it if it couldn't be opened.
-func (m *ManagerV2) recordChannel(table string, ch *hpChannel, err error) {
+// recordChannel keeps the table's channel of the given name in the pod state, as used by this upload, or forgets it if
+// it couldn't be opened.
+func (m *ManagerV2) recordChannel(table, name string, ch *hpChannel, err error) {
+	key := channelKey{table: table, channel: name}
 	if err != nil || ch == nil {
-		delete(m.state.channels, table)
+		delete(m.state.channels, key)
 		return
 	}
-	m.state.channels[table] = ch
+	ch.usedInBatch = m.state.batches
+	m.state.channels[key] = ch
 }
 
 // openChannel opens (or reopens) a channel. Reopening discards the channel's uncommitted rows.
@@ -1262,7 +1460,7 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 
 	pending := make([]*importInfo, 0, len(infos))
 	for _, info := range infos {
-		if _, done := m.state.polled[info.Table]; done {
+		if _, done := m.state.polled[importKey(info)]; done {
 			continue
 		}
 		if m.fromOtherAccount(info) {
@@ -1299,7 +1497,7 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 		}
 	}
 
-	results := lo.Map(infos, func(info *importInfo, _ int) *importInfo { return m.state.polled[info.Table] })
+	results := lo.Map(infos, func(info *importInfo, _ int) *importInfo { return m.state.polled[importKey(info)] })
 	isFailed := func(info *importInfo, _ int) bool { return info.Failed }
 	recoverStart := time.Now()
 	m.recoverFailedImports(ctx, destConf.Database, lo.Filter(results, isFailed))
@@ -1332,21 +1530,53 @@ func (m *ManagerV2) checkImports(ctx context.Context, database string, infos []*
 	return inProgress
 }
 
-// fetchStatuses reads the status of every import's channel, at most pollConcurrency at a time.
+// pipeImports are the imports written to the channels of one pipe: those of a table's lanes.
+type pipeImports struct {
+	pipe     restapi.PipeRef
+	channels []string // the imports' channels, each once
+	imports  []*importInfo
+}
+
+// fetchStatuses reads the status of every import's channel, with one call per pipe for all of its channels, at most
+// pollConcurrency pipes at a time.
 func (m *ManagerV2) fetchStatuses(ctx context.Context, database string, infos []*importInfo) map[*importInfo]statusResult {
+	var (
+		byPipe = make(map[restapi.PipeRef]*pipeImports)
+		pipes  []*pipeImports
+	)
+	for _, info := range infos {
+		pipe := pipeOf(info, database)
+		p, ok := byPipe[pipe]
+		if !ok {
+			p = &pipeImports{pipe: pipe}
+			byPipe[pipe] = p
+			pipes = append(pipes, p)
+		}
+		if !slices.Contains(p.channels, info.ChannelID) {
+			p.channels = append(p.channels, info.ChannelID)
+		}
+		p.imports = append(p.imports, info)
+	}
+
 	var (
 		mu       sync.Mutex
 		statuses = make(map[*importInfo]statusResult, len(infos))
 		g        errgroup.Group
 	)
 	g.SetLimit(m.config.pollConcurrency.Load())
-	for _, info := range infos {
+	for _, p := range pipes {
 		g.Go(func() error {
-			status, _, err := m.channelStatus(ctx, pipeOf(info, database), info.ChannelID) // nil when not found
+			found, err := m.channelStatuses(ctx, p.pipe, p.channels)
 			mu.Lock()
-			statuses[info] = statusResult{status: status, err: err}
-			mu.Unlock()
-			return nil // a failed read leaves this import in progress, without stopping the others
+			defer mu.Unlock()
+			for _, info := range p.imports {
+				res := statusResult{err: err} // a failed read leaves the pipe's imports in progress, without stopping the others
+				if st, ok := found[info.ChannelID]; ok {
+					res.status = &st
+				}
+				statuses[info] = res // no status when the channel isn't found
+			}
+			return nil
 		})
 	}
 	_ = g.Wait()
@@ -1398,7 +1628,7 @@ func (m *ManagerV2) resolve(info *importInfo, res statusResult) importState {
 		if ch != nil && ch.appendedOffset == info.Offset && !ch.appendedAt.IsZero() {
 			m.stats.commitLatency.Since(ch.appendedAt)
 		}
-		m.state.polled[info.Table] = info
+		m.state.polled[importKey(info)] = info
 	case importFailed:
 		branch := "lost"
 		if committed == "" {
@@ -1417,23 +1647,20 @@ func (m *ManagerV2) resolve(info *importInfo, res statusResult) importState {
 	return state
 }
 
-// channelStatus returns the status of one channel; found is false if the channel or its table doesn't exist.
-func (m *ManagerV2) channelStatus(ctx context.Context, pipe restapi.PipeRef, channel string) (status *restapi.ChannelStatus, found bool, err error) {
-	defer m.stats.apiTimer("bulk_channel_status")() // the API's name: one channel is a bulk of one
-	statuses, err := m.api.BulkChannelStatus(ctx, pipe, []string{channel})
+// channelStatuses returns the status of the given channels of a pipe, in one call. Channels that don't exist, or whose
+// table doesn't, are absent.
+func (m *ManagerV2) channelStatuses(ctx context.Context, pipe restapi.PipeRef, channels []string) (map[string]restapi.ChannelStatus, error) {
+	defer m.stats.apiTimer("bulk_channel_status")()
+	statuses, err := m.api.BulkChannelStatus(ctx, pipe, channels)
 	if isTableGone(err) {
 		// The table was dropped or replaced: rows not committed by then are gone, and waiting can't bring them back.
 		// Snowflake may even have accepted appends for a moment after the drop without ever committing them (verified).
-		return nil, false, nil
+		return map[string]restapi.ChannelStatus{}, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	st, ok := statuses[channel]
-	if !ok {
-		return nil, false, nil
-	}
-	return &st, true, nil
+	return statuses, nil
 }
 
 // pipeOf returns the pipe an import was written to. Imports from before the database was recorded use the current one.
@@ -1450,7 +1677,7 @@ func (m *ManagerV2) fromOtherAccount(info *importInfo) bool {
 
 // channelFor returns the cached channel an import was written to, if this process still has it open.
 func (m *ManagerV2) channelFor(info *importInfo) *hpChannel {
-	ch, ok := m.state.channels[info.Table]
+	ch, ok := m.state.channels[importKey(info)]
 	if !ok || ch.ref.Channel != info.ChannelID || !ch.writesTo(lo.CoalesceOrEmpty(info.Database, ch.ref.Database), info.Schema) {
 		return nil
 	}
@@ -1526,12 +1753,12 @@ func (m *ManagerV2) abortIfRejected(log logger.Logger, ch *hpChannel, info *impo
 // markAborted aborts all of the import's jobs: they are reported as aborted, and not retried.
 func (m *ManagerV2) markAborted(info *importInfo, reason string) {
 	info.Failed, info.Aborted, info.FailedJobIds, info.Reason = true, true, nil, reason
-	m.state.polled[info.Table] = info
+	m.state.polled[importKey(info)] = info
 }
 
 func (m *ManagerV2) markFailed(info *importInfo, failedRange *failedJobIds, reason string) {
 	info.Failed, info.FailedJobIds, info.Reason = true, failedRange, reason
-	m.state.polled[info.Table] = info
+	m.state.polled[importKey(info)] = info
 }
 
 // clearFailure resets an import's failure, before it is resolved again.
@@ -1543,7 +1770,7 @@ func clearFailure(info *importInfo) {
 // batch is uploaded, in case a poll exited early. Rejections are kept until the next upload (see [ManagerV2.Upload]).
 func (m *ManagerV2) resetPolling() {
 	m.state.pollingStartTime = time.Time{}
-	m.state.polled = make(map[string]*importInfo)
+	m.state.polled = make(map[channelKey]*importInfo)
 }
 
 // reopening is a channel that recoverFailedImports reopens, with the failed imports written to it, and the outcome.
@@ -1599,7 +1826,7 @@ func (m *ManagerV2) channelsToReopen(database string, failed []*importInfo) []*r
 			byRef[ref] = r
 			reopenings = append(reopenings, r)
 		}
-		if !slices.Contains(r.imports, info) { // imports are polled by table: one can be listed twice
+		if !slices.Contains(r.imports, info) { // imports are polled by channel: one can be listed twice
 			r.imports = append(r.imports, info)
 		}
 	}
@@ -1613,7 +1840,7 @@ func (m *ManagerV2) recordReopening(r *reopening) {
 	if r.err != nil {
 		// The next upload reopens it. Until then nothing else is appended, so the outcome stands.
 		warnAPIError(log, "Failed to reopen channel of failed import", r.err, logger.NewIntField("imports", int64(len(r.imports))))
-		delete(m.state.channels, r.table)
+		delete(m.state.channels, channelKey{table: r.table, channel: r.ref.Channel})
 		return
 	}
 	if previous := m.channelFor(r.imports[0]); previous != nil {
@@ -1621,7 +1848,8 @@ func (m *ManagerV2) recordReopening(r *reopening) {
 		r.ch.rejectedRows, r.ch.lastRejectedOffset = previous.rejectedRows, previous.lastRejectedOffset
 		r.ch.chunkRatio = previous.chunkRatio
 	}
-	m.state.channels[r.table] = r.ch
+	r.ch.usedInBatch = m.state.batches
+	m.state.channels[channelKey{table: r.table, channel: r.ref.Channel}] = r.ch
 
 	for _, info := range r.imports {
 		state, failedRange, _ := resolveImport(r.ch.committedOffset, "", info.FirstOffset, info.Offset, info.UnconfirmedOffset)
@@ -1677,40 +1905,39 @@ func jobTable(job *jobsdb.JobT) string {
 	return gjson.GetBytes(job.EventPayload, "metadata.table").String()
 }
 
-// GetUploadStats maps the polled imports back to jobs, by table, as on the classic path, and reports the jobs of
-// aborted imports (rows Snowflake rejected) as aborted.
+// GetUploadStats maps the polled imports back to jobs, by table and job ID range, as on the classic path (see
+// [jobImports]), and reports the jobs of aborted imports (rows Snowflake rejected) as aborted.
 func (m *ManagerV2) GetUploadStats(input common.GetUploadStatsInput) common.GetUploadStatsResponse {
 	var infos []*importInfo
 	if err := jsonrs.Unmarshal([]byte(input.FailedJobParameters), &infos); err != nil {
 		return m.base.GetUploadStats(input) // reports the error
 	}
-	aborted := make(map[string]*importInfo)
-	others := lo.Filter(infos, func(info *importInfo, _ int) bool {
-		if info.Aborted {
-			aborted[info.Table] = info
-		}
-		return !info.Aborted
-	})
-	if len(aborted) == 0 {
+	if !slices.ContainsFunc(infos, func(info *importInfo) bool { return info.Aborted }) {
 		return m.base.GetUploadStats(input)
 	}
-	params, err := jsonrs.Marshal(others)
+	imports := newJobImports(infos)
+	var abortedJobs, otherJobs []*jobsdb.JobT
+	for _, job := range input.ImportingList {
+		if info := imports.of(jobTable(job), job.JobID); info != nil && info.Aborted {
+			abortedJobs = append(abortedJobs, job)
+		} else {
+			otherJobs = append(otherJobs, job)
+		}
+	}
+	params, err := jsonrs.Marshal(lo.Filter(infos, func(info *importInfo, _ int) bool { return !info.Aborted }))
 	if err != nil {
 		return common.GetUploadStatsResponse{StatusCode: http.StatusInternalServerError, Error: fmt.Errorf("marshalling imports: %w", err).Error()}
 	}
-	input.FailedJobParameters = string(params)
+	// The classic path settles the other jobs, from the other imports.
+	input.FailedJobParameters, input.ImportingList = string(params), otherJobs
 	res := m.base.GetUploadStats(input)
 	if res.StatusCode != http.StatusOK {
 		return res
 	}
-	res.Metadata.AbortedReasons = make(map[int64]string)
-	for _, job := range input.ImportingList {
-		info, ok := aborted[jobTable(job)]
-		if !ok {
-			continue
-		}
+	res.Metadata.AbortedReasons = make(map[int64]string, len(abortedJobs))
+	for _, job := range abortedJobs {
 		res.Metadata.AbortedKeys = append(res.Metadata.AbortedKeys, job.JobID)
-		res.Metadata.AbortedReasons[job.JobID] = info.Reason
+		res.Metadata.AbortedReasons[job.JobID] = imports.of(jobTable(job), job.JobID).Reason
 	}
 	return res
 }
