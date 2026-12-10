@@ -37,7 +37,7 @@ const (
 	sftpTestPassword = "password"
 )
 
-// TestSFTP delivers records to a real SFTP server, with and without async workers.
+// TestSFTP delivers records to a real SFTP server through an async worker.
 func TestSFTP(t *testing.T) {
 	pool, err := dockertest.NewPool("")
 	require.NoError(t, err)
