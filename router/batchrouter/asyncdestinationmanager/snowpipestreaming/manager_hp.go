@@ -730,7 +730,7 @@ func (m *ManagerV2) readBatch(fileName string, eventsCount int) ([]*hpEvent, str
 
 	events := make([]*hpEvent, 0, eventsCount)
 	decoders := make([]*lineDecoder, runtime.GOMAXPROCS(0))
-	columns := &columnsCache{byJSON: make(map[string]*hpColumns)}
+	columns := &columnsCache{}
 	for i := range decoders {
 		decoders[i] = &lineDecoder{shared: columns, local: make(map[string]*hpColumns)}
 	}
@@ -865,23 +865,25 @@ func (d *lineDecoder) columns(raw []byte) (*hpColumns, error) {
 }
 
 // columnsCache holds the columns of a batch's events, by their JSON, for the events of the same columns to share them.
+// The decoders use it at once without waiting on each other: events with different properties have columns of their
+// own, which every decoder then decodes and stores.
 type columnsCache struct {
-	mu     sync.Mutex
-	byJSON map[string]*hpColumns
+	byJSON sync.Map // string -> *hpColumns
 }
 
+// get returns the columns of the given JSON. When two decoders decode the same columns at once, the first to store them
+// wins, for the events of the same columns to share them still.
 func (c *columnsCache) get(raw []byte) (*hpColumns, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if columns, ok := c.byJSON[string(raw)]; ok {
-		return columns, nil
+	key := string(raw)
+	if columns, ok := c.byJSON.Load(key); ok {
+		return columns.(*hpColumns), nil
 	}
-	columns := &hpColumns{}
-	if err := jsonrs.Unmarshal(raw, &columns.types); err != nil {
+	decoded := &hpColumns{}
+	if err := jsonrs.Unmarshal(raw, &decoded.types); err != nil {
 		return nil, err
 	}
-	c.byJSON[string(raw)] = columns
-	return columns, nil
+	columns, _ := c.byJSON.LoadOrStore(key, decoded)
+	return columns.(*hpColumns), nil
 }
 
 // schemaOfColumns returns the columns of the events, each with the type of the first event that has it, as
