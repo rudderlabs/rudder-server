@@ -398,7 +398,7 @@ func TestYourDestination_Upload(t *testing.T) {
                 // ... other fields
             }
             
-            result := manager.Upload(tc.input)
+            result := manager.Upload(t.Context(), tc.input)
             require.Equal(t, tc.expectedOutput, result)
         })
     }
