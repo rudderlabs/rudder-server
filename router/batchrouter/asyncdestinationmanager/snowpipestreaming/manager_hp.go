@@ -1,14 +1,17 @@
 package snowpipestreaming
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -449,30 +452,30 @@ func (m *ManagerV2) laneName(k int) string {
 // expected to need, from the size of its events and the chunk size at the compression ratio of its rows (0 if
 // unknown). A table that fits a chunk is sent on its first lane only.
 func (m *ManagerV2) laneCount(maxLanes int, info *uploadInfo, ratio float64) int {
-	if maxLanes <= 1 || len(info.events) < 2 {
+	if maxLanes <= 1 || len(info.hpEvents) < 2 {
 		return 1
 	}
 	chunkBytes := restapi.NewChunker(m.config.maxChunkRawBytes.Load(), restapi.WithRatio(ratio)).ChunkRawBytes()
 	chunks := (info.rawBytes + chunkBytes - 1) / chunkBytes
-	return max(1, min(maxLanes, chunks, len(info.events)))
+	return max(1, min(maxLanes, chunks, len(info.hpEvents)))
 }
 
 // splitLanes splits a table's events, in job ID order, into n contiguous ranges of about as many events each, one per
 // lane, so that each lane's import holds a range of job IDs that no other lane's overlaps. Events of the same job ID,
 // which a batch shouldn't have, stay in the same range.
-func splitLanes(events []*event, n int) [][]*event {
+func splitLanes(events []*hpEvent, n int) [][]*hpEvent {
 	n = max(1, min(n, len(events)))
-	lanes := make([][]*event, 0, n)
+	lanes := make([][]*hpEvent, 0, n)
 	start := 0
 	for k := range n {
 		end := len(events) * (k + 1) / n
-		for end > start && end < len(events) && events[end].Metadata.JobID == events[end-1].Metadata.JobID {
+		for end > start && end < len(events) && events[end].jobID == events[end-1].jobID {
 			end++
 		}
 		lanes = append(lanes, events[start:end:end])
 		start = end
 	}
-	return slices.DeleteFunc(lanes, func(lane []*event) bool { return len(lane) == 0 })
+	return slices.DeleteFunc(lanes, func(lane []*hpEvent) bool { return len(lane) == 0 })
 }
 
 // pruneLanes forgets the channels of lanes, other than the first, that no upload sent on for laneIdleBatches uploads:
@@ -616,8 +619,7 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 		return m.abortJobs(asyncDest, err.Error())
 	}
 	steps := newStepTimer(m.stats.uploadStep)
-	// Data isn't measured: only the classic path's request size limit needs it.
-	events, err := m.base.readEvents(asyncDest.FileName, asyncDest.Count, wholeFileLines, false)
+	events, uuidTS, err := m.readBatch(asyncDest.FileName, asyncDest.Count)
 	if err != nil {
 		return m.abortJobs(asyncDest, fmt.Errorf("reading events from file: %w", err).Error())
 	}
@@ -626,7 +628,7 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 	session := m.acquireSession(ctx, &destConf)
 	defer m.releaseSession(ctx, session) // before the state is unlocked
 
-	infos := tablesToSend(events)
+	infos := tablesToSend(events, uuidTS)
 	m.stats.uploadTables.Observe(float64(len(infos)))
 	steps.done("group_tables")
 	m.readNamespace(ctx, session, destConf.Namespace, append(lo.Map(infos, func(info *uploadInfo, _ int) string { return info.tableName }), discardsTable()))
@@ -678,34 +680,252 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncDestination
 	return out
 }
 
-// wholeFileLines lets the batch file's lines be as long as the file itself. Unlike the classic path, whose per-line
-// limit (SnowpipeStreaming.maxBufferCapacity) fails the whole batch, a single large event never stops the others: an
-// event too large for any request is aborted alone when its table is sent.
-func wholeFileLines(file *os.File) (int, error) {
-	info, err := file.Stat()
-	if err != nil {
-		return 0, err
+// hpEvent is an event of the batch file as the high-performance path keeps it: its data as the JSON the file holds,
+// from which its row is built when it is sent (see [hpRows]). Decoded, the data would take several times the memory.
+type hpEvent struct {
+	data      json.RawMessage // message.data; nil when absent or null
+	columns   *hpColumns      // message.metadata.columns; nil when absent or null
+	table     string
+	jobID     int64
+	lineBytes int // the size of the event's line: see [uploadInfo.rawBytes]
+}
+
+// hpColumns are the columns of events, with their types. The events of a table mostly have the same, which they share.
+type hpColumns struct {
+	types map[string]string
+}
+
+// hpEventLine is what is decoded of a line of the batch file: the event but for its data, which is kept as its JSON.
+// Its fields are those of [event], so that a line is read as the classic path reads it, or fails as it does.
+type hpEventLine struct {
+	Message struct {
+		Metadata struct {
+			Table   string          `json:"table"`
+			Columns json.RawMessage `json:"columns"`
+		} `json:"metadata"`
+		Data json.RawMessage `json:"data"`
+	} `json:"message"`
+	Metadata struct {
+		JobID int64 `json:"job_id"`
 	}
-	return int(info.Size()) + 1, nil
+}
+
+// readBlockBytes is how much of the batch file is read at a time, and its lines decoded in parallel. A line longer than
+// this is read whole all the same.
+const readBlockBytes = 16 << 20
+
+// readBatch reads the batch file's events, one per line, in their order, and returns them with the time the batch was
+// read, which uuid_ts is set to. It reads the file a block at a time and decodes each block's lines in parallel,
+// GOMAXPROCS at a time: decoding is most of the time it takes. Each line can be as long as the file: unlike the
+// classic path, whose per-line limit (SnowpipeStreaming.maxBufferCapacity) fails the whole batch, a single large event
+// never stops the others, an event too large for any request being aborted alone when its table is sent. A line that
+// can't be decoded fails the whole batch, as on the classic path.
+func (m *ManagerV2) readBatch(fileName string, eventsCount int) ([]*hpEvent, string, error) {
+	file, err := os.Open(fileName)
+	if err != nil {
+		return nil, "", fmt.Errorf("opening file %s: %w", fileName, err)
+	}
+	defer func() { _ = file.Close() }()
+	uuidTS := m.base.Now().Format(misc.RFC3339Milli)
+
+	events := make([]*hpEvent, 0, eventsCount)
+	decoders := make([]*lineDecoder, runtime.GOMAXPROCS(0))
+	columns := &columnsCache{byJSON: make(map[string]*hpColumns)}
+	for i := range decoders {
+		decoders[i] = &lineDecoder{shared: columns, local: make(map[string]*hpColumns)}
+	}
+	buf := make([]byte, readBlockBytes)
+	pending := 0 // bytes of a line not read whole yet, at the start of buf
+	for {
+		n, readErr := io.ReadFull(file, buf[pending:])
+		end := pending + n
+		eof := errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)
+		if readErr != nil && !eof {
+			return nil, "", fmt.Errorf("reading file %s: %w", fileName, readErr)
+		}
+		cut := end // the end of the last whole line
+		if !eof {
+			cut = bytes.LastIndexByte(buf[:end], '\n') + 1
+			if cut == 0 { // a line longer than buf
+				buf = append(buf[:end], make([]byte, len(buf))...)
+				pending = end
+				continue
+			}
+		}
+		if events, err = decodeLines(events, buf[:cut], decoders); err != nil {
+			return nil, "", err
+		}
+		if eof {
+			return events, uuidTS, nil
+		}
+		pending = copy(buf, buf[cut:end])
+	}
+}
+
+// decodeLines appends the events of the lines of block to events, in their order, decoding the lines in parallel, one
+// part of the block per decoder.
+func decodeLines(events []*hpEvent, block []byte, decoders []*lineDecoder) ([]*hpEvent, error) {
+	parts := make([][]*hpEvent, len(decoders))
+	var g errgroup.Group
+	start := 0
+	for i, d := range decoders {
+		end := len(block)
+		if i < len(decoders)-1 { // about an equal share of the block, to the end of a line
+			end = max(start, len(block)*(i+1)/len(decoders))
+			if j := bytes.IndexByte(block[end:], '\n'); j >= 0 {
+				end += j + 1
+			} else {
+				end = len(block)
+			}
+		}
+		part := block[start:end]
+		start = end
+		if len(part) == 0 {
+			continue
+		}
+		g.Go(func() error {
+			var err error
+			parts[i], err = d.decodeAll(part)
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	for _, part := range parts {
+		events = append(events, part...)
+	}
+	return events, nil
+}
+
+// lineDecoder decodes lines of the batch file, one at a time.
+type lineDecoder struct {
+	line   hpEventLine
+	shared *columnsCache
+	local  map[string]*hpColumns // the columns this decoder found, by their JSON, not to lock the cache for each line
+}
+
+// decodeAll decodes the lines of part, which ends with the end of a line, as a scanner of lines splits them: by \n, a
+// \r before it dropped, the last line ending without one.
+func (d *lineDecoder) decodeAll(part []byte) ([]*hpEvent, error) {
+	events := make([]*hpEvent, 0, bytes.Count(part, []byte{'\n'})+1)
+	for len(part) > 0 {
+		line := part
+		if i := bytes.IndexByte(part, '\n'); i >= 0 {
+			line, part = part[:i], part[i+1:]
+		} else {
+			part = nil
+		}
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		e, err := d.decode(line)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, e)
+	}
+	return events, nil
+}
+
+// decode decodes a line: the event's data is copied, its columns shared with the events of the same columns.
+func (d *lineDecoder) decode(line []byte) (*hpEvent, error) {
+	d.line.Message.Metadata.Table = ""
+	d.line.Message.Metadata.Columns = d.line.Message.Metadata.Columns[:0] // reused: only read until it is looked up
+	d.line.Message.Data = nil                                             // kept: a copy of its own
+	d.line.Metadata.JobID = 0
+	if err := jsonrs.Unmarshal(line, &d.line); err != nil {
+		return nil, fmt.Errorf("decoding event: %w", err)
+	}
+	e := &hpEvent{table: d.line.Message.Metadata.Table, jobID: d.line.Metadata.JobID, lineBytes: len(line)}
+	if data := bytes.TrimSpace(d.line.Message.Data); len(data) > 0 && string(data) != "null" {
+		if data[0] != '{' {
+			return nil, fmt.Errorf("decoding event: %w", errDataNotObject)
+		}
+		e.data = d.line.Message.Data
+	}
+	if columns := bytes.TrimSpace(d.line.Message.Metadata.Columns); len(columns) > 0 && string(columns) != "null" {
+		var err error
+		if e.columns, err = d.columns(columns); err != nil {
+			return nil, fmt.Errorf("decoding event columns: %w", err)
+		}
+	}
+	return e, nil
+}
+
+// columns returns the columns of the given JSON, decoded once per batch.
+func (d *lineDecoder) columns(raw []byte) (*hpColumns, error) {
+	if c, ok := d.local[string(raw)]; ok {
+		return c, nil
+	}
+	c, err := d.shared.get(raw)
+	if err != nil {
+		return nil, err
+	}
+	d.local[string(raw)] = c
+	return c, nil
+}
+
+// columnsCache holds the columns of a batch's events, by their JSON, for the events of the same columns to share them.
+type columnsCache struct {
+	mu     sync.Mutex
+	byJSON map[string]*hpColumns
+}
+
+func (c *columnsCache) get(raw []byte) (*hpColumns, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if columns, ok := c.byJSON[string(raw)]; ok {
+		return columns, nil
+	}
+	columns := &hpColumns{}
+	if err := jsonrs.Unmarshal(raw, &columns.types); err != nil {
+		return nil, err
+	}
+	c.byJSON[string(raw)] = columns
+	return columns, nil
+}
+
+// schemaOfColumns returns the columns of the events, each with the type of the first event that has it, as
+// [schemaFromEvents] does.
+func schemaOfColumns(events []*hpEvent) whutils.ModelTableSchema {
+	schema := make(whutils.ModelTableSchema)
+	var last *hpColumns
+	for _, e := range events {
+		if e.columns == nil || e.columns == last {
+			continue
+		}
+		last = e.columns
+		for column, typ := range e.columns.types {
+			if _, ok := schema[column]; !ok {
+				schema[column] = typ
+			}
+		}
+	}
+	return schema
+}
+
+// hpJobIDsOf returns the events' job IDs, in their order.
+func hpJobIDsOf(events []*hpEvent) []int64 {
+	return lo.Map(events, func(e *hpEvent, _ int) int64 { return e.jobID })
 }
 
 // tablesToSend groups the events by table, in job ID order, so that each append's offsets are its first and last job
 // ID. Each table is sent whole, however large, across as many appends as it needs: unlike the classic path, whose single
 // insert per table is capped at SnowpipeStreaming.maxInsertRequestSizeBytes, nothing waits for the next batch. Tables
 // come in ascending latest job ID, so that uploads are deterministic.
-func tablesToSend(events []*event) []*uploadInfo {
-	grouped := lo.GroupBy(events, func(e *event) string { return e.Message.Metadata.Table })
+func tablesToSend(events []*hpEvent, uuidTS string) []*uploadInfo {
+	grouped := lo.GroupBy(events, func(e *hpEvent) string { return e.table })
 	for _, tableEvents := range grouped {
-		slices.SortStableFunc(tableEvents, func(a, b *event) int { return cmp.Compare(a.Metadata.JobID, b.Metadata.JobID) })
+		slices.SortStableFunc(tableEvents, func(a, b *hpEvent) int { return cmp.Compare(a.jobID, b.jobID) })
 	}
-	infos := lo.MapToSlice(grouped, func(table string, tableEvents []*event) *uploadInfo {
+	infos := lo.MapToSlice(grouped, func(table string, tableEvents []*hpEvent) *uploadInfo {
 		return &uploadInfo{
 			tableName:    table,
-			events:       tableEvents,
-			jobIDs:       jobIDsOf(tableEvents),
-			eventsSchema: schemaFromEvents(tableEvents),
-			latestJobID:  tableEvents[len(tableEvents)-1].Metadata.JobID,
-			rawBytes:     lo.SumBy(tableEvents, func(e *event) int { return e.lineBytes }),
+			hpEvents:     tableEvents,
+			jobIDs:       hpJobIDsOf(tableEvents),
+			eventsSchema: schemaOfColumns(tableEvents),
+			latestJobID:  tableEvents[len(tableEvents)-1].jobID,
+			rawBytes:     lo.SumBy(tableEvents, func(e *hpEvent) int { return e.lineBytes }),
+			uuidTS:       uuidTS,
 		}
 	})
 	slices.SortFunc(infos, func(a, b *uploadInfo) int { return cmp.Compare(a.latestJobID, b.latestJobID) })
@@ -771,7 +991,7 @@ func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession,
 
 // tableLogger returns the table's logger, built on first use: most tables log once, when sent, and none while prepared.
 func (m *ManagerV2) tableLogger(info *uploadInfo) func() logger.Logger {
-	events, jobIDs := len(info.events), info.jobIDs // read now: the events are released while sending
+	events, jobIDs := len(info.hpEvents), info.jobIDs // read now: the events are released while sending
 	return sync.OnceValue(func() logger.Logger {
 		return m.logger.Withn(
 			append([]logger.Field{
@@ -865,7 +1085,7 @@ type laneSend struct {
 	table  *preparedTable
 	lane   int
 	ch     *hpChannel
-	events []*event
+	events []*hpEvent
 	log    func() logger.Logger
 }
 
@@ -874,7 +1094,7 @@ func lanesOf(sends []*preparedTable) []*laneSend {
 	var lanes []*laneSend
 	for _, send := range sends {
 		chs := send.laneChannels()
-		parts := splitLanes(send.info.events, len(chs))
+		parts := splitLanes(send.info.hpEvents, len(chs))
 		for k, events := range parts {
 			lane := &laneSend{table: send, lane: k, ch: chs[k], events: events, log: send.log}
 			if len(parts) > 1 {
@@ -917,7 +1137,7 @@ func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sent
 		g.Go(func() error {
 			start := time.Now()
 			eventCount := len(lane.events)
-			res, reopened := m.appendRows(ctx, lane.ch, lane.table.info.tableName, lane.events, lane.log)
+			res, reopened := m.appendRows(ctx, lane.ch, lane.table.info, lane.events, lane.log)
 			lane.events = nil // each event was released as it was sent
 			if took := time.Since(start); took > 0 {
 				mu.Lock()
@@ -933,7 +1153,7 @@ func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sent
 	}
 	_ = g.Wait() // the goroutines never fail: every outcome is in results
 	for _, send := range sends {
-		send.info.events = nil
+		send.info.hpEvents = nil
 	}
 	if len(lanes) > 0 {
 		m.stats.slowestTable.SendTiming(slowest)
@@ -954,28 +1174,29 @@ func failedTable(log logger.Logger, info *uploadInfo, err error) tableResult {
 	return tableResult{failedJobs: info.jobIDs, failedReason: err.Error()}
 }
 
-// prepareEvents detects the values that don't match the table's columns, which it returns as discards, and prepares
-// the other values for the high-performance architecture.
+// prepareEvents detects the values that don't match the table's columns, which it returns as discards, and plans the
+// table's rows against its schema (see [hpRows]).
 func (m *ManagerV2) prepareEvents(info *uploadInfo, schema whutils.ModelTableSchema) []discardInfo {
 	formattedTS := m.now().Format(misc.RFC3339Milli)
+	info.rows = newHPRows(schema, info.uuidTS)
 	var discards []discardInfo
-	for _, e := range info.events {
-		discards = append(discards, discardRecordsFromEvent(m.logger, e, schema, info.tableName, formattedTS, false)...)
-		prepareValuesHP(e, schema)
+	for _, e := range info.hpEvents {
+		discards = append(discards, info.rows.discards(m.logger, e, info.tableName, formattedTS)...)
 	}
 	return discards
 }
 
-// appendRows marshals the events into rows, one JSON object each, chunks them and appends each chunk as soon as it is
-// complete, in order, its end offset being its last job ID. Only about one chunk's rows and body are held at a time,
-// and each decoded event is released once marshalled, so a table's memory goes as it is sent rather than once it all
-// is. Chunks are cut to fill a request at the compression ratio of the channel's last rows, then of the table's own.
+// appendRows builds the events' rows, one JSON object each (see [hpRows]), chunks them and appends each chunk as soon as
+// it is complete, in order, its end offset being its last job ID. Only about one chunk's rows and body are held at a
+// time, and each event is released once its row is built, so a table's memory goes as it is sent rather than once it
+// all is. Chunks are cut to fill a request at the compression ratio of the channel's last rows, then of the table's own.
 //
-// Events that can't be marshalled, and rows too large for any request, are aborted. If an append fails,
+// Events whose row can't be built, and rows too large for any request, are aborted. If an append fails,
 // [ManagerV2.settleFailedAppend] decides which of the chunks sent stay importing. Nothing is sent after it and every
 // later row fails, but the remaining events are still marshalled and chunked, so that those to abort are aborted rather
 // than retried. The reopened channel is returned for the caller to record.
-func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string, events []*event, log func() logger.Logger) (res tableResult, reopened *hpChannel) {
+func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, info *uploadInfo, events []*hpEvent, log func() logger.Logger) (res tableResult, reopened *hpChannel) {
+	table := info.tableName
 	var (
 		jobIDs                   = make([]int64, 0, len(events)) // of each row, by row number
 		sent                     []restapi.Chunk                 // the chunks appended, without their bodies
@@ -984,7 +1205,9 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 		chunks                   int
 		oversized, unmarshalable []int64
 		marshalErr               error
-		appendTook               time.Duration
+		appendTook, buildTook    time.Duration
+		row                      []byte
+		scratch                  rowScratch
 	)
 	start := time.Now()
 	onChunk := func(chunk restapi.Chunk) {
@@ -1012,19 +1235,24 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 	stream.ExpectRows(len(events))
 	for i, e := range events {
 		events[i] = nil // the row holds everything that is sent
-		// The row's job ID is known before it is added: adding it may send it, if it is too large to wait for others.
-		jobIDs = append(jobIDs, e.Metadata.JobID)
-		if err := stream.AddJSON(e.Message.Data); err != nil {
-			jobIDs = jobIDs[:len(jobIDs)-1]
-			unmarshalable, marshalErr = append(unmarshalable, e.Metadata.JobID), err
+		buildStart := time.Now()
+		var err error
+		row, err = info.rows.build(row[:0], e, &scratch)
+		buildTook += time.Since(buildStart)
+		if err != nil {
+			unmarshalable, marshalErr = append(unmarshalable, e.jobID), err
+			continue
 		}
+		// The row's job ID is known before it is added: adding it may send it, if it is too large to wait for others.
+		jobIDs = append(jobIDs, e.jobID)
+		stream.Add(row)
 	}
 	stream.Flush()
 	ch.chunkRatio = stream.Ratio()
 	if reopened != nil {
 		reopened.chunkRatio = ch.chunkRatio
 	}
-	marshalTook := stream.EncodeTime()
+	marshalTook := buildTook // building the rows, which no longer includes the compressions and appends adding a row made
 	m.stats.tableStep("marshal").SendTiming(marshalTook)
 	m.stats.tableStep("chunk").SendTiming(time.Since(start) - marshalTook - appendTook)
 	m.stats.tableStep("append").SendTiming(appendTook)
@@ -1197,7 +1425,7 @@ func (m *ManagerV2) countDuplicates(log func() logger.Logger, info *uploadInfo, 
 	if info.tableName == whutils.ToProviderCase(whutils.SnowpipeStreaming, whutils.UsersTable) {
 		return
 	}
-	if n := duplicateIDs(info.events); n > 0 {
+	if n := duplicateIDs(info.rows, info.hpEvents); n > 0 {
 		log().Warnn("Duplicate ids found in the events", logger.NewIntField("duplicateEvents", int64(n)), logger.NewStringField("reason", "batch"))
 		m.stats.duplicateEventsInBatch.Count(n)
 	}
@@ -1207,7 +1435,7 @@ func (m *ManagerV2) countDuplicates(log func() logger.Logger, info *uploadInfo, 
 		if err != nil {
 			continue // nothing committed yet
 		}
-		n += lo.CountBy(lane.events, func(e *event) bool { return e.Metadata.JobID >= 0 && e.Metadata.JobID <= committed })
+		n += lo.CountBy(lane.events, func(e *hpEvent) bool { return e.jobID >= 0 && e.jobID <= committed })
 	}
 	if n > 0 {
 		log().Warnn("Duplicate ids found in the events", logger.NewIntField("duplicateEvents", int64(n)), logger.NewStringField("reason", "offset"))
@@ -1218,15 +1446,20 @@ func (m *ManagerV2) countDuplicates(log func() logger.Logger, info *uploadInfo, 
 // duplicateIDs counts the events whose id an earlier event of the table has, as [checkForDuplicateIDsInBatch] does, but
 // with typed keys rather than any: ids are strings, bar the odd number or boolean. A JSON id, which only a json id
 // column holds, is compared by its text, or not at all when it is native JSON; the classic path can't compare either.
-func duplicateIDs(events []*event) (n int) {
+func duplicateIDs(rows *hpRows, events []*hpEvent) (n int) {
 	idColumn := whutils.ToProviderCase(whutils.SnowpipeStreaming, "id")
 	var (
 		strs   = make(map[string]struct{}, len(events))
 		raws   = make(map[string]struct{})
 		others = make(map[any]struct{})
+		ms     []member
 	)
 	for _, e := range events {
-		id, ok := e.Message.Data[idColumn]
+		var (
+			id any
+			ok bool
+		)
+		id, ok, ms = rows.value(e, idColumn, ms)
 		if !ok {
 			continue
 		}

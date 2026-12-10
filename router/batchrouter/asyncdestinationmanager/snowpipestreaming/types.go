@@ -167,6 +167,11 @@ type (
 		// rawBytes is the size of the events' lines in the batch file, on the high-performance path: about the size of
 		// the table's rows before compression.
 		rawBytes int
+		// hpEvents are the table's events on the high-performance path, which events is nil on, and rows builds their
+		// rows once the table is prepared. uuidTS is the time the batch was read, which uuid_ts is set to.
+		hpEvents []*hpEvent
+		rows     *hpRows
+		uuidTS   string
 	}
 
 	api interface {
