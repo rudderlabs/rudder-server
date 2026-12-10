@@ -3,6 +3,7 @@ package kafka
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -297,20 +298,7 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*Produ
 		Dialer:      dialer,
 	}
 	if destConfig.SslEnabled {
-		tlsInsecureSkipVerify := config.GetBoolVar(false, "Router.KAFKA.tlsInsecureSkipVerify")
-		if destConfig.CACertificate != "" {
-			clientConf.TLS = &client.TLS{
-				CACertificate:      []byte(destConfig.CACertificate),
-				Cert:               clientCert,
-				Key:                clientKey,
-				InsecureSkipVerify: tlsInsecureSkipVerify,
-			}
-		} else {
-			clientConf.TLS = &client.TLS{
-				WithSystemCertPool: true,
-				InsecureSkipVerify: tlsInsecureSkipVerify,
-			}
-		}
+		clientConf.TLS = newTLS(destConfig.CACertificate)
 
 		if destConfig.UseSASL { // SASL is enabled only with SSL
 			clientConf.SASL = &client.SASL{
@@ -388,6 +376,8 @@ func NewProducerForAzureEventHubs(destination *backendconfig.DestinationT, o com
 		addresses, destConfig.EventHubsConnectionString, client.Config{
 			DialTimeout: dialTimeout,
 			Dialer:      dialer,
+			// the helper builds its own TLS settings and keeps only the minimum version from these
+			TLS: &client.TLS{MinVersion: minTLSVersion(destination.DestinationDefinition.Name)},
 		},
 	)
 	if err != nil {
@@ -443,6 +433,8 @@ func NewProducerForConfluentCloud(destination *backendconfig.DestinationT, o com
 		addresses, destConfig.APIKey, destConfig.APISecret, client.Config{
 			DialTimeout: dialTimeout,
 			Dialer:      dialer,
+			// the helper builds its own TLS settings and keeps only the minimum version from these
+			TLS: &client.TLS{MinVersion: minTLSVersion(destination.DestinationDefinition.Name)},
 		},
 	)
 	if err != nil {
@@ -464,6 +456,33 @@ func NewProducerForConfluentCloud(destination *backendconfig.DestinationT, o com
 		timeout: o.Timeout,
 		topic:   destConfig.Topic,
 	}, nil
+}
+
+// newTLS builds the TLS settings of the KAFKA producer. With a CA certificate the client trusts only that CA
+// and presents the optional client certificate, otherwise it trusts the system certificate pool.
+func newTLS(caCertificate string) *client.TLS {
+	t := &client.TLS{
+		InsecureSkipVerify: config.GetBoolVar(false, "Router.KAFKA.tlsInsecureSkipVerify"),
+	}
+	if caCertificate != "" {
+		t.CACertificate = []byte(caCertificate)
+		t.Cert = clientCert
+		t.Key = clientKey
+	} else {
+		t.WithSystemCertPool = true
+	}
+	t.MinVersion = minTLSVersion("KAFKA")
+	return t
+}
+
+// minTLSVersion returns the minimum TLS version for destType, read from Router.<destType>.requireTLS12. Zero leaves
+// the client library's default in place. There is no shared fallback key: Router.kafkaRequireTLS12 would have the
+// same env var as Router.KAFKA.requireTLS12, so setting the KAFKA key would also set it for the other types.
+func minTLSVersion(destType string) uint16 {
+	if config.GetBoolVar(false, "Router."+destType+".requireTLS12") {
+		return tls.VersionTLS12
+	}
+	return 0
 }
 
 func prepareMessage(topic, key string, message []byte, timestamp time.Time) client.Message {
