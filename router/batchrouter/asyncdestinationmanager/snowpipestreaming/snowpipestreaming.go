@@ -2,6 +2,7 @@ package snowpipestreaming
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -153,8 +154,25 @@ func (m *Manager) Now() time.Time {
 	return m.now()
 }
 
+// Transform returns the job's line of the batch file, {"message":<payload>,"metadata":{"job_id":<job ID>}}, as
+// [common.GetMarshalledData] does, but with the payload copied as stored rather than decoded and encoded again: that was
+// most of the time a batch took to build. The payload's numbers, key order and escapes are therefore kept as they are.
+// A payload that isn't a valid JSON object on one line takes [common.GetMarshalledData], which fails as before on what
+// isn't an object.
 func (m *Manager) Transform(job *jobsdb.JobT) (string, error) {
-	return common.GetMarshalledData(string(job.EventPayload), job.JobID)
+	payload := bytes.TrimSpace(job.EventPayload)
+	if len(payload) == 0 || payload[0] != '{' || bytes.ContainsAny(payload, "\r\n") || !jsonrs.Valid(payload) {
+		return common.GetMarshalledData(string(job.EventPayload), job.JobID)
+	}
+	const prefix, metadata, suffix = `{"message":`, `,"metadata":{"job_id":`, `}}`
+	var line strings.Builder
+	line.Grow(len(prefix) + len(payload) + len(metadata) + 20 + len(suffix))
+	line.WriteString(prefix)
+	line.Write(payload)
+	line.WriteString(metadata)
+	line.WriteString(strconv.FormatInt(job.JobID, 10))
+	line.WriteString(suffix)
+	return line.String(), nil
 }
 
 // Upload uploads data to the Snowpipe streaming destination.
