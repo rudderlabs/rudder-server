@@ -52,9 +52,8 @@ func TestNewAsyncDestinationManagerReturnsInvalidManagerWithFailedAt(t *testing.
 	require.Equal(t, now, invalidManager.FailedAt)
 	require.EqualError(t, invalidManager.Error, "Eloqua initialization failed with error: transient auth error")
 
-	output := invalidManager.Upload(context.Background(), &asynccommon.AsyncDestinationStruct{
-		ImportingJobIDs: []int64{1},
-		FailedJobIDs:    []int64{2},
+	output := invalidManager.Upload(context.Background(), &asynccommon.AsyncUploadInput{
+		ImportingJobIDs: []int64{1, 2},
 		Destination:     &destination,
 	})
 	require.Equal(t, []int64{1, 2}, output.AbortJobIDs)

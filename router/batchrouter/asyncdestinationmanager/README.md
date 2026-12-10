@@ -55,12 +55,12 @@ The main interface that all integrations must implement:
 ```go
 type AsyncDestinationManager interface {
     AsyncUploadAndTransformManager
-    Poll(pollInput AsyncPoll) PollStatusResponse
+    Poll(ctx context.Context, pollInput AsyncPoll) PollStatusResponse
     GetUploadStats(UploadStatsInput GetUploadStatsInput) GetUploadStatsResponse
 }
 
 type AsyncUploadAndTransformManager interface {
-    Upload(asyncDestStruct *AsyncDestinationStruct) AsyncUploadOutput
+    Upload(ctx context.Context, input *AsyncUploadInput) AsyncUploadOutput
     Transform(job *jobsdb.JobT) (string, error)
 }
 ```
@@ -176,12 +176,12 @@ func (m *YourDestinationManager) Transform(job *jobsdb.JobT) (string, error) {
     return common.GetMarshalledData(string(job.EventPayload), job.JobID)
 }
 
-func (m *YourDestinationManager) Upload(asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
+func (m *YourDestinationManager) Upload(ctx context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
     // Implement upload logic
     // Return appropriate AsyncUploadOutput
 }
 
-func (m *YourDestinationManager) Poll(pollInput common.AsyncPoll) common.PollStatusResponse {
+func (m *YourDestinationManager) Poll(ctx context.Context, pollInput common.AsyncPoll) common.PollStatusResponse {
     // Check upload status using pollInput.ImportId
     // Return status response
 }
@@ -299,24 +299,24 @@ func processUploadFile(filePath string) ([]YourDataType, error) {
 ### 3. Error Handling
 
 ```go
-func (m *YourDestinationManager) Upload(asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
+func (m *YourDestinationManager) Upload(ctx context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
     // ... upload logic
     
     if err != nil {
         return common.AsyncUploadOutput{
-            FailedJobIDs:  append(asyncDestStruct.FailedJobIDs, asyncDestStruct.ImportingJobIDs...),
+            FailedJobIDs:  input.ImportingJobIDs,
             FailedReason:  fmt.Sprintf("Upload failed: %v", err),
-            FailedCount:   len(asyncDestStruct.FailedJobIDs) + len(asyncDestStruct.ImportingJobIDs),
-            DestinationID: asyncDestStruct.Destination.ID,
+            FailedCount:   len(input.ImportingJobIDs),
+            DestinationID: input.Destination.ID,
         }
     }
     
     // Success case
     return common.AsyncUploadOutput{
-        ImportingJobIDs:     asyncDestStruct.ImportingJobIDs,
+        ImportingJobIDs:     input.ImportingJobIDs,
         ImportingParameters: getImportingParameters(importID),
-        ImportingCount:      len(asyncDestStruct.ImportingJobIDs),
-        DestinationID:       asyncDestStruct.Destination.ID,
+        ImportingCount:      len(input.ImportingJobIDs),
+        DestinationID:       input.Destination.ID,
     }
 }
 ```
@@ -324,7 +324,7 @@ func (m *YourDestinationManager) Upload(asyncDestStruct *common.AsyncDestination
 ### 4. Polling Implementation
 
 ```go
-func (m *YourDestinationManager) Poll(pollInput common.AsyncPoll) common.PollStatusResponse {
+func (m *YourDestinationManager) Poll(ctx context.Context, pollInput common.AsyncPoll) common.PollStatusResponse {
     status, err := m.apiService.GetImportStatus(pollInput.ImportId)
     if err != nil {
         return common.PollStatusResponse{
@@ -371,7 +371,7 @@ func TestYourDestination_Upload(t *testing.T) {
     testCases := []struct {
         name           string
         setupMock      func(*MockAPIService)
-        asyncDestStruct *common.AsyncDestinationStruct
+        input          *common.AsyncUploadInput
         expectedOutput common.AsyncUploadOutput
     }{
         {
@@ -398,7 +398,7 @@ func TestYourDestination_Upload(t *testing.T) {
                 // ... other fields
             }
             
-            result := manager.Upload(tc.asyncDestStruct)
+            result := manager.Upload(t.Context(), tc.input)
             require.Equal(t, tc.expectedOutput, result)
         })
     }

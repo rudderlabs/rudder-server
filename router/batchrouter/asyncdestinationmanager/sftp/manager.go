@@ -27,21 +27,21 @@ func (*defaultManager) Transform(job *jobsdb.JobT) (string, error) {
 }
 
 // Upload uploads the data to the destination and marks all jobs to be completed
-func (d *defaultManager) Upload(_ context.Context, asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
+func (d *defaultManager) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
 	startTime := time.Now()
-	destination := asyncDestStruct.Destination
-	textFilePath := asyncDestStruct.FileName
+	destination := input.Destination
+	textFilePath := input.FileName
 	destinationID := destination.ID
-	partFileNumber := asyncDestStruct.PartFileNumber
+	partFileNumber := input.PartFileNumber
 	destType := destination.DestinationDefinition.Name
 	destConfigJSON, err := jsonrs.Marshal(destination.Config)
 	if err != nil {
-		return generateErrorOutput(fmt.Sprintf("error marshalling destination config: %v", err.Error()), asyncDestStruct.ImportingJobIDs, destinationID)
+		return generateErrorOutput(fmt.Sprintf("error marshalling destination config: %v", err.Error()), input.ImportingJobIDs, destinationID)
 	}
 	metadata := map[string]any{
 		"destinationID":  destinationID,
-		"sourceJobRunID": asyncDestStruct.SourceJobRunID,
-		"timestamp":      asyncDestStruct.CreatedAt,
+		"sourceJobRunID": input.SourceJobRunID,
+		"timestamp":      input.CreatedAt,
 	}
 
 	result := gjson.ParseBytes(destConfigJSON)
@@ -53,7 +53,7 @@ func (d *defaultManager) Upload(_ context.Context, asyncDestStruct *common.Async
 		uploadFilePath = result.Get("filePath").String()
 		uploadFilePath, err = getUploadFilePath(uploadFilePath, metadata)
 		if err != nil {
-			return generateErrorOutput(fmt.Sprintf("error generating file path: %v", err.Error()), asyncDestStruct.ImportingJobIDs, destinationID)
+			return generateErrorOutput(fmt.Sprintf("error generating file path: %v", err.Error()), input.ImportingJobIDs, destinationID)
 		}
 		d.filePathPrefix = uploadFilePath
 	}
@@ -64,7 +64,7 @@ func (d *defaultManager) Upload(_ context.Context, asyncDestStruct *common.Async
 	// Generate temporary file based on the destination's file format
 	jsonOrCSVFilePath, err := generateFile(textFilePath, fileFormat, d.config.SortColumnNames)
 	if err != nil {
-		return generateErrorOutput(fmt.Sprintf("error generating temporary file: %v", err.Error()), asyncDestStruct.ImportingJobIDs, destinationID)
+		return generateErrorOutput(fmt.Sprintf("error generating temporary file: %v", err.Error()), input.ImportingJobIDs, destinationID)
 	}
 	defer func() {
 		_ = os.Remove(jsonOrCSVFilePath)
@@ -72,7 +72,7 @@ func (d *defaultManager) Upload(_ context.Context, asyncDestStruct *common.Async
 
 	fileInfo, err := os.Stat(textFilePath)
 	if err != nil {
-		return generateErrorOutput(fmt.Sprintf("error getting file info: %v", err.Error()), asyncDestStruct.ImportingJobIDs, destinationID)
+		return generateErrorOutput(fmt.Sprintf("error getting file info: %v", err.Error()), input.ImportingJobIDs, destinationID)
 	}
 	statLabels := stats.Tags{
 		"module":   "batch_router",
@@ -89,15 +89,15 @@ func (d *defaultManager) Upload(_ context.Context, asyncDestStruct *common.Async
 	// Upload file
 	err = d.FileManager.Upload(jsonOrCSVFilePath, uploadFilePath)
 	if err != nil {
-		return generateErrorOutput(fmt.Sprintf("error uploading file to destination: %v", err.Error()), asyncDestStruct.ImportingJobIDs, destinationID)
+		return generateErrorOutput(fmt.Sprintf("error uploading file to destination: %v", err.Error()), input.ImportingJobIDs, destinationID)
 	}
 
 	d.logger.Debugn("File Upload Finished", obskit.DestinationID(destinationID))
 	uploadTimeStat.Since(startTime)
-	eventsSuccessStat.Count(len(asyncDestStruct.ImportingJobIDs))
+	eventsSuccessStat.Count(len(input.ImportingJobIDs))
 	return common.AsyncUploadOutput{
 		DestinationID:   destinationID,
-		SucceededJobIDs: asyncDestStruct.ImportingJobIDs,
+		SucceededJobIDs: input.ImportingJobIDs,
 		SuccessResponse: "File Upload Success",
 	}
 }

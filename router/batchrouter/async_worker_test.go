@@ -57,11 +57,11 @@ func (m *fakeAsyncManager) Transform(job *jobsdb.JobT) (string, error) {
 	return asynccommon.GetMarshalledData(string(job.EventPayload), job.JobID)
 }
 
-func (m *fakeAsyncManager) Upload(ctx context.Context, s *asynccommon.AsyncDestinationStruct) asynccommon.AsyncUploadOutput {
-	jobIDs := slices.Clone(s.ImportingJobIDs)
+func (m *fakeAsyncManager) Upload(ctx context.Context, input *asynccommon.AsyncUploadInput) asynccommon.AsyncUploadOutput {
+	jobIDs := slices.Clone(input.ImportingJobIDs)
 	m.env.mu.Lock()
 	m.env.uploads[m.destinationID] = append(m.env.uploads[m.destinationID], jobIDs)
-	m.env.partNumbers = append(m.env.partNumbers, s.PartFileNumber)
+	m.env.partNumbers = append(m.env.partNumbers, input.PartFileNumber)
 	upload := m.env.upload
 	m.env.mu.Unlock()
 	if upload != nil {

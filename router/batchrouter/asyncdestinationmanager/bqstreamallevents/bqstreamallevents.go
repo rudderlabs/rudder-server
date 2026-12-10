@@ -140,7 +140,7 @@ func (m *Manager) Transform(job *jobsdb.JobT) (string, error) {
 // the warehouse schema (create dataset/tables, add columns), and streams the
 // rows table by table with bounded concurrency, classifying failures into
 // retryable vs aborted per table.
-func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationStruct) common.AsyncUploadOutput {
+func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
 	m.logger.Infon("Uploading data to BQStream All Events destination")
 
 	// Deliberately detached from the caller's context: an in-flight upload must
@@ -152,11 +152,11 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 	ctx := context.Background()
 
 	var cfg destConfig
-	if err := cfg.Decode(asyncDest.Destination.Config); err != nil {
+	if err := cfg.Decode(input.Destination.Config); err != nil {
 		m.logger.Warnn("Failed to decode destination config",
 			obskit.Error(err),
 		)
-		return m.abortJobs(asyncDest, fmt.Errorf("decoding destination config: %w", err).Error())
+		return m.abortJobs(input, fmt.Errorf("decoding destination config: %w", err).Error())
 	}
 
 	// One integration manager is shared by every schema operation in this
@@ -182,16 +182,16 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 		}
 	}()
 
-	events, err := m.eventsFromFile(asyncDest.FileName, asyncDest.Count)
+	events, err := m.eventsFromFile(input.FileName, len(input.ImportingJobIDs))
 	if err != nil {
 		m.logger.Warnn("Failed to read events from file",
 			obskit.Error(err),
 		)
-		return m.abortJobs(asyncDest, fmt.Errorf("reading events from file: %w", err).Error())
+		return m.abortJobs(input, fmt.Errorf("reading events from file: %w", err).Error())
 	}
 	m.logger.Infon("Read events from file",
 		logger.NewIntField("events", int64(len(events))),
-		logger.NewIntField("size", int64(asyncDest.Size)),
+		logger.NewIntField("size", int64(input.Size)),
 	)
 
 	groupedAndChunkedEvents := m.groupAndChunkEvents(events)
@@ -200,7 +200,7 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 	if err := m.refreshSchemaCacheIfNeeded(ctx, cfg, integrationManagerCreator, groupedAndChunkedEvents); err != nil {
 		m.logger.Warnn("Failed to refresh schema cache", obskit.Error(err))
 
-		return m.failOrAbortJobs(asyncDest, err)
+		return m.failOrAbortJobs(input, err)
 	}
 
 	// The discards table is shared by all table workers, so it is
@@ -209,7 +209,7 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 	if err := m.createTableAndAddColumnsIfNeeded(ctx, cfg, integrationManagerCreator, discardsTableName, discardsTableSchema); err != nil {
 		m.logger.Warnn("Failed to create discards table and add columns", obskit.Error(err))
 
-		return m.failOrAbortJobs(asyncDest, fmt.Errorf("creating discards table and adding columns: %w", err))
+		return m.failOrAbortJobs(input, fmt.Errorf("creating discards table and adding columns: %w", err))
 	}
 
 	tableWorkers := max(1, m.config.tableWorkers.Load())
@@ -272,7 +272,7 @@ func (m *Manager) Upload(_ context.Context, asyncDest *common.AsyncDestinationSt
 		AbortJobIDs:     aborted,
 		AbortCount:      len(aborted),
 		AbortReason:     abortReason,
-		DestinationID:   asyncDest.Destination.ID,
+		DestinationID:   input.Destination.ID,
 	}
 }
 
@@ -312,34 +312,34 @@ func (m *Manager) refreshSchemaCacheIfNeeded(ctx context.Context, cfg destConfig
 
 // failOrAbortJobs classifies the error as terminal vs retryable and marks all
 // of the upload's jobs accordingly.
-func (m *Manager) failOrAbortJobs(asyncDest *common.AsyncDestinationStruct, err error) common.AsyncUploadOutput {
+func (m *Manager) failOrAbortJobs(input *common.AsyncUploadInput, err error) common.AsyncUploadOutput {
 	if shouldAbort(err) {
-		return m.abortJobs(asyncDest, err.Error())
+		return m.abortJobs(input, err.Error())
 	}
-	return m.failedJobs(asyncDest, err.Error())
+	return m.failedJobs(input, err.Error())
 }
 
 // abortJobs marks all of the upload's jobs as aborted.
-func (m *Manager) abortJobs(asyncDest *common.AsyncDestinationStruct, abortReason string) common.AsyncUploadOutput {
-	m.stats.jobs.aborted.Count(len(asyncDest.ImportingJobIDs))
+func (m *Manager) abortJobs(input *common.AsyncUploadInput, abortReason string) common.AsyncUploadOutput {
+	m.stats.jobs.aborted.Count(len(input.ImportingJobIDs))
 
 	return common.AsyncUploadOutput{
-		AbortJobIDs:   asyncDest.ImportingJobIDs,
-		AbortCount:    len(asyncDest.ImportingJobIDs),
+		AbortJobIDs:   input.ImportingJobIDs,
+		AbortCount:    len(input.ImportingJobIDs),
 		AbortReason:   abortReason,
-		DestinationID: asyncDest.Destination.ID,
+		DestinationID: input.Destination.ID,
 	}
 }
 
 // failedJobs marks all of the upload's jobs as failed.
-func (m *Manager) failedJobs(asyncDest *common.AsyncDestinationStruct, failedReason string) common.AsyncUploadOutput {
-	m.stats.jobs.failed.Count(len(asyncDest.ImportingJobIDs))
+func (m *Manager) failedJobs(input *common.AsyncUploadInput, failedReason string) common.AsyncUploadOutput {
+	m.stats.jobs.failed.Count(len(input.ImportingJobIDs))
 
 	return common.AsyncUploadOutput{
-		FailedJobIDs:  asyncDest.ImportingJobIDs,
-		FailedCount:   len(asyncDest.ImportingJobIDs),
+		FailedJobIDs:  input.ImportingJobIDs,
+		FailedCount:   len(input.ImportingJobIDs),
 		FailedReason:  failedReason,
-		DestinationID: asyncDest.Destination.ID,
+		DestinationID: input.Destination.ID,
 	}
 }
 

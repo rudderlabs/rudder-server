@@ -90,13 +90,12 @@ func TestYandexMetrica(t *testing.T) {
 			httpClient := httpClient.NewOAuthHttpClient(&http.Client{}, oauthv2common.RudderFlowDelivery, &cache, backendconfig.DefaultBackendConfig, augmenter.GetAuthErrorCategoryForYandex, &optionalArgs)
 			yandexmetrica, _ := yandexmetrica.NewManager(config.New(), logger.NOP, stats.NOP, destination, backendconfig.DefaultBackendConfig, nil)
 			yandexmetrica.Client = httpClient
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1, 2, 3, 4},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     destination,
 			}
-			res := yandexmetrica.Upload(t.Context(), &asyncDestination)
+			res := yandexmetrica.Upload(t.Context(), &input)
 			require.Equal(t, "{\"uploading\":{\"id\":719450782,\"source_quantity\":11,\"line_quantity\":11,\"client_id_type\":\"USER_ID\",\"status\":\"UPLOADED\"}}", res.SuccessResponse)
 			require.Equal(t, []int64{1, 2, 3, 4}, res.SucceededJobIDs)
 		})
@@ -131,13 +130,12 @@ func TestYandexMetrica(t *testing.T) {
 			httpClient := httpClient.NewOAuthHttpClient(&http.Client{}, oauthv2common.RudderFlowDelivery, &cache, backendconfig.DefaultBackendConfig, augmenter.GetAuthErrorCategoryForYandex, &optionalArgs)
 			yandexmetrica, _ := yandexmetrica.NewManager(config.New(), logger.NOP, stats.NOP, destination, backendconfig.DefaultBackendConfig, nil)
 			yandexmetrica.Client = httpClient
-			asyncDestination := common.AsyncDestinationStruct{
+			input := common.AsyncUploadInput{
 				ImportingJobIDs: []int64{1, 2, 3, 4},
-				FailedJobIDs:    []int64{},
 				FileName:        filepath.Join(currentDir, "testdata/uploadData.txt"),
 				Destination:     destination,
 			}
-			res := yandexmetrica.Upload(t.Context(), &asyncDestination)
+			res := yandexmetrica.Upload(t.Context(), &input)
 			require.Equal(t, "got non 200 response from the destination {\"errors\":[{\"error_type\":\"invalid_token\",\"message\":\"Invalid oauth_token\"}],\"code\":403,\"message\":\"Invalid oauth_token\"}", res.AbortReason)
 			require.Equal(t, []int64{1, 2, 3, 4}, res.AbortJobIDs)
 		})

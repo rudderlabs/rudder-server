@@ -43,7 +43,7 @@ func (m mockAsyncDestinationManager) Transform(job *jobsdb.JobT) (string, error)
 	return common.GetMarshalledData(string(job.EventPayload), job.JobID)
 }
 
-func (m mockAsyncDestinationManager) Upload(context.Context, *common.AsyncDestinationStruct) common.AsyncUploadOutput {
+func (m mockAsyncDestinationManager) Upload(context.Context, *common.AsyncUploadInput) common.AsyncUploadOutput {
 	return m.uploadOutput
 }
 
