@@ -84,6 +84,9 @@ type (
 			JobID int64 `json:"job_id"`
 		}
 		MessageDataByteSize int64 `json:"-"` // Added to track the size of message.data field in bytes
+		// lineBytes is the size of the event's line in the batch file: the high-performance path estimates from it how
+		// many chunks a table needs, to tell how many channels to send it on.
+		lineBytes int
 	}
 
 	destConfig struct {
@@ -161,6 +164,9 @@ type (
 		eventsSchema           whutils.ModelTableSchema
 		discardChannelResponse *model.ChannelResponse
 		latestJobID            int64
+		// rawBytes is the size of the events' lines in the batch file, on the high-performance path: about the size of
+		// the table's rows before compression.
+		rawBytes int
 	}
 
 	api interface {

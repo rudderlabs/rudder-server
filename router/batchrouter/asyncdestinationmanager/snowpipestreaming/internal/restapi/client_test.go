@@ -803,6 +803,13 @@ func requireChunksCover(t *testing.T, rows [][]byte, chunks []Chunk, oversized [
 	require.Equal(t, len(rows), next, "every row is sent or oversized")
 }
 
+func TestChunker_ChunkRawBytes(t *testing.T) {
+	require.Equal(t, 32<<20, NewChunker(32<<20).ChunkRawBytes(), "the ratio unknown: as large as allowed")
+	require.Equal(t, int(maxRequestBodyBytes*splitMargin/0.25), NewChunker(32<<20, WithRatio(0.25)).ChunkRawBytes(), "what fills a request")
+	require.Equal(t, 1<<20, NewChunker(1<<20, WithRatio(0.25)).ChunkRawBytes(), "within the limit")
+	require.Equal(t, 1, NewChunker(0).ChunkRawBytes(), "never zero")
+}
+
 func TestStream(t *testing.T) {
 	t.Run("splits poorly compressible rows to fit, in order", func(t *testing.T) {
 		rows := benchRows(2000, false, 3) // about 2 MB, which compresses by a quarter only
