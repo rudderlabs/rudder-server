@@ -57,28 +57,39 @@ func (brt *Handle) getImportingJobs(ctx context.Context, destinationID string) (
 }
 
 func (brt *Handle) updateJobStatuses(ctx context.Context, destinationID string, allJobs, completedJobs []*jobsdb.JobT, statusList []*jobsdb.JobStatusT) error {
+	reportMetricsStart := time.Now()
 	reportMetrics := brt.getReportMetrics(getReportMetricsParams{
 		StatusList:    statusList,
 		ParametersMap: brt.getParamertsFromJobs(allJobs),
 		JobsList:      allJobs,
 	})
+	brt.asyncStepTimer("import_statuses_report_metrics", destinationID).Since(reportMetricsStart)
 
 	defer brt.asyncDestinationTimer("async_poll_status_update_time", destinationID).RecordDuration()()
+	var txTimes asyncStatusTxTimes
+	defer txTimes.record(brt, "import_statuses", destinationID, time.Now())
 	return misc.RetryWithNotify(ctx, brt.jobsDBCommandTimeout.Load(), brt.jobdDBMaxRetries.Load(), func(ctx context.Context) error {
 		return brt.jobsDB.WithUpdateSafeTx(ctx, func(tx jobsdb.UpdateSafeTx) error {
+			start := time.Now()
 			err := brt.jobsDB.UpdateJobStatusInTx(ctx, tx, statusList)
+			txTimes.update += time.Since(start)
 			if err != nil {
 				return fmt.Errorf("updating %s job statuses: %w", brt.destType, err)
 			}
 
 			// rsources stats
+			start = time.Now()
 			err = brt.updateRudderSourcesStats(ctx, tx, completedJobs, statusList)
+			txTimes.rsources += time.Since(start)
 			if err != nil {
 				return err
 			}
 
 			if brt.reporting != nil && brt.reportingEnabled {
-				if err = brt.reporting.Report(ctx, reportMetrics, tx.Tx()); err != nil {
+				start = time.Now()
+				err = brt.reporting.Report(ctx, reportMetrics, tx.Tx())
+				txTimes.reporting += time.Since(start)
+				if err != nil {
 					return fmt.Errorf("reporting metrics: %w", err)
 				}
 			}
@@ -87,8 +98,39 @@ func (brt *Handle) updateJobStatuses(ctx context.Context, destinationID string, 
 	}, brt.sendRetryUpdateStats)
 }
 
+// asyncStatusTxTimes sums the times of the parts of a status transaction over its attempts
+type asyncStatusTxTimes struct {
+	update      time.Duration // UpdateJobStatusInTx
+	importIDRef time.Duration // storing the import ID that the statuses refer to
+	rsources    time.Duration // updateRudderSourcesStats
+	reporting   time.Duration // reporting.Report
+}
+
+// record records the parts of a status transaction that started at start, as steps with the given prefix. Its
+// commit step is what the parts don't account for: waiting for the dataset list lock, and beginning and ending each
+// attempt's transaction.
+func (t *asyncStatusTxTimes) record(brt *Handle, prefix, destinationID string, start time.Time) {
+	total := time.Since(start)
+	brt.asyncStepTimer(prefix+"_update", destinationID).SendTiming(t.update)
+	if t.importIDRef > 0 {
+		brt.asyncStepTimer(prefix+"_import_id_ref", destinationID).SendTiming(t.importIDRef)
+	}
+	brt.asyncStepTimer(prefix+"_rsources", destinationID).SendTiming(t.rsources)
+	brt.asyncStepTimer(prefix+"_reporting", destinationID).SendTiming(t.reporting)
+	brt.asyncStepTimer(prefix+"_commit", destinationID).SendTiming(total - t.update - t.importIDRef - t.rsources - t.reporting)
+}
+
 func (brt *Handle) asyncDestinationTimer(name, destinationID string) stats.Timer {
 	return stats.Default.NewTaggedStat(name, stats.TimerType, brt.asyncDestinationTags(destinationID))
+}
+
+// asyncStepTimer times a step of an async destination's work, so that the time of a batch's cycle is accounted for in
+// full. Some steps are parts of what an async_* timer measures as a whole, such as async_prepare_time and
+// async_upload_status_update_time, so summing the two kinds counts that time twice.
+func (brt *Handle) asyncStepTimer(step, destinationID string) stats.Timer {
+	tags := brt.asyncDestinationTags(destinationID)
+	tags["step"] = step
+	return stats.Default.NewTaggedStat("async_step_time", stats.TimerType, tags)
 }
 
 func (brt *Handle) asyncDestinationCounter(name, destinationID string) stats.Counter {
@@ -125,6 +167,7 @@ func getFirstAttemptAtFromErrorResponse(msg stdjson.RawMessage) time.Time {
 }
 
 func (brt *Handle) prepareJobStatusList(importingList []*jobsdb.JobT, defaultStatus jobsdb.JobStatusT, sourceID, destinationID string) ([]*jobsdb.JobStatusT, []*jobsdb.JobT, map[int64]jobsdb.ConnectionID) {
+	defer brt.asyncStepTimer("import_statuses_build", destinationID).RecordDuration()()
 	var abortedJobsList []*jobsdb.JobT
 	var statusList []*jobsdb.JobStatusT
 	if defaultStatus.ErrorResponse == nil {
@@ -215,6 +258,7 @@ func (brt *Handle) updateImportStatuses(ctx context.Context, params updateImport
 				return statusList, fmt.Errorf("failed to fetch failed jobs error %v", uploadStatsResp.Error)
 			}
 
+			buildStart := time.Now()
 			var completedJobsList []*jobsdb.JobT
 			var abortedJobs []*jobsdb.JobT
 			var failedJobs []*jobsdb.JobT
@@ -293,6 +337,7 @@ func (brt *Handle) updateImportStatuses(ctx context.Context, params updateImport
 					statusList = append(statusList, status)
 				}
 			}
+			brt.asyncStepTimer("import_statuses_build", params.destinationID).Since(buildStart)
 			brt.asyncDestinationCounter("async_successful_job_count", params.destinationID).Count(len(statusList) - len(failedJobs) - len(abortedJobs))
 			brt.asyncDestinationCounter("async_failed_job_count", params.destinationID).Count(len(failedJobs))
 			brt.asyncDestinationCounter("async_aborted_job_count", params.destinationID).Count(len(abortedJobs))
@@ -317,7 +362,9 @@ func (brt *Handle) updateImportStatuses(ctx context.Context, params updateImport
 		}
 		brt.asyncDestinationCounter("async_failed_job_count", params.destinationID).Count(len(statusList))
 	}
+	processedEventsStart := time.Now()
 	routerutils.UpdateProcessedEventsMetrics(stats.Default, module, brt.destType, statusList, jobIDConnectionDetailsMap)
+	brt.asyncStepTimer("import_statuses_processed_events", params.destinationID).Since(processedEventsStart)
 	return statusList, nil
 }
 
@@ -415,6 +462,8 @@ func (brt *Handle) getReportMetrics(params getReportMetricsParams) []*utilTypes.
 
 // setMultipleJobStatus writes the statuses of async jobs according to an upload output, and returns them
 func (brt *Handle) setMultipleJobStatus(params setMultipleJobStatusParams) []*jobsdb.JobStatusT {
+	destinationID := params.AsyncOutput.DestinationID
+	buildStart := time.Now()
 	workspaceID := brt.GetWorkspaceIDForDestID(params.AsyncOutput.DestinationID)
 	var completedJobsList []*jobsdb.JobT
 	var statusList []*jobsdb.JobStatusT
@@ -603,34 +652,49 @@ func (brt *Handle) setMultipleJobStatus(params setMultipleJobStatusParams) []*jo
 	if len(statusList) == 0 {
 		return nil
 	}
+	brt.asyncStepTimer("upload_statuses_build", destinationID).Since(buildStart)
 
+	reportMetricsStart := time.Now()
 	reportMetrics := brt.getReportMetrics(getReportMetricsParams{
 		StatusList:    statusList,
 		ParametersMap: params.JobParameters,
 		JobsList:      params.JobsList,
 	})
+	brt.asyncStepTimer("upload_statuses_report_metrics", destinationID).Since(reportMetricsStart)
 
 	// Mark the status of the jobs
+	var txTimes asyncStatusTxTimes
+	txStart := time.Now()
 	err := misc.RetryWithNotify(context.Background(), brt.jobsDBCommandTimeout.Load(), brt.jobdDBMaxRetries.Load(), func(ctx context.Context) error {
 		return brt.jobsDB.WithUpdateSafeTx(ctx, func(tx jobsdb.UpdateSafeTx) error {
+			start := time.Now()
 			err := brt.jobsDB.UpdateJobStatusInTx(ctx, tx, statusList)
+			txTimes.update += time.Since(start)
 			if err != nil {
 				brt.logger.Errorn("[Batch Router] Error occurred while updating jobs statuses. Panicking", obskit.DestinationType(brt.destType), obskit.Error(err))
 				return err
 			}
 			if asyncImportIDRow != nil {
-				if err := asyncImportIDRow.store(ctx, tx.SqlTx()); err != nil {
+				start = time.Now()
+				err := asyncImportIDRow.store(ctx, tx.SqlTx())
+				txTimes.importIDRef += time.Since(start)
+				if err != nil {
 					return err
 				}
 			}
 			// rsources stats
+			start = time.Now()
 			err = brt.updateRudderSourcesStats(ctx, tx, completedJobsList, statusList)
+			txTimes.rsources += time.Since(start)
 			if err != nil {
 				return err
 			}
 
 			if brt.reporting != nil && brt.reportingEnabled {
-				if err = brt.reporting.Report(ctx, reportMetrics, tx.Tx()); err != nil {
+				start = time.Now()
+				err = brt.reporting.Report(ctx, reportMetrics, tx.Tx())
+				txTimes.reporting += time.Since(start)
+				if err != nil {
 					return fmt.Errorf("reporting metrics: %w", err)
 				}
 			}
@@ -640,13 +704,18 @@ func (brt *Handle) setMultipleJobStatus(params setMultipleJobStatusParams) []*jo
 	if err != nil {
 		panic(err)
 	}
+	txTimes.record(brt, "upload_statuses", destinationID, txStart)
+	processedEventsStart := time.Now()
 	routerutils.UpdateProcessedEventsMetrics(stats.Default, module, brt.destType, statusList, jobIDConnectionDetailsMap)
+	brt.asyncStepTimer("upload_statuses_processed_events", destinationID).Since(processedEventsStart)
 	if params.Attempted {
+		deliveryStatusStart := time.Now()
 		var sourceID string
 		if len(statusList) > 0 {
 			sourceID = gjson.GetBytes(params.JobParameters[statusList[0].JobID], "source_id").String()
 		}
 		brt.recordAsyncDestinationDeliveryStatus(sourceID, params.AsyncOutput.DestinationID, statusList)
+		brt.asyncStepTimer("upload_statuses_delivery_status", destinationID).Since(deliveryStatusStart)
 	}
 	return statusList
 }

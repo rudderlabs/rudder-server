@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
@@ -140,8 +141,11 @@ func (w *asyncWorker) step() asyncStep {
 		step = w.fetch()
 	}
 	if w.batch.ready(dest.uploadInterval) {
-		return w.uploadBatch()
+		step = w.uploadBatch()
 	}
+	// The jobs that this step read stay unmarked only if it uploaded them, so that the next read doesn't take them
+	// again. A panic skips this: the statuses that an upload already committed must not be overwritten.
+	w.markExecuting()
 	return step
 }
 
@@ -206,7 +210,9 @@ func (w *asyncWorker) pollImport(imp *asyncImport) asyncStep {
 	if time.Now().Before(imp.nextPoll) {
 		return stepIdle
 	}
+	waitStart := time.Now()
 	defer brt.limiter.asyncPoll.Begin(w.destinationID)()
+	brt.asyncStepTimer("poll_slot_wait", w.destinationID).Since(waitStart)
 	if w.ctx.Err() != nil {
 		return stepIdle
 	}
@@ -240,7 +246,9 @@ func (w *asyncWorker) pollImport(imp *asyncImport) asyncStep {
 		w.logger.Errorn("Writing the statuses of a finished import, polling it again", obskit.Error(err))
 		return stepDone
 	}
+	deliveryStatusStart := time.Now()
 	brt.recordAsyncDestinationDeliveryStatus(sourceID, w.destinationID, statusList)
+	brt.asyncStepTimer("delivery_status", w.destinationID).Since(deliveryStatusStart)
 	statusList = append(statusList, w.failLeftOut(imp.jobs, statusList, false)...)
 	brt.asyncDestinationTimer("async_import_duration", w.destinationID).Since(imp.startedAt)
 	w.stats.pollsPerImport.Observe(float64(imp.polls))
@@ -252,7 +260,9 @@ func (w *asyncWorker) pollImport(imp *asyncImport) asyncStep {
 // poll returns the manager's response for an import, or an error if the import ID can't be looked up right now.
 func (w *asyncWorker) poll(dest *asyncDestination, imp *asyncImport) (asynccommon.PollStatusResponse, error) {
 	brt := w.brt
+	resolveStart := time.Now()
 	parameters, err := brt.resolveImportParameters(w.ctx, w.destinationID, imp.parameters)
+	brt.asyncStepTimer("resolve_import_parameters", w.destinationID).Since(resolveStart)
 	if errors.Is(err, errImportIDNotFound) {
 		// The import cannot be polled without its import ID: failing its jobs lets them be uploaded again.
 		return asynccommon.PollStatusResponse{StatusCode: http.StatusInternalServerError, Error: err.Error()}, nil
@@ -271,7 +281,9 @@ func (w *asyncWorker) poll(dest *asyncDestination, imp *asyncImport) (asynccommo
 // uploadBatch uploads the batch and writes the statuses of its jobs: importing, or final.
 func (w *asyncWorker) uploadBatch() asyncStep {
 	brt := w.brt
+	waitStart := time.Now()
 	defer brt.limiter.asyncUpload.Begin(w.destinationID)()
+	brt.asyncStepTimer("upload_slot_wait", w.destinationID).Since(waitStart)
 	if w.ctx.Err() != nil {
 		return stepIdle
 	}
@@ -290,17 +302,23 @@ func (w *asyncWorker) uploadBatch() asyncStep {
 
 	out := w.upload(dest, batch)
 	statusUpdateStart := time.Now()
+	metadata := newAsyncJobMetadata(batch.jobs)
+	brt.asyncStepTimer("upload_job_metadata", w.destinationID).Since(statusUpdateStart)
 	statusList := brt.setMultipleJobStatus(setMultipleJobStatusParams{
-		asyncJobMetadata: newAsyncJobMetadata(batch.jobs),
+		asyncJobMetadata: metadata,
 		AsyncOutput:      out,
 		Attempted:        true,
 	})
 	statusList = append(statusList, w.failLeftOut(batch.jobs, statusList, true)...)
 	brt.asyncDestinationTimer("async_upload_status_update_time", w.destinationID).Since(statusUpdateStart)
 
+	removeStart := time.Now()
 	batch.removeFile()
+	brt.asyncStepTimer("remove_file", w.destinationID).Since(removeStart)
 	w.batch = w.newBatch()
+	importingStart := time.Now()
 	jobs := importingJobs(batch.jobs, statusList)
+	brt.asyncStepTimer("importing_jobs", w.destinationID).Since(importingStart)
 	if len(jobs) == 0 {
 		return w.recordOutcome(statusList)
 	}
@@ -337,6 +355,7 @@ func (w *asyncWorker) upload(dest *asyncDestination, batch *asyncBatch) asynccom
 // failLeftOut marks as failed the jobs that a manager left out of the outcome of an upload or an import, and returns
 // their statuses.
 func (w *asyncWorker) failLeftOut(jobs []*jobsdb.JobT, statusList []*jobsdb.JobStatusT, attempted bool) []*jobsdb.JobStatusT {
+	defer w.brt.asyncStepTimer("fail_left_out", w.destinationID).RecordDuration()()
 	reported := lo.SliceToMap(statusList, func(s *jobsdb.JobStatusT) (int64, struct{}) { return s.JobID, struct{}{} })
 	leftOut := lo.Filter(jobs, func(job *jobsdb.JobT, _ int) bool { return !lo.HasKey(reported, job.JobID) })
 	if len(leftOut) == 0 {
@@ -373,11 +392,12 @@ func (w *asyncWorker) recordOutcome(statusList []*jobsdb.JobStatusT) asyncStep {
 	return stepDone
 }
 
-// fetch fetches the jobs that the batch can still take, adds them to the batch in job ID order and marks them
-// executing.
+// fetch fetches the jobs that the batch can still take and adds them to the batch in job ID order.
 func (w *asyncWorker) fetch() asyncStep {
 	brt := w.brt
+	getJobsStart := time.Now()
 	jobs := w.getJobs()
+	brt.asyncStepTimer("get_jobs", w.destinationID).Since(getJobsStart)
 	if len(jobs) == 0 {
 		return stepIdle
 	}
@@ -385,7 +405,9 @@ func (w *asyncWorker) fetch() asyncStep {
 	if !ok {
 		return stepIdle
 	}
+	abortDrainedStart := time.Now()
 	jobs = brt.abortDrainedJobs(&dest.DestinationWithSources, jobs)
+	brt.asyncStepTimer("abort_drained", w.destinationID).Since(abortDrainedStart)
 	if brt.disableEgress {
 		brt.setMultipleJobStatus(setMultipleJobStatusParams{
 			asyncJobMetadata: newAsyncJobMetadata(jobs),
@@ -449,40 +471,115 @@ func (w *asyncWorker) getJobs() []*jobsdb.JobT {
 	return res.Jobs
 }
 
-// addToBatch adds jobs to the batch until one doesn't fit, and marks the added jobs executing. The jobs after it keep
+// asyncTransformJobsPerGoroutine is the number of jobs per goroutine in a chunk of jobs that are transformed
+// concurrently. A chunk's lines are held in memory until they are written, so a chunk is much smaller than a fetch.
+const asyncTransformJobsPerGoroutine = 128
+
+// addToBatch adds jobs to the batch until one doesn't fit, and marks the added jobs executing, unless the executing
+// status is skipped: then the step marks them if it doesn't upload them. The jobs after the one that didn't fit keep
 // their status, and a later fetch reads them again.
+//
+// With a transform concurrency above 1, the jobs are transformed a chunk at a time by several goroutines, and each chunk
+// is then added in job order. Jobs of the last chunk past the one that didn't fit are transformed for nothing, and
+// their errors are ignored.
 func (w *asyncWorker) addToBatch(dest *asyncDestination, jobs []*jobsdb.JobT) {
 	brt := w.brt
+	batch := w.batch
+	batch.bufferWrites = brt.asyncBufferFileWrites.Load()
 	prepareStart := time.Now()
-	defer w.batch.closeFile()
-	var added []*jobsdb.JobT
-	for _, job := range jobs {
-		line, err := dest.manager.Transform(job)
-		if err != nil {
-			w.abortJobs(dest, []*jobsdb.JobT{job}, err)
-			continue
-		}
-		ok, err := w.batch.add(job, line+"\n")
-		if err != nil {
-			panic(fmt.Errorf("adding a job to the batch of %s destination %s: %w", brt.destType, w.destinationID, err))
-		}
-		if !ok {
-			w.backlog = true
-			break
-		}
-		added = append(added, job)
+	concurrency := brt.asyncTransformConcurrency.Load()
+	chunkSize := 1
+	if concurrency > 1 {
+		chunkSize = concurrency * asyncTransformJobsPerGoroutine
 	}
+	lines := make([]string, min(chunkSize, len(jobs)))
+	errs := make([]error, len(lines))
+	var added []*jobsdb.JobT
+	var transformTime, writeTime, abortTime time.Duration
+chunks:
+	for chunk := range slices.Chunk(jobs, chunkSize) {
+		start := time.Now()
+		transformJobs(dest.manager, chunk, concurrency, lines, errs)
+		transformTime += time.Since(start)
+		for i, job := range chunk {
+			if errs[i] != nil {
+				start = time.Now()
+				w.abortJobs(dest, []*jobsdb.JobT{job}, errs[i])
+				abortTime += time.Since(start)
+				continue
+			}
+			start = time.Now()
+			ok, err := batch.add(job, lines[i])
+			writeTime += time.Since(start)
+			if err != nil {
+				panic(fmt.Errorf("adding a job to the batch of %s destination %s: %w", brt.destType, w.destinationID, err))
+			}
+			if !ok {
+				w.backlog = true
+				break chunks
+			}
+			added = append(added, job)
+		}
+	}
+	start := time.Now()
+	if err := batch.closeFile(); err != nil {
+		panic(fmt.Errorf("adding jobs to the batch of %s destination %s: %w", brt.destType, w.destinationID, err))
+	}
+	writeTime += time.Since(start)
 	brt.asyncDestinationTimer("async_prepare_time", w.destinationID).Since(prepareStart)
-	if len(added) == 0 {
+	brt.asyncStepTimer("transform", w.destinationID).SendTiming(transformTime)
+	brt.asyncStepTimer("write_file", w.destinationID).SendTiming(writeTime)
+	if abortTime > 0 {
+		brt.asyncStepTimer("abort_transform_errors", w.destinationID).SendTiming(abortTime)
+	}
+	batch.unmarked = append(batch.unmarked, added...)
+	if !brt.asyncSkipExecutingStatus.Load() {
+		w.markExecuting()
+	}
+}
+
+// markExecuting marks the batch's unmarked jobs executing
+func (w *asyncWorker) markExecuting() {
+	brt := w.brt
+	batch := w.batch
+	if len(batch.unmarked) == 0 {
 		return
 	}
-	statusList := lo.Map(added, func(job *jobsdb.JobT, _ int) *jobsdb.JobStatusT { return executingStatus(job) })
+	defer brt.asyncStepTimer("mark_executing", w.destinationID).RecordDuration()()
+	statusList := lo.Map(batch.unmarked, func(job *jobsdb.JobT, _ int) *jobsdb.JobStatusT { return executingStatus(job) })
 	err := misc.RetryWithNotify(context.Background(), brt.jobsDBCommandTimeout.Load(), brt.jobdDBMaxRetries.Load(), func(ctx context.Context) error {
 		return brt.jobsDB.UpdateJobStatus(ctx, statusList)
 	}, brt.sendRetryUpdateStats)
 	if err != nil {
 		panic(fmt.Errorf("updating %s job statuses: %w", brt.destType, err))
 	}
+	batch.unmarked = nil
+}
+
+// transformJobs sets each job's line of the upload file, with its newline, or the error that transforming it returned.
+// Up to concurrency goroutines call the manager's Transform at the same time. lines and errs are at least as long as
+// jobs.
+func transformJobs(manager asynccommon.AsyncDestinationManager, jobs []*jobsdb.JobT, concurrency int, lines []string, errs []error) {
+	transform := func(i int) {
+		if lines[i], errs[i] = manager.Transform(jobs[i]); errs[i] == nil {
+			lines[i] += "\n"
+		}
+	}
+	if concurrency <= 1 {
+		for i := range jobs {
+			transform(i)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	for first := range min(concurrency, len(jobs)) {
+		wg.Go(func() {
+			for i := first; i < len(jobs); i += concurrency {
+				transform(i)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // newBatch returns an empty batch. SFTP batches are limited only by bytes.

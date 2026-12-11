@@ -112,6 +112,12 @@ type Handle struct {
 	customDatePrefix             config.ValueLoader[string]
 	writeImportIDRefs            config.ValueLoader[bool]
 
+	asyncTransformConcurrency config.ValueLoader[int]  // goroutines that transform an async worker's jobs; managers whose Transform isn't safe for concurrent use need 1
+	asyncBufferFileWrites     config.ValueLoader[bool] // whether async workers buffer the writes to their upload files
+	// asyncSkipExecutingStatus is whether an async worker skips the executing status of the jobs that it uploads in the
+	// step that read them. A partition migration takes the jobs held without it for unprocessed ones.
+	asyncSkipExecutingStatus config.ValueLoader[bool]
+
 	drainer routerutils.Drainer
 
 	// state
