@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,11 +24,13 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	kitsync "github.com/rudderlabs/rudder-go-kit/sync"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/postgres"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/jobsdb"
 	asynccommon "github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
+	routerutils "github.com/rudderlabs/rudder-server/router/utils"
 	destinationdebugger "github.com/rudderlabs/rudder-server/services/debugger/destination"
 	oauthv2 "github.com/rudderlabs/rudder-server/services/oauth/v2"
 	"github.com/rudderlabs/rudder-server/services/rsources"
@@ -1188,4 +1192,324 @@ func TestAsyncWorkerBatchLimits(t *testing.T) {
 		w := &asyncWorker{brt: &Handle{destType: destType, maxEventsInABatch: 10, maxPayloadSizeInBytes: 100}}
 		require.Equal(t, limits, w.newBatch().limits, destType)
 	}
+}
+
+// fakeAsyncJobsDB holds jobs and their statuses in memory, for tests of a worker without a database. It returns the
+// jobs whose last status is failed, or that have none, with their last status.
+type fakeAsyncJobsDB struct {
+	jobsdb.JobsDB
+	mu       sync.Mutex
+	jobs     []*jobsdb.JobT
+	statuses []*jobsdb.JobStatusT
+	reads    int
+}
+
+func (db *fakeAsyncJobsDB) GetJobs(_ context.Context, _ []string, params jobsdb.GetQueryParams) (jobsdb.JobsResult, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.reads++
+	last := map[int64]jobsdb.JobStatusT{}
+	for _, status := range db.statuses {
+		last[status.JobID] = *status
+	}
+	var res jobsdb.JobsResult
+	for _, job := range db.jobs {
+		status, ok := last[job.JobID]
+		if ok && status.JobState != jobsdb.Failed.State {
+			continue
+		}
+		if len(res.Jobs) == params.JobsLimit {
+			res.LimitsReached = true
+			break
+		}
+		clone := *job
+		clone.LastJobStatus = status
+		res.Jobs = append(res.Jobs, &clone)
+	}
+	return res, nil
+}
+
+func (db *fakeAsyncJobsDB) UpdateJobStatus(_ context.Context, statusList []*jobsdb.JobStatusT) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.statuses = append(db.statuses, statusList...)
+	return nil
+}
+
+func (db *fakeAsyncJobsDB) WithUpdateSafeTx(_ context.Context, f func(tx jobsdb.UpdateSafeTx) error) error {
+	return f(jobsdb.EmptyUpdateSafeTx())
+}
+
+func (db *fakeAsyncJobsDB) UpdateJobStatusInTx(ctx context.Context, _ jobsdb.UpdateSafeTx, statusList []*jobsdb.JobStatusT) error {
+	return db.UpdateJobStatus(ctx, statusList)
+}
+
+// written returns the job ID, state, attempt and error code of the statuses written after the first skip ones
+func (db *fakeAsyncJobsDB) written(skip int) []string {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return lo.Map(db.statuses[skip:], func(s *jobsdb.JobStatusT, _ int) string {
+		return fmt.Sprintf("%d:%s:%d:%s", s.JobID, s.JobState, s.AttemptNum, s.ErrorCode)
+	})
+}
+
+// fileReadingManager fails to transform the jobs in failing, and records the content of each upload's file as Upload
+// reads it. Its uploads leave their jobs importing if importing is set, and succeed otherwise.
+type fileReadingManager struct {
+	asynccommon.AsyncDestinationManager
+	failing   map[int64]bool
+	importing bool
+	files     []string
+	uploads   [][]int64
+}
+
+func (m *fileReadingManager) Transform(job *jobsdb.JobT) (string, error) {
+	if m.failing[job.JobID] {
+		return "", fmt.Errorf("invalid job %d", job.JobID)
+	}
+	return asynccommon.GetMarshalledData(string(job.EventPayload), job.JobID)
+}
+
+func (m *fileReadingManager) Upload(_ context.Context, input *asynccommon.AsyncUploadInput) asynccommon.AsyncUploadOutput {
+	content, err := os.ReadFile(input.FileName)
+	if err != nil {
+		panic(err)
+	}
+	m.files = append(m.files, string(content))
+	m.uploads = append(m.uploads, slices.Clone(input.ImportingJobIDs))
+	if m.importing {
+		return asynccommon.AsyncUploadOutput{
+			DestinationID:       input.Destination.ID,
+			ImportingJobIDs:     slices.Clone(input.ImportingJobIDs),
+			ImportingParameters: stdjson.RawMessage(`{"importId":"import-1"}`),
+		}
+	}
+	return asynccommon.AsyncUploadOutput{DestinationID: input.Destination.ID, SucceededJobIDs: slices.Clone(input.ImportingJobIDs)}
+}
+
+// hookLimiter calls its hook when a slot is asked for, and gives one at once
+type hookLimiter struct {
+	kitsync.Limiter
+	hook func()
+}
+
+func (l *hookLimiter) Begin(string) func() {
+	l.hook()
+	return func() {}
+}
+
+const asyncUnitTestDestinationID = "dest-1"
+
+// newAsyncUnitTestWorker returns a worker of a batch router without a database, whose jobsdb holds the given jobs.
+// configure sets up the batch router before the worker is created.
+func newAsyncUnitTestWorker(t *testing.T, jobs []*jobsdb.JobT, manager *fileReadingManager, configure func(brt *Handle)) (*asyncWorker, *fakeAsyncJobsDB) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	db := &fakeAsyncJobsDB{jobs: jobs}
+	brt := &Handle{
+		destType:                  asyncWorkerTestDestType,
+		conf:                      config.New(),
+		logger:                    logger.NOP,
+		jobsDB:                    db,
+		rsourcesService:           rsources.NewNoOpService(),
+		debugger:                  destinationdebugger.NewNoOpService(),
+		drainer:                   &fakeDrainer{},
+		adaptiveLimit:             func(limit int64) int64 { return limit },
+		maxEventsInABatch:         len(jobs),
+		maxPayloadSizeInBytes:     1_000_000,
+		asyncTransformConcurrency: config.SingleValueLoader(1),
+		asyncBufferFileWrites:     config.SingleValueLoader(true),
+		asyncSkipExecutingStatus:  config.SingleValueLoader(false),
+		jobQueryBatchSize:         config.SingleValueLoader(len(jobs)),
+		payloadLimit:              config.SingleValueLoader(int64(1_000_000)),
+		jobsDBCommandTimeout:      config.SingleValueLoader(time.Minute),
+		jobdDBQueryRequestTimeout: config.SingleValueLoader(time.Minute),
+		jobdDBMaxRetries:          config.SingleValueLoader(1),
+		writeImportIDRefs:         config.SingleValueLoader(false),
+		pollStatusLoopSleep:       config.SingleValueLoader(time.Hour),
+		asyncCalls:                newAsyncCallTracker(asyncWorkerTestDestType, stats.NOP),
+	}
+	var limiterGroup sync.WaitGroup
+	brt.limiter.read = kitsync.NewLimiter(ctx, &limiterGroup, "test_read", 1, stats.NOP)
+	brt.limiter.asyncUpload = kitsync.NewLimiter(ctx, &limiterGroup, "test_upload", 1, stats.NOP)
+	dest := routerutils.DestinationWithSources{
+		Destination: backendconfig.DestinationT{ID: asyncUnitTestDestinationID},
+		Sources:     []backendconfig.SourceT{{ID: "source-1", WorkspaceID: "workspace-1"}},
+	}
+	brt.destinationsMap = map[string]*routerutils.DestinationWithSources{asyncUnitTestDestinationID: &dest}
+	brt.asyncDestinations = map[string]*asyncDestination{asyncUnitTestDestinationID: {DestinationWithSources: dest, manager: manager, uploadInterval: time.Hour}}
+	if configure != nil {
+		configure(brt)
+	}
+	w := newAsyncWorker(ctx, asyncUnitTestDestinationID, brt)
+	w.importsLoaded = true
+	t.Cleanup(func() { w.batch.removeFile() })
+	return w, db
+}
+
+func newAsyncUnitTestJobs(n int) []*jobsdb.JobT {
+	jobs := make([]*jobsdb.JobT, n)
+	for i := range jobs {
+		id := int64(i + 1)
+		jobs[i] = &jobsdb.JobT{
+			JobID:        id,
+			WorkspaceId:  "workspace-1",
+			EventPayload: fmt.Appendf(nil, `{"n":%d,"pad":%q}`, id, strings.Repeat("x", i%13)),
+			Parameters:   fmt.Appendf(nil, `{"source_id":"source-1","destination_id":%q}`, asyncUnitTestDestinationID),
+			CustomVal:    asyncWorkerTestDestType,
+		}
+	}
+	return jobs
+}
+
+func TestAsyncWorkerTransformConcurrency(t *testing.T) {
+	misc.Init()
+	jobs := newAsyncUnitTestJobs(1400)
+	failing := map[int64]bool{}
+	for _, job := range jobs {
+		if job.JobID%97 == 0 {
+			failing[job.JobID] = true
+		}
+	}
+	// the batch takes the jobs up to job 1000, so that it fills in the middle of a chunk in the second fetch, with
+	// jobs that fail to transform on both sides of job 1000 in that chunk
+	var wantFile strings.Builder
+	var wantUploaded, wantAborted []int64
+	for _, job := range jobs[:1000] {
+		if failing[job.JobID] {
+			wantAborted = append(wantAborted, job.JobID)
+			continue
+		}
+		line, err := asynccommon.GetMarshalledData(string(job.EventPayload), job.JobID)
+		require.NoError(t, err)
+		wantFile.WriteString(line + "\n")
+		wantUploaded = append(wantUploaded, job.JobID)
+	}
+	bytesLimit := wantFile.Len() + 10 // less than a line
+
+	type outcome struct {
+		files    []string
+		statuses []string // in the order they were written
+	}
+	run := func(t *testing.T, concurrency int, buffered bool) outcome {
+		manager := &fileReadingManager{failing: failing}
+		w, db := newAsyncUnitTestWorker(t, nil, manager, func(brt *Handle) {
+			brt.maxEventsInABatch = len(jobs)
+			brt.maxPayloadSizeInBytes = bytesLimit
+			brt.asyncTransformConcurrency = config.SingleValueLoader(concurrency)
+			brt.asyncBufferFileWrites = config.SingleValueLoader(buffered)
+		})
+		dest, _ := w.brt.asyncDestination(asyncUnitTestDestinationID)
+		// each fetch reopens the file to append to it
+		w.addToBatch(dest, cloneJobs(jobs[:700]))
+		require.False(t, w.batch.full)
+		w.addToBatch(dest, cloneJobs(jobs[700:]))
+		require.True(t, w.batch.full)
+		require.True(t, w.backlog)
+		w.uploadBatch()
+		return outcome{files: manager.files, statuses: db.written(0)}
+	}
+
+	// unbuffered and sequential, as without the settings
+	baseline := run(t, 1, false)
+	require.Equal(t, []string{wantFile.String()}, baseline.files)
+	byState := lo.GroupBy(baseline.statuses, func(s string) string { return strings.Split(s, ":")[1] })
+	idsOf := func(statuses []string) []int64 {
+		return lo.Map(statuses, func(s string, _ int) int64 {
+			var id int64
+			_, err := fmt.Sscanf(s, "%d:", &id)
+			require.NoError(t, err)
+			return id
+		})
+	}
+	require.Equal(t, wantAborted, idsOf(byState[jobsdb.Aborted.State]))
+	require.Equal(t, wantUploaded, idsOf(byState[jobsdb.Executing.State]))
+	require.Equal(t, wantUploaded, idsOf(byState[jobsdb.Succeeded.State]))
+
+	for _, concurrency := range []int{1, 2, 3, 4} {
+		for _, buffered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("concurrency %d, buffered %t", concurrency, buffered), func(t *testing.T) {
+				require.Equal(t, baseline, run(t, concurrency, buffered))
+			})
+		}
+	}
+}
+
+func TestAsyncWorkerSkipExecutingStatus(t *testing.T) {
+	misc.Init()
+	skip := func(brt *Handle) { brt.asyncSkipExecutingStatus = config.SingleValueLoader(true) }
+	isExecuting := func(s string) bool { return strings.Contains(s, ":"+jobsdb.Executing.State+":") }
+
+	t.Run("a batch that one read fills is uploaded without executing statuses", func(t *testing.T) {
+		run := func(t *testing.T, configure func(brt *Handle)) []string {
+			manager := &fileReadingManager{importing: true}
+			w, db := newAsyncUnitTestWorker(t, newAsyncUnitTestJobs(10), manager, configure)
+			db.statuses = []*jobsdb.JobStatusT{{JobID: 3, JobState: jobsdb.Failed.State, AttemptNum: 2}}
+			w.step()
+			require.Len(t, manager.uploads, 1)
+			require.Len(t, manager.uploads[0], 10)
+			require.Len(t, w.imports, 1)
+			return db.written(1)
+		}
+		withExecuting := run(t, nil)
+		withoutExecuting := run(t, skip)
+		require.Equal(t, lo.Reject(withExecuting, func(s string, _ int) bool { return isExecuting(s) }), withoutExecuting)
+		want := lo.Times(10, func(i int) string {
+			attempt := 1
+			if i == 2 {
+				attempt = 3 // the job's attempt as read, plus one
+			}
+			return fmt.Sprintf("%d:%s:%d:200", i+1, jobsdb.Importing.State, attempt)
+		})
+		require.Equal(t, want, withoutExecuting)
+	})
+
+	t.Run("the jobs of a read that doesn't fill the batch are marked executing before the next read", func(t *testing.T) {
+		manager := &fileReadingManager{}
+		w, db := newAsyncUnitTestWorker(t, newAsyncUnitTestJobs(15), manager, func(brt *Handle) {
+			skip(brt)
+			brt.maxEventsInABatch = 10
+			brt.jobQueryBatchSize = config.SingleValueLoader(6)
+		})
+		w.step()
+		require.Empty(t, manager.uploads)
+		require.Equal(t, lo.Times(6, func(i int) string { return fmt.Sprintf("%d:%s:1:", i+1, jobsdb.Executing.State) }), db.written(0))
+		w.step()
+		require.Equal(t, 2, db.reads)
+		require.Equal(t, [][]int64{lo.RangeFrom(int64(1), 10)}, manager.uploads, "no job is in the batch twice")
+		require.Len(t, strings.Split(strings.TrimSuffix(manager.files[0], "\n"), "\n"), 10)
+		require.Empty(t, lo.Filter(db.written(6), func(s string, _ int) bool { return isExecuting(s) }))
+	})
+
+	for name, interrupt := range map[string]func(w *asyncWorker, cancel context.CancelFunc){
+		"the worker stops": func(_ *asyncWorker, cancel context.CancelFunc) { cancel() },
+		"the destination leaves the config": func(w *asyncWorker, _ context.CancelFunc) {
+			w.brt.configSubscriberMu.Lock()
+			defer w.brt.configSubscriberMu.Unlock()
+			w.brt.asyncDestinations = nil
+		},
+	} {
+		t.Run("the jobs of a batch that isn't uploaded after all are marked executing, when "+name, func(t *testing.T) {
+			manager := &fileReadingManager{}
+			var w *asyncWorker
+			ctx, cancel := context.WithCancel(t.Context())
+			w, db := newAsyncUnitTestWorker(t, newAsyncUnitTestJobs(10), manager, func(brt *Handle) {
+				skip(brt)
+				brt.limiter.asyncUpload = &hookLimiter{hook: func() { interrupt(w, cancel) }}
+			})
+			w.ctx = ctx
+			require.Equal(t, stepIdle, w.step())
+			require.Empty(t, manager.uploads)
+			require.Len(t, w.batch.jobs, 10)
+			require.Empty(t, w.batch.unmarked)
+			require.Equal(t, lo.Times(10, func(i int) string { return fmt.Sprintf("%d:%s:1:", i+1, jobsdb.Executing.State) }), db.written(0))
+		})
+	}
+}
+
+func cloneJobs(jobs []*jobsdb.JobT) []*jobsdb.JobT {
+	return lo.Map(jobs, func(job *jobsdb.JobT, _ int) *jobsdb.JobT {
+		clone := *job
+		return &clone
+	})
 }
