@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -56,6 +57,35 @@ func (m *mockSchemaRepo) Insert(_ context.Context, schema *model.WHSchema) error
 	m.schemaMap[key] = *schema
 	m.mu.Unlock()
 
+	return nil
+}
+
+// InsertTable simulates the merge in the underlying sql repo: the table's columns
+// are merged into the stored schema, and the caller's schema is only the fallback base.
+func (m *mockSchemaRepo) InsertTable(_ context.Context, schema *model.WHSchema, tableName string, tableSchema model.TableSchema) error {
+	key := schemaKey(schema.DestinationID, schema.Namespace)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	stored, ok := m.schemaMap[key]
+	if !ok {
+		stored = *schema
+	}
+	merged := make(model.Schema, len(stored.Schema)+1)
+	maps.Copy(merged, stored.Schema)
+	table := maps.Clone(merged[tableName])
+	if table == nil {
+		table = model.TableSchema{}
+	}
+	maps.Copy(table, tableSchema)
+	merged[tableName] = table
+
+	stored.Schema = merged
+	if !schema.ExpiresAt.IsZero() {
+		stored.ExpiresAt = schema.ExpiresAt
+	}
+	m.schemaMap[key] = stored
 	return nil
 }
 
