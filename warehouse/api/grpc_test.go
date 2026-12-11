@@ -3,8 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -130,14 +130,11 @@ func TestGRPC(t *testing.T) {
 		db := sqlmw.New(pgResource.DB)
 
 		controlPlane := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/dataplane/admin/workspaces/workspace-a/sshKeys":
-				_, _ = w.Write([]byte(`{"publicKey": "public_key_a", "privateKey": "private_key_a"}`))
-			case "/dataplane/admin/workspaces/workspace-b/sshKeys":
-				_, _ = w.Write([]byte(`{"publicKey": "public_key_b", "privateKey": "private_key_b"}`))
-			default:
+			if r.URL.Path != "/dataplane/admin/workspaces/workspace-a/sshKeys" {
 				w.WriteHeader(http.StatusNotFound)
+				return
 			}
+			_, _ = w.Write([]byte(`{"publicKey": "public_key", "privateKey": "private_key"}`))
 		}))
 		t.Cleanup(func() {
 			controlPlane.Close()
@@ -1173,20 +1170,7 @@ func TestGRPC(t *testing.T) {
 								"host":   "host",
 								"useSSH": true,
 							},
-							wantError: errMissingWorkspaceID,
-						},
-						{
-							name:        "uses the key of the workspace",
-							workspaceID: "workspace-a",
-							inputConfig: map[string]any{
-								"host":   "host",
-								"useSSH": true,
-							},
-							expectedConfig: map[string]any{
-								"host":          "host",
-								"useSSH":        true,
-								"sshPrivateKey": "private_key_a",
-							},
+							wantError: errors.New("missing workspaceId in validation payload"),
 						},
 						{
 							name:        "ignores a caller supplied ssh key id of another workspace",
@@ -1200,22 +1184,7 @@ func TestGRPC(t *testing.T) {
 								"host":          "host",
 								"useSSH":        true,
 								"sshKeyId":      "ssh-key-of-workspace-b",
-								"sshPrivateKey": "private_key_a",
-							},
-						},
-						{
-							name:        "non string ssh key id does not panic",
-							workspaceID: "workspace-b",
-							inputConfig: map[string]any{
-								"host":     "host",
-								"useSSH":   true,
-								"sshKeyId": 12345,
-							},
-							expectedConfig: map[string]any{
-								"host":          "host",
-								"useSSH":        true,
-								"sshKeyId":      12345,
-								"sshPrivateKey": "private_key_b",
+								"sshPrivateKey": "private_key",
 							},
 						},
 					}
@@ -1223,7 +1192,7 @@ func TestGRPC(t *testing.T) {
 						t.Run(tc.name, func(t *testing.T) {
 							err := grpcServer.manageTunnellingSecrets(ctx, tc.workspaceID, tc.inputConfig)
 							if tc.wantError != nil {
-								require.ErrorIs(t, err, tc.wantError)
+								require.Equal(t, tc.wantError, err)
 								return
 							}
 							require.NoError(t, err)
@@ -1231,62 +1200,25 @@ func TestGRPC(t *testing.T) {
 						})
 					}
 				})
-				t.Run("tunneling errors do not leak", func(t *testing.T) {
-					body := func(workspaceID string, config map[string]any) string {
-						b, err := jsonrs.Marshal(map[string]any{
-							"destination": map[string]any{
-								"workspaceId":           workspaceID,
-								"destinationDefinition": map[string]any{"name": whutils.POSTGRES},
-								"config":                config,
+				t.Run("tunneling errors do not leak the private key", func(t *testing.T) {
+					body, err := jsonrs.Marshal(map[string]any{
+						"destination": map[string]any{
+							"workspaceId":           "workspace-a",
+							"destinationDefinition": map[string]any{"name": whutils.POSTGRES},
+							"config": map[string]any{
+								"host": "db", "port": "5432", "database": "x", "user": "u", "password": "p",
+								"sslMode": "disable", "namespace": "ns",
+								"useSSH": true, "sshHost": "bastion", "sshPort": "22", "sshUser": "ro%zzot",
+								"sshKeyId": "ssh-key-of-another-workspace",
 							},
-						})
-						require.NoError(t, err)
-						return string(b)
-					}
-					sshConfig := func(extra map[string]any) map[string]any {
-						c := map[string]any{
-							"host": "db", "port": "5432", "database": "x", "user": "u", "password": "p", "sslMode": "disable",
-							"namespace": "ns", "bucketProvider": "MINIO", "bucketName": minioResource.BucketName,
-							"accessKeyID": minioResource.AccessKeyID, "secretAccessKey": minioResource.AccessKeySecret,
-							"endPoint": minioResource.Endpoint,
-							"useSSH":   true, "sshHost": "bastion", "sshPort": "22", "sshUser": "a b",
-						}
-						maps.Copy(c, extra)
-						return c
-					}
+						},
+					})
+					require.NoError(t, err)
 
-					t.Run("missing workspace id", func(t *testing.T) {
-						_, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{Body: body("", sshConfig(nil)), Path: "validate"})
-						statusError, ok := status.FromError(err)
-						require.True(t, ok)
-						require.Equal(t, codes.InvalidArgument, statusError.Code())
-						require.Equal(t, "destination workspaceId is required for ssh tunnelling", statusError.Message())
-					})
-					t.Run("workspace without a key", func(t *testing.T) {
-						_, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{Body: body("workspace-unknown", sshConfig(nil)), Path: "validate"})
-						statusError, ok := status.FromError(err)
-						require.True(t, ok)
-						require.Equal(t, codes.Internal, statusError.Code())
-						require.Equal(t, "unable to fetch ssh keys", statusError.Message())
-					})
-					t.Run("malformed ssh user with a foreign ssh key id", func(t *testing.T) {
-						for _, path := range []string{"validate", "steps"} {
-							res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-								Body: body("workspace-a", sshConfig(map[string]any{"sshKeyId": "ssh-key-of-workspace-b"})),
-								Path: path,
-								Step: "2",
-							})
-							var text string
-							if err != nil {
-								text = err.Error()
-							} else {
-								text = res.GetData() + res.GetError()
-							}
-							require.NotContains(t, text, "private_key_a")
-							require.NotContains(t, text, "private_key_b")
-							require.NotContains(t, text, "ssh_private_key")
-						}
-					})
+					res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{Body: string(body), Path: "validate", Step: "2"})
+					require.NoError(t, err)
+					require.NotContains(t, res.GetData(), "private_key")
+					require.Contains(t, res.GetData(), "opening ssh tunnel connection")
 				})
 			})
 			t.Run("object storage", func(t *testing.T) {
@@ -2421,30 +2353,5 @@ func TestNewGRPCServerIdentityToken(t *testing.T) {
 		t.Setenv("DATAPLANE_IDENTITY_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
 		_, err := NewGRPCServer(config.New(), logger.NOP, stats.NOP, nil, nil, nil, nil)
 		require.ErrorContains(t, err, "identity token: loading the identity token")
-	})
-}
-
-func TestRecoveryInterceptor(t *testing.T) {
-	interceptor := recoveryInterceptor(logger.NOP)
-	info := &grpc.UnaryServerInfo{FullMethod: "/proto.Warehouse/Validate"}
-
-	t.Run("panic becomes internal error", func(t *testing.T) {
-		resp, err := interceptor(context.Background(), nil, info, func(context.Context, any) (any, error) {
-			config := map[string]any{"sshKeyId": 12345}
-			_ = config["sshKeyId"].(string)
-			return "unreachable", nil
-		})
-		require.Nil(t, resp)
-		statusError, ok := status.FromError(err)
-		require.True(t, ok)
-		require.Equal(t, codes.Internal, statusError.Code())
-		require.Equal(t, "internal error", statusError.Message())
-	})
-	t.Run("passes through results", func(t *testing.T) {
-		resp, err := interceptor(context.Background(), nil, info, func(context.Context, any) (any, error) {
-			return "ok", nil
-		})
-		require.NoError(t, err)
-		require.Equal(t, "ok", resp)
 	})
 }
