@@ -42,6 +42,26 @@ func (m *MockGoogleCloudFunctionClient) EXPECT() *MockGoogleCloudFunctionClientM
 	return m.recorder
 }
 
+// GetImpersonatedToken mocks base method.
+func (m *MockGoogleCloudFunctionClient) GetImpersonatedToken(ctx context.Context, functionUrl, targetServiceAccount string, opts ...option.ClientOption) (*oauth2.Token, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, functionUrl, targetServiceAccount}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "GetImpersonatedToken", varargs...)
+	ret0, _ := ret[0].(*oauth2.Token)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetImpersonatedToken indicates an expected call of GetImpersonatedToken.
+func (mr *MockGoogleCloudFunctionClientMockRecorder) GetImpersonatedToken(ctx, functionUrl, targetServiceAccount any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, functionUrl, targetServiceAccount}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetImpersonatedToken", reflect.TypeOf((*MockGoogleCloudFunctionClient)(nil).GetImpersonatedToken), varargs...)
+}
+
 // GetToken mocks base method.
 func (m *MockGoogleCloudFunctionClient) GetToken(ctx context.Context, functionUrl string, opts ...option.ClientOption) (*oauth2.Token, error) {
 	m.ctrl.T.Helper()
