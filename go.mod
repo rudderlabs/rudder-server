@@ -30,7 +30,7 @@ require (
 	github.com/ProtonMail/go-crypto v1.5.2
 	github.com/RoaringBitmap/roaring/v2 v2.30.0
 	github.com/alexeyco/simpletable v1.2.1
-	github.com/aliyun/aliyun-odps-go-sdk v0.4.26
+	github.com/aliyun/aliyun-odps-go-sdk v1.0.0
 	github.com/aliyun/credentials-go v1.4.14
 	github.com/allisson/go-pglock/v3 v3.2.0
 	github.com/apache/pulsar-client-go v0.21.0
