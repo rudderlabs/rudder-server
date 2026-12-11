@@ -14,6 +14,8 @@ import (
 var (
 	ErrMissingKey     = errors.New("missing mandatory key")
 	ErrUnexpectedType = errors.New("unexpected type")
+	ErrEncodingDSN    = errors.New("encoding ssh tunnel dsn")
+	ErrOpeningTunnel  = errors.New("opening ssh tunnel connection")
 )
 
 const (
@@ -48,14 +50,15 @@ func Connect(dsn string, config Config) (*sql.DB, error) {
 		return nil, fmt.Errorf("reading ssh tunnel config: %w", err)
 	}
 
+	// Not wrapped: these errors can embed the encoded DSN, which carries the private key.
 	encodedDSN, err := tunnelConfig.EncodeWithDSN(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("encoding with dsn: %w", err)
+		return nil, ErrEncodingDSN
 	}
 
 	db, err := sql.Open("sql+ssh", encodedDSN)
 	if err != nil {
-		return nil, fmt.Errorf("opening warehouse connection sql+ssh driver: %w", err)
+		return nil, ErrOpeningTunnel
 	}
 
 	err = db.Ping()

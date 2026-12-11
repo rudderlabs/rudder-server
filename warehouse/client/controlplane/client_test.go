@@ -80,3 +80,23 @@ func TestFetchSSHKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestGetWorkspaceSSHKeys(t *testing.T) {
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/dataplane/admin/workspaces/workspace-a/sshKeys" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"publicKey": "public_key_a", "privateKey": "private_key_a"}`))
+	}))
+	defer svc.Close()
+
+	client := cp.NewInternalClient(svc.URL, cp.BasicAuth{Username: "username", Password: "password"})
+
+	keys, err := client.GetWorkspaceSSHKeys(context.Background(), "workspace-a")
+	require.NoError(t, err)
+	require.Equal(t, &cp.PublicPrivateKeyPair{PublicKey: "public_key_a", PrivateKey: "private_key_a"}, keys)
+
+	_, err = client.GetWorkspaceSSHKeys(context.Background(), "workspace-b")
+	require.ErrorIs(t, err, cp.ErrKeyNotFound)
+}

@@ -26,7 +26,7 @@ type BasicAuth struct {
 
 type InternalControlPlane interface {
 	GetDestinationSSHKeys(ctx context.Context, id string) (*PublicPrivateKeyPair, error)
-	GetSSHKeys(ctx context.Context, id string) (*PublicPrivateKeyPair, error)
+	GetWorkspaceSSHKeys(ctx context.Context, workspaceID string) (*PublicPrivateKeyPair, error)
 }
 
 type internalClientWithCache struct {
@@ -48,8 +48,8 @@ type internalClient struct {
 	httpClient *http.Client
 }
 
-func (api *internalClient) GetSSHKeys(ctx context.Context, id string) (*PublicPrivateKeyPair, error) {
-	url := fmt.Sprintf("%s/dataplane/admin/sshKeys/%s", api.baseURI, id)
+func (api *internalClient) GetWorkspaceSSHKeys(ctx context.Context, id string) (*PublicPrivateKeyPair, error) {
+	url := fmt.Sprintf("%s/dataplane/admin/workspaces/%s/sshKeys", api.baseURI, id)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
@@ -127,14 +127,14 @@ func NewInternalClientWithCache(baseURI string, auth BasicAuth) InternalControlP
 	}
 }
 
-func (cc *internalClientWithCache) GetSSHKeys(ctx context.Context, id string) (*PublicPrivateKeyPair, error) {
+func (cc *internalClientWithCache) GetWorkspaceSSHKeys(ctx context.Context, id string) (*PublicPrivateKeyPair, error) {
 	if val, ok := cc.cache.Load(id); ok {
 		return val.(*PublicPrivateKeyPair), nil
 	}
 
-	keypair, err := cc.client.GetSSHKeys(ctx, id)
+	keypair, err := cc.client.GetWorkspaceSSHKeys(ctx, id)
 	if err != nil {
-		return nil, fmt.Errorf("fetching and caching destination ssh keys: %w", err)
+		return nil, fmt.Errorf("fetching and caching workspace ssh keys: %w", err)
 	}
 
 	cc.cache.Store(id, keypair)

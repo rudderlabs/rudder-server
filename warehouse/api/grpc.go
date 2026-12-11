@@ -646,7 +646,7 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 	// adding ssh tunnelling info, given we have
 	// useSSH enabled from upstream
 	if g.config.enableTunnelling {
-		err = g.manageTunnellingSecrets(ctx, reqModel.Destination.Config)
+		err = g.manageTunnellingSecrets(ctx, reqModel.Destination.WorkspaceID, reqModel.Destination.Config)
 		if err != nil {
 			return &proto.WHValidationResponse{},
 				status.Errorf(codes.Code(code.Code_INTERNAL), "unable to fetch ssh keys: %v", err)
@@ -673,17 +673,17 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 	}, nil
 }
 
-func (g *GRPC) manageTunnellingSecrets(ctx context.Context, config map[string]any) error {
+// manageTunnellingSecrets resolves the ssh key by workspace, never by the caller-supplied sshKeyId.
+// workspaceID is trusted: the control plane sets destination.workspaceId to the authorised workspace.
+func (g *GRPC) manageTunnellingSecrets(ctx context.Context, workspaceID string, config map[string]any) error {
 	if !warehouseutils.ReadAsBool("useSSH", config) {
 		return nil
 	}
-
-	sshKeyId, ok := config["sshKeyId"]
-	if !ok {
-		return fmt.Errorf("missing sshKeyId in validation payload")
+	if workspaceID == "" {
+		return fmt.Errorf("missing workspaceId in validation payload")
 	}
 
-	keys, err := g.cpClient.GetSSHKeys(ctx, sshKeyId.(string))
+	keys, err := g.cpClient.GetWorkspaceSSHKeys(ctx, workspaceID)
 	if err != nil {
 		return fmt.Errorf("fetching destination ssh keys: %w", err)
 	}

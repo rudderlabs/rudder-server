@@ -167,3 +167,25 @@ func TestConnect(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectErrorsDoNotLeakDSN(t *testing.T) {
+	const privateKey = "-----BEGIN OPENSSH PRIVATE KEY-----SECRETKEYMATERIAL"
+
+	t.Run("malformed ssh user", func(t *testing.T) {
+		db, err := Connect("postgres://user:SECRETDBPASSWORD@db:5432/x?sslmode=disable", Config{
+			sshUser: "ro%zzot", sshHost: "bastion", sshPort: "22", sshPrivateKey: privateKey,
+		})
+		require.Nil(t, db)
+		require.ErrorIs(t, err, ErrOpeningTunnel)
+		require.NotContains(t, err.Error(), "SECRETKEYMATERIAL")
+		require.NotContains(t, err.Error(), "SECRETDBPASSWORD")
+	})
+	t.Run("unparsable warehouse dsn", func(t *testing.T) {
+		db, err := Connect("postgres://user:SECRETDBPASSWORD@db:5432/x\x7f", Config{
+			sshUser: "user", sshHost: "bastion", sshPort: "22", sshPrivateKey: privateKey,
+		})
+		require.Nil(t, db)
+		require.ErrorIs(t, err, ErrEncodingDSN)
+		require.NotContains(t, err.Error(), "SECRETDBPASSWORD")
+	})
+}
