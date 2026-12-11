@@ -37,6 +37,7 @@ type asyncBatch struct {
 	file          *os.File      // the upload file, while it is open
 	bufferWrites  bool          // whether to buffer the writes to the upload file, read when the file is opened
 	writer        *bufio.Writer // buffers the writes to file, if bufferWrites
+	buffer        *bufio.Writer // the writer's buffer, kept across reopenings of the file
 	createdAt     time.Time
 }
 
@@ -68,7 +69,12 @@ func (b *asyncBatch) add(job *jobsdb.JobT, line string) (bool, error) {
 			return false, fmt.Errorf("opening the upload file: %w", err)
 		}
 		if b.bufferWrites {
-			b.writer = bufio.NewWriterSize(b.file, asyncBatchFileBufferSize)
+			if b.buffer == nil {
+				b.buffer = bufio.NewWriterSize(b.file, asyncBatchFileBufferSize)
+			} else {
+				b.buffer.Reset(b.file)
+			}
+			b.writer = b.buffer
 		}
 	}
 	var err error
