@@ -125,7 +125,7 @@ func TestConnect(t *testing.T) {
 				sshPort:       "port",
 				sshPrivateKey: "privateKey",
 			},
-			errorContains: `parsing "port": invalid syntax`,
+			errorContains: "invalid value: sshPort",
 		},
 		{
 			name: "invalid dsn",
@@ -164,6 +164,62 @@ func TestConnect(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, db)
 			}
+		})
+	}
+}
+
+func TestConnectRejectsInvalidValuesWithoutLeakingSecrets(t *testing.T) {
+	const (
+		privateKey = "-----BEGIN OPENSSH PRIVATE KEY-----SECRETKEYMATERIAL"
+		dbPassword = "SECRETDBPASSWORD"
+	)
+	validDSN := "postgres://user:" + dbPassword + "@db:5432/x?sslmode=disable"
+
+	testCases := []struct {
+		name    string
+		dsn     string
+		config  Config
+		wantErr error
+	}{
+		{
+			name:    "ssh user with whitespace",
+			dsn:     validDSN,
+			config:  Config{sshUser: "a b", sshHost: "bastion", sshPort: "22", sshPrivateKey: privateKey},
+			wantErr: ErrInvalidValue,
+		},
+		{
+			name:    "ssh user with path separator",
+			dsn:     validDSN,
+			config:  Config{sshUser: "user/x", sshHost: "bastion", sshPort: "22", sshPrivateKey: privateKey},
+			wantErr: ErrInvalidValue,
+		},
+		{
+			name:    "ssh host with userinfo",
+			dsn:     validDSN,
+			config:  Config{sshUser: "user", sshHost: "evil@bastion", sshPort: "22", sshPrivateKey: privateKey},
+			wantErr: ErrInvalidValue,
+		},
+		{
+			name:    "ssh port out of range",
+			dsn:     validDSN,
+			config:  Config{sshUser: "user", sshHost: "bastion", sshPort: "70000", sshPrivateKey: privateKey},
+			wantErr: ErrInvalidValue,
+		},
+		{
+			name:    "unparsable warehouse dsn",
+			dsn:     "postgres://user:" + dbPassword + "@db:5432/x\x7f",
+			config:  Config{sshUser: "user@corp.example", sshHost: "bastion", sshPort: "22", sshPrivateKey: privateKey},
+			wantErr: ErrEncodingDSN,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := Connect(tc.dsn, tc.config)
+			require.Nil(t, db)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.NotContains(t, err.Error(), "SECRETKEYMATERIAL")
+			require.NotContains(t, err.Error(), dbPassword)
 		})
 	}
 }

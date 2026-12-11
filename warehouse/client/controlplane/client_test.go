@@ -80,3 +80,52 @@ func TestFetchSSHKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestGetWorkspaceSSHKeys(t *testing.T) {
+	var requestedPaths []string
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		username, password, ok := r.BasicAuth()
+		require.True(t, ok)
+		require.Equal(t, "username", username)
+		require.Equal(t, "password", password)
+		requestedPaths = append(requestedPaths, r.URL.Path)
+
+		switch r.URL.Path {
+		case "/dataplane/admin/workspaces/workspace-a/sshKeys":
+			_, _ = w.Write([]byte(`{"publicKey": "public_key_a", "privateKey": "private_key_a"}`))
+		case "/dataplane/admin/workspaces/workspace-b/sshKeys":
+			_, _ = w.Write([]byte(`{"publicKey": "public_key_b", "privateKey": "private_key_b"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer svc.Close()
+
+	client := cp.NewInternalClientWithCache(svc.URL, cp.BasicAuth{Username: "username", Password: "password"})
+	ctx := context.Background()
+
+	keys, err := client.GetWorkspaceSSHKeys(ctx, "workspace-a")
+	require.NoError(t, err)
+	require.Equal(t, &cp.PublicPrivateKeyPair{PublicKey: "public_key_a", PrivateKey: "private_key_a"}, keys)
+
+	keys, err = client.GetWorkspaceSSHKeys(ctx, "workspace-b")
+	require.NoError(t, err)
+	require.Equal(t, &cp.PublicPrivateKeyPair{PublicKey: "public_key_b", PrivateKey: "private_key_b"}, keys)
+
+	keys, err = client.GetWorkspaceSSHKeys(ctx, "workspace-a")
+	require.NoError(t, err)
+	require.Equal(t, "private_key_a", keys.PrivateKey)
+
+	_, err = client.GetWorkspaceSSHKeys(ctx, "workspace-c")
+	require.ErrorIs(t, err, cp.ErrKeyNotFound)
+
+	_, err = client.GetWorkspaceSSHKeys(ctx, "../../sshKeys/other")
+	require.ErrorIs(t, err, cp.ErrKeyNotFound)
+
+	require.Equal(t, []string{
+		"/dataplane/admin/workspaces/workspace-a/sshKeys",
+		"/dataplane/admin/workspaces/workspace-b/sshKeys",
+		"/dataplane/admin/workspaces/workspace-c/sshKeys",
+		"/dataplane/admin/workspaces/../../sshKeys/other/sshKeys",
+	}, requestedPaths, "second lookup of workspace-a is served from cache")
+}

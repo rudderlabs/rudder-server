@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 
 	stunnel "github.com/rudderlabs/sql-tunnels/driver/ssh"
@@ -14,6 +15,13 @@ import (
 var (
 	ErrMissingKey     = errors.New("missing mandatory key")
 	ErrUnexpectedType = errors.New("unexpected type")
+	ErrInvalidValue   = errors.New("invalid value")
+	ErrEncodingDSN    = errors.New("encoding ssh tunnel dsn")
+	ErrOpeningTunnel  = errors.New("opening ssh tunnel connection")
+
+	// RFC 3986 userinfo characters minus ':' and '%', which would change how the user is parsed.
+	sshUserRegex = regexp.MustCompile(`^[A-Za-z0-9._~!$&'()*+,;=@-]{1,128}$`)
+	sshHostRegex = regexp.MustCompile(`^[A-Za-z0-9.-]{1,253}$`)
 )
 
 const (
@@ -48,14 +56,16 @@ func Connect(dsn string, config Config) (*sql.DB, error) {
 		return nil, fmt.Errorf("reading ssh tunnel config: %w", err)
 	}
 
+	// The encoded DSN carries the ssh private key and the warehouse credentials, so errors from
+	// encoding and opening it are replaced rather than wrapped: they must never reach a caller.
 	encodedDSN, err := tunnelConfig.EncodeWithDSN(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("encoding with dsn: %w", err)
+		return nil, ErrEncodingDSN
 	}
 
 	db, err := sql.Open("sql+ssh", encodedDSN)
 	if err != nil {
-		return nil, fmt.Errorf("opening warehouse connection sql+ssh driver: %w", err)
+		return nil, ErrOpeningTunnel
 	}
 
 	err = db.Ping()
@@ -83,9 +93,16 @@ func extractTunnelConfig(config Config) (*stunnel.Config, error) {
 		return nil, err
 	}
 
+	if !sshUserRegex.MatchString(*user) {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidValue, sshUser)
+	}
+	if !sshHostRegex.MatchString(*host) {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidValue, sshHost)
+	}
+
 	portInt, err := strconv.Atoi(*port)
-	if err != nil {
-		return nil, err
+	if err != nil || portInt < 1 || portInt > 65535 {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidValue, sshPort)
 	}
 
 	return &stunnel.Config{

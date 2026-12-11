@@ -165,7 +165,7 @@ func NewGRPCServer(
 		UseTLS:        g.config.cpRouterUseTLS,
 		Logger:        g.logger,
 		Options: []grpc.ServerOption{
-			grpc.UnaryInterceptor(statsInterceptor(statsFactory)),
+			grpc.ChainUnaryInterceptor(recoveryInterceptor(g.logger), statsInterceptor(statsFactory)),
 		},
 		RegisterService: func(srv *grpc.Server) {
 			proto.RegisterWarehouseServer(srv, g)
@@ -646,10 +646,18 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 	// adding ssh tunnelling info, given we have
 	// useSSH enabled from upstream
 	if g.config.enableTunnelling {
-		err = g.manageTunnellingSecrets(ctx, reqModel.Destination.Config)
-		if err != nil {
+		err = g.manageTunnellingSecrets(ctx, reqModel.Destination.WorkspaceID, reqModel.Destination.Config)
+		if errors.Is(err, errMissingWorkspaceID) {
 			return &proto.WHValidationResponse{},
-				status.Errorf(codes.Code(code.Code_INTERNAL), "unable to fetch ssh keys: %v", err)
+				status.Error(codes.Code(code.Code_INVALID_ARGUMENT), "destination workspaceId is required for ssh tunnelling")
+		}
+		if err != nil {
+			g.logger.Warnn("Fetching ssh keys for validation",
+				logger.NewStringField(lf.WorkspaceID, reqModel.Destination.WorkspaceID),
+				obskit.Error(err),
+			)
+			return &proto.WHValidationResponse{},
+				status.Error(codes.Code(code.Code_INTERNAL), "unable to fetch ssh keys")
 		}
 	}
 
@@ -673,19 +681,25 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 	}, nil
 }
 
-func (g *GRPC) manageTunnellingSecrets(ctx context.Context, config map[string]any) error {
+var errMissingWorkspaceID = errors.New("missing workspaceId in validation payload")
+
+// manageTunnellingSecrets injects the workspace's ssh private key into the destination config.
+//
+// workspaceID must be the workspace the caller is authorised for. The control plane overwrites
+// destination.workspaceId with the authorised workspace before forwarding the validation request,
+// so it is trusted here. Any sshKeyId in the config is caller-supplied and deliberately ignored:
+// the key is always resolved by workspace, so a caller can never receive another workspace's key.
+func (g *GRPC) manageTunnellingSecrets(ctx context.Context, workspaceID string, config map[string]any) error {
 	if !warehouseutils.ReadAsBool("useSSH", config) {
 		return nil
 	}
-
-	sshKeyId, ok := config["sshKeyId"]
-	if !ok {
-		return fmt.Errorf("missing sshKeyId in validation payload")
+	if workspaceID == "" {
+		return errMissingWorkspaceID
 	}
 
-	keys, err := g.cpClient.GetSSHKeys(ctx, sshKeyId.(string))
+	keys, err := g.cpClient.GetWorkspaceSSHKeys(ctx, workspaceID)
 	if err != nil {
-		return fmt.Errorf("fetching destination ssh keys: %w", err)
+		return fmt.Errorf("fetching workspace ssh keys: %w", err)
 	}
 
 	config["sshPrivateKey"] = keys.PrivateKey
@@ -1036,6 +1050,23 @@ func (g *GRPC) SyncWHSchema(ctx context.Context, req *proto.SyncWHSchemaRequest)
 			status.Error(codes.Code(code.Code_INTERNAL), "unable to set expiry for destination")
 	}
 	return &emptypb.Empty{}, nil
+}
+
+// recoveryInterceptor turns a panic in a handler into an Internal error, so a malformed
+// request cannot take down the warehouse process.
+func recoveryInterceptor(log logger.Logger) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Errorn("Recovered from panic in grpc handler",
+					logger.NewStringField("method", info.FullMethod),
+					logger.NewStringField("panic", fmt.Sprint(r)),
+				)
+				resp, err = nil, status.Error(codes.Internal, "internal error")
+			}
+		}()
+		return handler(ctx, req)
+	}
 }
 
 func statsInterceptor(statsFactory stats.Stats) grpc.UnaryServerInterceptor {
