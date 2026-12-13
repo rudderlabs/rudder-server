@@ -74,10 +74,12 @@ type Handle struct {
 	drainConcurrencyLimit              config.ValueLoader[int]
 	maxNoOfJobsPerChannel              int // maximum capacity of each worker channel (hard capacity limit of the underlying go channel)
 	noOfJobsPerChannel                 int // requested capacity of each worker channel (important when job buffering is being calculated using the standard method)
-	saveDestinationResponse            bool
-	saveDestinationResponseOverride    config.ValueLoader[bool]
-	reportJobsdbPayload                config.ValueLoader[bool]
-	storeDeliveredWithWarningPayload   config.ValueLoader[bool]
+	// saveDestinationResponse is written by the backend-config subscriber and read by
+	// workers, hence atomic.
+	saveDestinationResponse          atomic.Bool
+	saveDestinationResponseOverride  config.ValueLoader[bool]
+	reportJobsdbPayload              config.ValueLoader[bool]
+	storeDeliveredWithWarningPayload config.ValueLoader[bool]
 	// supportsDeliveredWithWarnings mirrors the destination definition's capability flag. Written
 	// by the backend-config subscriber and read by workers, hence atomic.
 	supportsDeliveredWithWarnings atomic.Bool
