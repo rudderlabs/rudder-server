@@ -717,69 +717,71 @@ func TestAsyncWorker(t *testing.T) {
 
 	for _, refs := range []bool{false, true} {
 		for _, startedBefore := range []bool{false, true} {
-			t.Run(fmt.Sprintf("the outcome of an import is read with the per-job importing parameters of its upload (statuses written before start: %t, import ID references: %t)", startedBefore, refs), func(t *testing.T) {
-				env := newAsyncWorkerTestEnv(t, pg, 1)
-				config.Set("BatchRouter.writeImportIdRefs", refs)
-				config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.payloadsOnDisk", true)
-				dest := env.dests[0]
-				tables := map[int64]string{}      // job ID -> table returned by the upload
-				statsTables := map[int64]string{} // job ID -> table in the importing status that GetUploadStats receives
-				var statsWithRef, statsWithPayload []bool
-				env.set(func() {
-					env.upload = func(_ context.Context, destinationID string, jobIDs []int64) asynccommon.AsyncUploadOutput {
-						jobParameters := map[int64]stdjson.RawMessage{}
-						env.set(func() {
-							for _, id := range jobIDs {
-								tables[id] = fmt.Sprintf("TABLE_%d", id%3)
-								jobParameters[id] = fmt.Appendf(nil, `{"table":%q}`, tables[id])
+			for _, onDisk := range []bool{false, true} {
+				t.Run(fmt.Sprintf("the outcome of an import is read with the per-job importing parameters of its upload (statuses written before start: %t, import ID references: %t, payloads on disk: %t)", startedBefore, refs, onDisk), func(t *testing.T) {
+					env := newAsyncWorkerTestEnv(t, pg, 1)
+					config.Set("BatchRouter.writeImportIdRefs", refs)
+					config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.payloadsOnDisk", onDisk)
+					dest := env.dests[0]
+					tables := map[int64]string{}      // job ID -> table returned by the upload
+					statsTables := map[int64]string{} // job ID -> table in the importing status that GetUploadStats receives
+					var statsWithRef, statsWithPayload []bool
+					env.set(func() {
+						env.upload = func(_ context.Context, destinationID string, jobIDs []int64) asynccommon.AsyncUploadOutput {
+							jobParameters := map[int64]stdjson.RawMessage{}
+							env.set(func() {
+								for _, id := range jobIDs {
+									tables[id] = fmt.Sprintf("TABLE_%d", id%3)
+									jobParameters[id] = fmt.Appendf(nil, `{"table":%q}`, tables[id])
+								}
+							})
+							return asynccommon.AsyncUploadOutput{
+								DestinationID:          destinationID,
+								ImportingJobIDs:        jobIDs,
+								ImportingParameters:    fmt.Appendf(nil, `{"importId":"import-1","importCount":%d}`, len(jobIDs)),
+								JobImportingParameters: jobParameters,
 							}
-						})
-						return asynccommon.AsyncUploadOutput{
-							DestinationID:          destinationID,
-							ImportingJobIDs:        jobIDs,
-							ImportingParameters:    fmt.Appendf(nil, `{"importId":"import-1","importCount":%d}`, len(jobIDs)),
-							JobImportingParameters: jobParameters,
 						}
-					}
-					env.poll = func(context.Context, string, asynccommon.AsyncPoll) asynccommon.PollStatusResponse {
-						return asynccommon.PollStatusResponse{StatusCode: http.StatusOK, Complete: true, HasFailed: true}
-					}
-					env.uploadStats = func(_ string, input asynccommon.GetUploadStatsInput) asynccommon.GetUploadStatsResponse {
-						env.set(func() {
-							for _, job := range input.ImportingList {
-								statsTables[job.JobID] = gjson.GetBytes(job.LastJobStatus.Parameters, "metadata.table").String()
-								statsWithRef = append(statsWithRef, gjson.GetBytes(job.LastJobStatus.Parameters, importIDRefKey).Exists())
-								statsWithPayload = append(statsWithPayload, job.EventPayload != nil)
-							}
-						})
-						return asynccommon.GetUploadStatsResponse{StatusCode: http.StatusOK, Metadata: asynccommon.EventStatMeta{
-							SucceededKeys: lo.Map(input.ImportingList, func(j *jobsdb.JobT, _ int) int64 { return j.JobID }),
-						}}
-					}
-				})
-				env.storeJobs(dest, 10)
-				if !startedBefore {
-					env.start()
-				} else {
-					brt, _ := env.setup()
-					res, err := env.db.GetUnprocessed(t.Context(), jobsdb.GetQueryParams{CustomValFilters: []string{asyncWorkerTestDestType}, JobsLimit: 10})
-					require.NoError(t, err)
-					brt.setMultipleJobStatus(setMultipleJobStatusParams{
-						asyncJobMetadata: newAsyncJobMetadata(res.Jobs),
-						AsyncOutput:      env.upload(t.Context(), dest, jobIDs(res.Jobs)),
-						Attempted:        true,
+						env.poll = func(context.Context, string, asynccommon.AsyncPoll) asynccommon.PollStatusResponse {
+							return asynccommon.PollStatusResponse{StatusCode: http.StatusOK, Complete: true, HasFailed: true}
+						}
+						env.uploadStats = func(_ string, input asynccommon.GetUploadStatsInput) asynccommon.GetUploadStatsResponse {
+							env.set(func() {
+								for _, job := range input.ImportingList {
+									statsTables[job.JobID] = gjson.GetBytes(job.LastJobStatus.Parameters, "metadata.table").String()
+									statsWithRef = append(statsWithRef, gjson.GetBytes(job.LastJobStatus.Parameters, importIDRefKey).Exists())
+									statsWithPayload = append(statsWithPayload, job.EventPayload != nil)
+								}
+							})
+							return asynccommon.GetUploadStatsResponse{StatusCode: http.StatusOK, Metadata: asynccommon.EventStatMeta{
+								SucceededKeys: lo.Map(input.ImportingList, func(j *jobsdb.JobT, _ int) int64 { return j.JobID }),
+							}}
+						}
 					})
-					brt.Start()
-				}
+					env.storeJobs(dest, 10)
+					if !startedBefore {
+						env.start()
+					} else {
+						brt, _ := env.setup()
+						res, err := env.db.GetUnprocessed(t.Context(), jobsdb.GetQueryParams{CustomValFilters: []string{asyncWorkerTestDestType}, JobsLimit: 10})
+						require.NoError(t, err)
+						brt.setMultipleJobStatus(setMultipleJobStatusParams{
+							asyncJobMetadata: newAsyncJobMetadata(res.Jobs),
+							AsyncOutput:      env.upload(t.Context(), dest, jobIDs(res.Jobs)),
+							Attempted:        true,
+						})
+						brt.Start()
+					}
 
-				env.requireJobsInState(dest, jobsdb.Succeeded.State, 10)
-				env.set(func() {
-					require.Len(t, tables, 10)
-					require.Equal(t, tables, statsTables)
-					require.Equal(t, slices.Repeat([]bool{refs}, 10), statsWithRef)
-					require.Equal(t, slices.Repeat([]bool{startedBefore}, 10), statsWithPayload, "only the jobs of an import found at start hold their payloads")
+					env.requireJobsInState(dest, jobsdb.Succeeded.State, 10)
+					env.set(func() {
+						require.Len(t, tables, 10)
+						require.Equal(t, tables, statsTables)
+						require.Equal(t, slices.Repeat([]bool{refs}, 10), statsWithRef)
+						require.Equal(t, slices.Repeat([]bool{startedBefore || !onDisk}, 10), statsWithPayload, "with payloads on disk, only the jobs of an import found at start hold their payloads")
+					})
 				})
-			})
+			}
 		}
 	}
 
