@@ -67,6 +67,8 @@ func (b *asyncBatch) add(job *jobsdb.JobT, line string) (bool, error) {
 	if _, err := b.file.WriteString(line); err != nil {
 		return false, fmt.Errorf("writing the upload file: %w", err)
 	}
+	// The payloads only feed report samples, but a failed write is deliberately fatal, like the upload file's write:
+	// the caller panics on either error.
 	if err := b.payloads.add(job); err != nil {
 		return false, fmt.Errorf("writing the payloads file: %w", err)
 	}
