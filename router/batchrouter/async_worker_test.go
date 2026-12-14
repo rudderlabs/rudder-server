@@ -337,15 +337,19 @@ func (env *asyncWorkerTestEnv) requireSamples(statuses ...string) {
 }
 
 // asyncFiles returns the local files of async destinations
-func asyncFiles(t *testing.T) []string {
+func asyncFiles() ([]string, error) {
 	tmpDir, err := misc.GetTmpDir()
-	require.NoError(t, err)
+	if err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(filepath.Join(tmpDir, misc.RudderAsyncDestinationLogs))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
-	require.NoError(t, err)
-	return lo.Map(entries, func(e os.DirEntry, _ int) string { return e.Name() })
+	if err != nil {
+		return nil, err
+	}
+	return lo.Map(entries, func(e os.DirEntry, _ int) string { return e.Name() }), nil
 }
 
 func TestAsyncWorker(t *testing.T) {
@@ -699,7 +703,10 @@ func TestAsyncWorker(t *testing.T) {
 			env.requireJobsInState(dest, jobsdb.Succeeded.State, 4)
 			require.Len(t, env.jobsInState(dest, jobsdb.Aborted.State), 1)
 			env.requireSamples(jobsdb.Succeeded.State, jobsdb.Failed.State, jobsdb.Aborted.State)
-			require.Eventually(t, func() bool { return len(asyncFiles(t)) == 0 }, 10*time.Second, 10*time.Millisecond)
+			require.Eventually(t, func() bool {
+				files, err := asyncFiles()
+				return err == nil && len(files) == 0
+			}, 10*time.Second, 10*time.Millisecond)
 		})
 	}
 
@@ -712,7 +719,10 @@ func TestAsyncWorker(t *testing.T) {
 		env.start()
 
 		env.requireJobsInState(dest, jobsdb.Succeeded.State, 3)
-		require.Eventually(t, func() bool { return len(asyncFiles(t)) == 0 }, 10*time.Second, 10*time.Millisecond)
+		require.Eventually(t, func() bool {
+			files, err := asyncFiles()
+			return err == nil && len(files) == 0
+		}, 10*time.Second, 10*time.Millisecond)
 	})
 
 	for _, refs := range []bool{false, true} {
