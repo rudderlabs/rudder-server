@@ -2,6 +2,7 @@ package tunnelling
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"testing"
@@ -51,6 +52,10 @@ func TestConnect(t *testing.T) {
 	tunnelledSSHHost := "localhost"
 	tunnelledSSHPort := strconv.Itoa(sshServerResource.Port)
 	tunnelledPrivateKey, err := os.ReadFile(privateKeyPath)
+	require.NoError(t, err)
+	untrustedKeyPath, _, err := keygen.NewRSAKeyPair(2048, keygen.SaveTo(t.TempDir()))
+	require.NoError(t, err)
+	untrustedPrivateKey, err := os.ReadFile(untrustedKeyPath)
 	require.NoError(t, err)
 
 	testCases := []struct {
@@ -139,6 +144,17 @@ func TestConnect(t *testing.T) {
 			errorContains: "connection reset by peer",
 		},
 		{
+			name: "untrusted ssh key",
+			dsn:  "postgres://user:password@host:5439/db",
+			config: Config{
+				sshUser:       tunnelledSSHUser,
+				sshHost:       tunnelledSSHHost,
+				sshPort:       tunnelledSSHPort,
+				sshPrivateKey: string(untrustedPrivateKey),
+			},
+			errorContains: ErrSSHAuthFailed.Error(),
+		},
+		{
 			name: "valid dsn",
 			dsn: fmt.Sprintf(
 				"postgres://%s:%s@%s:5432/%s?sslmode=disable",
@@ -164,6 +180,72 @@ func TestConnect(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, db)
 			}
+		})
+	}
+}
+
+func TestConnectErrorsDoNotLeakDSN(t *testing.T) {
+	const privateKey = "-----BEGIN OPENSSH PRIVATE KEY-----SECRETKEYMATERIAL"
+
+	t.Run("malformed ssh user", func(t *testing.T) {
+		db, err := Connect("postgres://user:SECRETDBPASSWORD@db:5432/x?sslmode=disable", Config{
+			sshUser: "ro%zzot", sshHost: "bastion", sshPort: "22", sshPrivateKey: privateKey,
+		})
+		require.Nil(t, db)
+		require.ErrorIs(t, err, ErrOpeningTunnel)
+		require.NotContains(t, err.Error(), "SECRETKEYMATERIAL")
+		require.NotContains(t, err.Error(), "SECRETDBPASSWORD")
+	})
+	t.Run("unparsable warehouse dsn", func(t *testing.T) {
+		db, err := Connect("postgres://user:SECRETDBPASSWORD@db:5432/x\x7f", Config{
+			sshUser: "user", sshHost: "bastion", sshPort: "22", sshPrivateKey: privateKey,
+		})
+		require.Nil(t, db)
+		require.ErrorIs(t, err, ErrEncodingDSN)
+		require.NotContains(t, err.Error(), "SECRETDBPASSWORD")
+	})
+}
+
+func TestConnectClassifiesTunnelErrors(t *testing.T) {
+	keyPath, _, err := keygen.NewRSAKeyPair(2048, keygen.SaveTo(t.TempDir()))
+	require.NoError(t, err)
+	key, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	closedPort := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	require.NoError(t, listener.Close())
+
+	const dsn = "postgres://user:SECRETDBPASSWORD@db:5432/x?sslmode=disable"
+	testCases := []struct {
+		name    string
+		config  Config
+		wantErr error
+	}{
+		{
+			name:    "host not found",
+			config:  Config{sshUser: "user", sshHost: "rudder-test-bastion.invalid", sshPort: "22", sshPrivateKey: string(key)},
+			wantErr: ErrSSHHostNotFound,
+		},
+		{
+			name:    "host unreachable",
+			config:  Config{sshUser: "user", sshHost: "127.0.0.1", sshPort: closedPort, sshPrivateKey: string(key)},
+			wantErr: ErrSSHUnreachable,
+		},
+		{
+			name:    "invalid private key",
+			config:  Config{sshUser: "user", sshHost: "127.0.0.1", sshPort: closedPort, sshPrivateKey: "not-a-key"},
+			wantErr: ErrSSHInvalidKey,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := Connect(dsn, tc.config)
+			require.Nil(t, db)
+			require.Equal(t, tc.wantErr, err)
+			require.NotContains(t, err.Error(), "PRIVATE KEY")
+			require.NotContains(t, err.Error(), "SECRETDBPASSWORD")
 		})
 	}
 }
