@@ -93,7 +93,6 @@ func runHPIntegration(t *testing.T, credsKey string, full bool) {
 
 	t.Run("dispatcher sends the batch on the high-performance path: schema and tables created, rows committed, JSON native", func(t *testing.T) {
 		conf.Set("SnowpipeStreaming.highPerformance.enabled", true)
-		conf.Set(asyncWorkerEnabledKey, true)
 		d := NewManager(conf, logger.NOP, stats.NOP, live.destination)
 
 		file, jobIDs := writeBatch(t, liveTrack(1, "a"), liveTrack(2, "b"), livePage(3), liveTrack(4, "c"))
@@ -301,8 +300,8 @@ func (l *hpLive) hpTags() stats.Tags {
 	return stats.Tags{"module": "batch_router", "workspaceId": l.destination.WorkspaceID, "destType": "SNOWPIPE_STREAMING", "destinationId": l.destination.ID, "version": "2"}
 }
 
-func (l *hpLive) asyncDest(file string, jobIDs []int64) *common.AsyncDestinationStruct {
-	return &common.AsyncDestinationStruct{ImportingJobIDs: jobIDs, FileName: file, Count: len(jobIDs), Destination: l.destination}
+func (l *hpLive) asyncDest(file string, jobIDs []int64) *common.AsyncUploadInput {
+	return &common.AsyncUploadInput{ImportingJobIDs: jobIDs, FileName: file, Destination: l.destination}
 }
 
 // pollUntilDone polls until the imports leave the in-progress state. Unless allowFailure, they must succeed.
