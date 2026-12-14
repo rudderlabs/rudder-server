@@ -371,7 +371,7 @@ func (brt *Handle) getReportMetrics(params getReportMetricsParams) []*utilTypes.
 			sampleEvent := routerutils.EmptyPayload
 			if job, ok := jobsMap[status.JobID]; ok {
 				if payload, err := params.Payloads.payload(job); err != nil {
-					brt.logger.Warnn("Failed to read the sample event of a report", obskit.DestinationType(brt.destType), obskit.Error(err))
+					brt.logger.Warnn("Failed to read the sample event of a report", obskit.DestinationType(brt.destType), obskit.DestinationID(parameters.DestinationID), obskit.Error(err))
 				} else {
 					sampleEvent = payload
 				}
