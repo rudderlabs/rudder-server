@@ -91,6 +91,9 @@ message WHValidationRequest {
   string path = 2;
   string step = 3;
   string body = 4;
+  // Workspace the caller is authorised for, set by cp-router from its request path.
+  // The ssh tunnel key is resolved from this, never from the body.
+  string workspace_id = 5;
 }
 
 message WHValidationResponse {

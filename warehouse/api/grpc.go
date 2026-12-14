@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -639,9 +638,11 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 			status.Errorf(codes.Code(code.Code_INVALID_ARGUMENT), "invalid JSON in request body")
 	}
 
-	if hasAmbiguousWorkspace(req.Body) {
-		return &proto.WHValidationResponse{},
-			status.Error(codes.Code(code.Code_INVALID_ARGUMENT), "ambiguous destination workspace in request body")
+	// The body is caller-controlled and decoded case-insensitively, so the workspace comes from the
+	// request field cp-router sets from its path. It replaces any workspace in the body.
+	workspaceID := req.GetWorkspaceId()
+	if workspaceID != "" {
+		reqModel.Destination.WorkspaceID = workspaceID
 	}
 
 	if len(reqModel.Destination.Config) == 0 {
@@ -652,7 +653,7 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 	// adding ssh tunnelling info, given we have
 	// useSSH enabled from upstream
 	if g.config.enableTunnelling {
-		err = g.manageTunnellingSecrets(ctx, reqModel.Destination.WorkspaceID, reqModel.Destination.Config)
+		err = g.manageTunnellingSecrets(ctx, workspaceID, reqModel.Destination.Config)
 		if err != nil {
 			return &proto.WHValidationResponse{},
 				status.Errorf(codes.Code(code.Code_INTERNAL), "unable to fetch ssh keys: %v", err)
@@ -679,36 +680,8 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 	}, nil
 }
 
-// hasAmbiguousWorkspace reports whether the body carries the destination, or its workspaceId, under more than
-// one key. The decoder matches keys case-insensitively and keeps the last match, so a second differently cased
-// key would replace the workspace the control plane set.
-func hasAmbiguousWorkspace(body string) bool {
-	var top map[string]any
-	if err := jsonrs.Unmarshal([]byte(body), &top); err != nil {
-		return false
-	}
-	destinations := 0
-	for key, value := range top {
-		if !strings.EqualFold(key, "destination") {
-			continue
-		}
-		destinations++
-		destination, _ := value.(map[string]any)
-		workspaceKeys := 0
-		for destinationKey := range destination {
-			if strings.EqualFold(destinationKey, "workspaceId") {
-				workspaceKeys++
-			}
-		}
-		if workspaceKeys > 1 {
-			return true
-		}
-	}
-	return destinations > 1
-}
-
 // manageTunnellingSecrets resolves the ssh key by workspace, never by the caller-supplied sshKeyId.
-// workspaceID is trusted: the control plane sets destination.workspaceId to the authorised workspace.
+// workspaceID must come from the request's workspace_id field, not from the body.
 func (g *GRPC) manageTunnellingSecrets(ctx context.Context, workspaceID string, config map[string]any) error {
 	if !warehouseutils.ReadAsBool("useSSH", config) {
 		return nil
