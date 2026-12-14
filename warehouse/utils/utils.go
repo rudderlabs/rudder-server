@@ -688,6 +688,9 @@ func GetTemporaryS3Cred(destination *backendconfig.DestinationT) (string, string
 		sessionConfig.Region = region
 	}
 
+	// These credentials leave the process: a warehouse uses them for the whole load. Credentials that go-kit
+	// shares between configs can be close to their expiry, so get new ones.
+	sessionConfig.FreshCredentials = true
 	awsConfig, err := awsutil.CreateAWSConfig(context.Background(), sessionConfig)
 	if err != nil {
 		return "", "", "", err

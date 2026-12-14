@@ -42,11 +42,12 @@ func TestNewSessionConfigWithAccessKey(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, sessionConfig)
 	assert.Equal(t, *sessionConfig, awsutil.SessionConfig{
-		Region:      someRegion,
-		AccessKeyID: someAccessKeyID,
-		AccessKey:   someAccessKey,
-		Timeout:     &httpTimeout,
-		Service:     serviceName,
+		Region:           someRegion,
+		AccessKeyID:      someAccessKeyID,
+		AccessKey:        someAccessKey,
+		Timeout:          &httpTimeout,
+		Service:          serviceName,
+		FreshCredentials: true,
 	})
 }
 
@@ -64,12 +65,13 @@ func TestNewSessionConfigWithSecretAccessKey(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, sessionConfig)
 	assert.Equal(t, *sessionConfig, awsutil.SessionConfig{
-		Region:          someRegion,
-		AccessKeyID:     someAccessKeyID,
-		AccessKey:       someSecretAccessKey,
-		SecretAccessKey: someSecretAccessKey,
-		Timeout:         &httpTimeout,
-		Service:         serviceName,
+		Region:           someRegion,
+		AccessKeyID:      someAccessKeyID,
+		AccessKey:        someSecretAccessKey,
+		SecretAccessKey:  someSecretAccessKey,
+		Timeout:          &httpTimeout,
+		Service:          serviceName,
+		FreshCredentials: true,
 	})
 }
 
@@ -87,12 +89,13 @@ func TestNewSessionConfigWithRole(t *testing.T) {
 		assert.Nil(t, err)
 		assert.NotNil(t, sessionConfig)
 		assert.Equal(t, *sessionConfig, awsutil.SessionConfig{
-			Region:        someRegion,
-			RoleBasedAuth: true,
-			IAMRoleARN:    someIAMRoleARN,
-			ExternalID:    someWorkspaceID,
-			Timeout:       &httpTimeout,
-			Service:       serviceName,
+			Region:           someRegion,
+			RoleBasedAuth:    true,
+			IAMRoleARN:       someIAMRoleARN,
+			ExternalID:       someWorkspaceID,
+			Timeout:          &httpTimeout,
+			Service:          serviceName,
+			FreshCredentials: true,
 		})
 	})
 
@@ -109,12 +112,13 @@ func TestNewSessionConfigWithRole(t *testing.T) {
 		assert.Nil(t, err)
 		assert.NotNil(t, sessionConfig)
 		assert.Equal(t, *sessionConfig, awsutil.SessionConfig{
-			Region:        someRegion,
-			RoleBasedAuth: false,
-			IAMRoleARN:    someIAMRoleARN,
-			ExternalID:    someWorkspaceID,
-			Timeout:       &httpTimeout,
-			Service:       serviceName,
+			Region:           someRegion,
+			RoleBasedAuth:    false,
+			IAMRoleARN:       someIAMRoleARN,
+			ExternalID:       someWorkspaceID,
+			Timeout:          &httpTimeout,
+			Service:          serviceName,
+			FreshCredentials: true,
 		})
 	})
 }
@@ -147,12 +151,13 @@ func TestNewSessionConfigWithRoleBasedAuth(t *testing.T) {
 		assert.Nil(t, err)
 		assert.NotNil(t, sessionConfig)
 		assert.Equal(t, *sessionConfig, awsutil.SessionConfig{
-			Region:        someRegion,
-			RoleBasedAuth: true,
-			IAMRoleARN:    someIAMRoleARN,
-			ExternalID:    someWorkspaceID,
-			Timeout:       &httpTimeout,
-			Service:       serviceName,
+			Region:           someRegion,
+			RoleBasedAuth:    true,
+			IAMRoleARN:       someIAMRoleARN,
+			ExternalID:       someWorkspaceID,
+			Timeout:          &httpTimeout,
+			Service:          serviceName,
+			FreshCredentials: true,
 		})
 	})
 

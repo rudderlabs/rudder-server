@@ -37,5 +37,8 @@ func NewSessionConfigForDestination(destination *backendconfig.DestinationT, tim
 		return nil, errors.New("could not find region configuration")
 	}
 	sessionConfig.Timeout = &timeout
+	// Stream producers keep one client per destination and send without a deadline. Credentials that go-kit
+	// shares between configs refresh with go-kit's own HTTP client (1m timeout), not with this timeout.
+	sessionConfig.FreshCredentials = true
 	return sessionConfig, nil
 }
