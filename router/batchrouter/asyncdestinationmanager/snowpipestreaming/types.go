@@ -139,6 +139,18 @@ type (
 		// Account is the Snowflake account the import was written to. Only set on the high-performance path, where an
 		// import whose account is no longer the destination's fails without touching the new account's channels.
 		Account string `json:"account,omitempty"`
+		// ChunkEnds are the end offsets of the import's chunks, in order: the job ID of each one's last row. Only set
+		// on the high-performance path, for tables. Snowflake reports the end offset of an append, so a committed offset
+		// belongs to the import only if it is one of them, and a rejection is narrowed to the chunk it ends.
+		ChunkEnds []int64 `json:"chunkEnds,omitempty"`
+		// ChunkRows is the number of rows of each chunk in ChunkEnds.
+		ChunkRows []int `json:"chunkRows,omitempty"`
+		// RowsErrorBaseline is the channel's cumulative rows_error_count before the import was appended. Only set on
+		// the high-performance path, for tables, so that a poll after a restart still finds the rows Snowflake rejected.
+		RowsErrorBaseline *int64 `json:"rowsErrorBaseline,omitempty"`
+		// rejection is what a poll after a restart found rejected on the import's channel, for recovery to use once the
+		// channel is reopened. Never serialized.
+		rejection *rejection
 	}
 
 	// jobImportingParameters are the parameters of an importing job; the batch router stores them under

@@ -526,7 +526,10 @@ func TestManagerV2(t *testing.T) {
 
 		importID, infos := importIDOf(t, out)
 		require.Len(t, infos, 1)
-		require.Equal(t, importInfo{ChannelID: "dest-1-rudder-0", Offset: "1003", FirstOffset: "1001", Table: "TRACKS", Count: 3, Version: versionHP, Schema: "RUDDER", Database: "DB", Account: "XY12345"}, *infos[0])
+		require.Equal(t, importInfo{
+			ChannelID: "dest-1-rudder-0", Offset: "1003", FirstOffset: "1001", Table: "TRACKS", Count: 3, Version: versionHP, Schema: "RUDDER", Database: "DB", Account: "XY12345",
+			ChunkEnds: []int64{1003}, ChunkRows: []int{3}, RowsErrorBaseline: lo.ToPtr(int64(0)),
+		}, *infos[0])
 
 		appends := api.appendsOf("TRACKS")
 		require.Len(t, appends, 1)
@@ -1535,6 +1538,93 @@ func TestManagerV2RejectionsUntilTheBatchSettles(t *testing.T) {
 		res := poll(rebuilt, importID)
 		require.False(t, res.InProgress, "stuck since before the rebuild")
 		require.True(t, res.HasFailed)
+	})
+}
+
+// TestManagerV2ChunkEnds checks that imports are resolved, and rejections narrowed, by the end offsets of their chunks.
+func TestManagerV2ChunkEnds(t *testing.T) {
+	onePerChunk := withMaxChunkRawBytes(1) // one row per chunk, so each job ends its own append
+
+	t.Run("the import records each chunk's end", func(t *testing.T) {
+		m := newTestManagerV2(t, newFakeHP(), newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		file, jobIDs := writeBatch(t, track(1), track(2), track(3))
+		_, infos := importIDOf(t, upload(m, file, jobIDs))
+		require.Len(t, infos, 1)
+		require.Equal(t, []int64{1, 2, 3}, infos[0].ChunkEnds)
+		require.Equal(t, []int{1, 1, 1}, infos[0].ChunkRows)
+		require.NotNil(t, infos[0].RowsErrorBaseline)
+	})
+
+	t.Run("only the rejected chunk's jobs are aborted", func(t *testing.T) {
+		api := newFakeHP()
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		file, jobIDs := writeBatch(t, track(1), track(2), track(3))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commit()
+		rejectRows(api, "TRACKS", "2")
+		res := poll(m, importID)
+		require.True(t, res.HasFailed)
+		st := uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
+		require.Equal(t, []int64{2}, st.Metadata.AbortedKeys)
+		require.ElementsMatch(t, []int64{1, 3}, st.Metadata.SucceededKeys, "the rows of the other chunks landed")
+		require.Empty(t, st.Metadata.FailedKeys, "nothing retried: that would duplicate the rows that landed")
+	})
+
+	t.Run("after a restart, a rejection is still narrowed to its chunk", func(t *testing.T) {
+		api := newFakeHP()
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		file, jobIDs := writeBatch(t, track(1), track(2), track(3))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commit()
+		rejectRows(api, "TRACKS", "3")
+
+		restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		res := poll(restarted, importID)
+		require.True(t, res.HasFailed)
+		st := uploadStats(t, restarted, file, jobIDs, res.FailedJobParameters)
+		require.Equal(t, []int64{3}, st.Metadata.AbortedKeys)
+		require.ElementsMatch(t, []int64{1, 2}, st.Metadata.SucceededKeys)
+	})
+
+	t.Run("an earlier batch's offset within the import's range doesn't mark its jobs succeeded", func(t *testing.T) {
+		api := newFakeHP()
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		file, jobIDs := writeBatch(t, track(1001), track(1042), track(2500), track(3000))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		// The appends are lost, and the channel's committed offset is one an earlier batch left: 2000, within 1001–3000.
+		api.mu.Lock()
+		for _, ch := range api.channels {
+			earlier := "2000"
+			ch.pending, ch.offset = nil, &earlier
+		}
+		api.mu.Unlock()
+
+		restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		res := poll(restarted, importID)
+		require.True(t, res.HasFailed)
+		st := uploadStats(t, restarted, file, jobIDs, res.FailedJobParameters)
+		require.ElementsMatch(t, jobIDs, st.Metadata.FailedKeys, "none of the import landed: all of it is retried")
+		require.Empty(t, st.Metadata.SucceededKeys)
+	})
+
+	t.Run("a partial commit marks only the committed chunks succeeded", func(t *testing.T) {
+		api := newFakeHP()
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		file, jobIDs := writeBatch(t, track(1001), track(1042), track(2500), track(3000))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commitTable("TRACKS", 2) // up to 1042; the other appends are then lost
+		api.mu.Lock()
+		for _, ch := range api.channels {
+			ch.pending = nil
+		}
+		api.mu.Unlock()
+
+		restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		res := poll(restarted, importID)
+		require.True(t, res.HasFailed)
+		st := uploadStats(t, restarted, file, jobIDs, res.FailedJobParameters)
+		require.ElementsMatch(t, []int64{1001, 1042}, st.Metadata.SucceededKeys)
+		require.ElementsMatch(t, []int64{2500, 3000}, st.Metadata.FailedKeys)
 	})
 }
 
@@ -3590,6 +3680,7 @@ func TestResolveImport(t *testing.T) {
 	for _, tc := range []struct {
 		name                                              string
 		committed, appended, first, expected, unconfirmed string
+		chunkEnds                                         []int64
 		state                                             importState
 		failed                                            *failedJobIds
 	}{
@@ -3611,15 +3702,79 @@ func TestResolveImport(t *testing.T) {
 		{name: "unconfirmed append lost", committed: "4", appended: "", first: "1", expected: "10", unconfirmed: "12", state: importFailed, failed: &failedJobIds{Start: 5, End: 10}},
 		{name: "only the unconfirmed offset itself covers the import", committed: "13", appended: "", first: "1", expected: "10", unconfirmed: "12", state: importFailed},
 		{name: "nothing committed with an unconfirmed offset", committed: "", appended: "", first: "1", expected: "10", unconfirmed: "12", state: importFailed},
+
+		// With chunk ends recorded, only an offset ending one of the import's own appends counts as its own.
+		{name: "chunk ends: an earlier batch's offset within the range", committed: "2000", appended: "", first: "1001", expected: "3000", chunkEnds: []int64{1042, 3000}, state: importFailed},
+		{name: "chunk ends: committed up to a chunk end", committed: "1042", appended: "", first: "1001", expected: "3000", chunkEnds: []int64{1042, 3000}, state: importFailed, failed: &failedJobIds{Start: 1043, End: 3000}},
+		{name: "chunk ends: committed equals expected", committed: "3000", appended: "", first: "1001", expected: "3000", chunkEnds: []int64{1042, 3000}, state: importCommitted},
+		{name: "chunk ends: rows pending", committed: "1042", appended: "3000", first: "1001", expected: "3000", chunkEnds: []int64{1042, 3000}, state: importInProgress},
+		{name: "chunk ends: unconfirmed append landed", committed: "3500", appended: "", first: "1001", expected: "3000", unconfirmed: "3500", chunkEnds: []int64{1042, 3000}, state: importCommitted},
+		{name: "chunk ends: nothing committed", committed: "", appended: "", first: "1001", expected: "3000", chunkEnds: []int64{1042, 3000}, state: importFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			state, failed, _ := resolveImport(tc.committed, tc.appended, tc.first, tc.expected, tc.unconfirmed)
+			state, failed, _ := resolveImport(tc.committed, tc.appended, tc.first, tc.expected, tc.unconfirmed, tc.chunkEnds)
 			require.Equal(t, tc.state, state)
 			require.Equal(t, tc.failed, failed)
 		})
 	}
-	_, _, err := resolveImport("", "", "", "not a number", "")
+	_, _, err := resolveImport("", "", "", "not a number", "", nil)
 	require.Error(t, err)
+}
+
+func TestRejectedRange(t *testing.T) {
+	// Three chunks: jobs 1–100 (10 rows), 101–200 (20 rows) and 201–300 (30 rows).
+	chunked := func() *importInfo {
+		return &importInfo{Table: "TRACKS", FirstOffset: "1", Offset: "300", Count: 60, ChunkEnds: []int64{100, 200, 300}, ChunkRows: []int{10, 20, 30}}
+	}
+	for _, tc := range []struct {
+		name     string
+		info     *importInfo
+		rej      rejection
+		rejected bool
+		aborted  *failedJobIds
+	}{
+		{name: "nothing rejected", info: chunked(), rej: rejection{}, rejected: false},
+		{name: "rejected outside the import", info: chunked(), rej: rejection{rows: 1, lastOffset: "500"}, rejected: false},
+		{name: "rejected in the middle chunk only", info: chunked(), rej: rejection{rows: 1, lastOffset: "200"}, rejected: true, aborted: &failedJobIds{Start: 101, End: 200}},
+		{name: "rejected in the first chunk", info: chunked(), rej: rejection{rows: 2, lastOffset: "100"}, rejected: true, aborted: &failedJobIds{Start: 1, End: 100}},
+		{name: "rejected in the last chunk only", info: chunked(), rej: rejection{rows: 5, lastOffset: "300"}, rejected: true, aborted: &failedJobIds{Start: 201, End: 300}},
+		{name: "more rejected than the chunk holds: earlier chunks too", info: chunked(), rej: rejection{rows: 25, lastOffset: "200"}, rejected: true, aborted: &failedJobIds{Start: 1, End: 200}},
+		{name: "more rejected than the last chunk holds: every chunk", info: chunked(), rej: rejection{rows: 31, lastOffset: "300"}, rejected: true},
+		{name: "offset ends no chunk", info: chunked(), rej: rejection{rows: 1, lastOffset: "150"}, rejected: true},
+		{name: "no chunk ends recorded", info: &importInfo{Table: "TRACKS", FirstOffset: "1", Offset: "300", Count: 60}, rej: rejection{rows: 1, lastOffset: "200"}, rejected: true},
+		{name: "discards are never aborted", info: &importInfo{Table: discardsTable(), FirstOffset: "1", Offset: "3"}, rej: rejection{rows: 1, lastOffset: "2"}, rejected: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rejected, aborted := rejectedRange(tc.rej, tc.info)
+			require.Equal(t, tc.rejected, rejected)
+			require.Equal(t, tc.aborted, aborted)
+		})
+	}
+}
+
+func TestAbortedRows(t *testing.T) {
+	info := &importInfo{Count: 60, ChunkEnds: []int64{100, 200, 300}, ChunkRows: []int{10, 20, 30}}
+	require.Zero(t, abortedRows(info), "not aborted")
+	info.Aborted = true
+	require.Equal(t, 60, abortedRows(info), "aborted whole")
+	info.FailedJobIds = &failedJobIds{Start: 101, End: 200}
+	require.Equal(t, 20, abortedRows(info), "only the middle chunk")
+	info.FailedJobIds = &failedJobIds{Start: 1, End: 200}
+	require.Equal(t, 30, abortedRows(info), "the first two chunks")
+}
+
+func TestChunkBounds(t *testing.T) {
+	jobIDs := []int64{11, 12, 13, 14, 15, 16}
+	chunks := []restapi.Chunk{{First: 0, Last: 1}, {First: 2, Last: 4}, {First: 5, Last: 5}}
+	ends, rows := chunkBounds(chunks, jobIDs, 6)
+	require.Equal(t, []int64{12, 15, 16}, ends)
+	require.Equal(t, []int{2, 3, 1}, rows)
+	ends, rows = chunkBounds(chunks, jobIDs, 5)
+	require.Equal(t, []int64{12, 15}, ends, "only the chunks holding the importing rows, after a failed append")
+	require.Equal(t, []int{2, 3}, rows)
+	ends, rows = chunkBounds(chunks, jobIDs, 0)
+	require.Empty(t, ends)
+	require.Empty(t, rows)
 }
 
 // reopenRecordingAPI wraps fakeHP to record the channels opened, and to hold each open until limit of them are in
