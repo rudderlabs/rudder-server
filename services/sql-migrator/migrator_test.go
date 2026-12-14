@@ -1,6 +1,7 @@
 package migrator_test
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -69,6 +70,15 @@ func TestMigrate(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+
+	t.Run("node migrations turn jit off for new connections", func(t *testing.T) {
+		db, err := sql.Open("postgres", postgre.DBDsn)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		var jit string
+		require.NoError(t, db.QueryRow("SHOW jit").Scan(&jit))
+		require.Equal(t, "off", jit)
+	})
 
 	t.Run("validate if autovacuum_vacuum_cost_limit is being set", func(t *testing.T) {
 		query := "select reloptions from pg_class where relname = 'reports';"
