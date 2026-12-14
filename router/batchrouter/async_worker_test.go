@@ -680,18 +680,16 @@ func TestAsyncWorker(t *testing.T) {
 			dest := env.dests[0]
 			env.importAll()
 			env.pollWith(asynccommon.PollStatusResponse{StatusCode: http.StatusOK, Complete: true, HasFailed: true})
+			var first sync.Once
 			env.set(func() {
-				var outcomes int
 				env.uploadStats = func(_ string, input asynccommon.GetUploadStatsInput) asynccommon.GetUploadStatsResponse {
 					ids := jobIDs(input.ImportingList)
 					meta := asynccommon.EventStatMeta{SucceededKeys: ids}
-					env.set(func() {
-						if outcomes++; outcomes == 1 { // the first import fails one job and aborts another
-							meta = asynccommon.EventStatMeta{
-								SucceededKeys: ids[2:],
-								FailedKeys:    ids[:1], FailedReasons: map[int64]string{ids[0]: "rejected"},
-								AbortedKeys: ids[1:2], AbortedReasons: map[int64]string{ids[1]: "invalid"},
-							}
+					first.Do(func() { // the first import fails one job and aborts another
+						meta = asynccommon.EventStatMeta{
+							SucceededKeys: ids[2:],
+							FailedKeys:    ids[:1], FailedReasons: map[int64]string{ids[0]: "rejected"},
+							AbortedKeys: ids[1:2], AbortedReasons: map[int64]string{ids[1]: "invalid"},
 						}
 					})
 					return asynccommon.GetUploadStatsResponse{StatusCode: http.StatusOK, Metadata: meta}
