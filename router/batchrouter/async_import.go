@@ -14,6 +14,7 @@ import (
 type asyncImport struct {
 	parameters stdjson.RawMessage // importing parameters of the import, with its import ID or a reference to it
 	jobs       []*jobsdb.JobT     // the importing jobs of the import, in job ID order
+	payloads   *asyncPayloads     // the payloads of the jobs of its batch, unless the jobs hold them
 	startedAt  time.Time
 	nextPoll   time.Time
 	polls      int

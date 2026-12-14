@@ -243,6 +243,7 @@ func (brt *Handle) setupReloadableVars() {
 	brt.datePrefixOverride = config.GetReloadableStringVar("", "BatchRouter.datePrefixOverride")
 	brt.customDatePrefix = config.GetReloadableStringVar("", "BatchRouter.customDatePrefix")
 	brt.writeImportIDRefs = config.GetReloadableBoolVar(false, "BatchRouter."+brt.destType+".writeImportIdRefs", "BatchRouter.writeImportIdRefs")
+	brt.asyncPayloadsOnDisk = config.GetReloadableBoolVar(false, "BatchRouter."+brt.destType+".asyncWorker.payloadsOnDisk")
 }
 
 func (brt *Handle) startAsyncDestinationManager() {

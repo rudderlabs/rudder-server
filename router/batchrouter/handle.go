@@ -150,7 +150,10 @@ type Handle struct {
 	diagnosisTicker          *time.Ticker
 	uploadedRawDataJobsCache map[string]map[string]bool
 
-	asyncCalls *asyncCallTracker
+	// asyncPayloadsOnDisk makes the new batches of async workers keep the payloads of their jobs in local files while
+	// the jobs wait for their upload and import, so that the jobs don't hold them in memory.
+	asyncPayloadsOnDisk config.ValueLoader[bool]
+	asyncCalls          *asyncCallTracker
 
 	asyncGetImportingIterations stats.Measurement
 }
