@@ -638,12 +638,14 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 			status.Errorf(codes.Code(code.Code_INVALID_ARGUMENT), "invalid JSON in request body")
 	}
 
-	// The body is caller-controlled and decoded case-insensitively, so the workspace comes from the
+	// The body is caller-controlled and decoded case-insensitively, so the workspace comes only from the
 	// request field cp-router sets from its path. It replaces any workspace in the body.
 	workspaceID := req.GetWorkspaceId()
-	if workspaceID != "" {
-		reqModel.Destination.WorkspaceID = workspaceID
+	if workspaceID == "" {
+		return &proto.WHValidationResponse{},
+			status.Error(codes.Code(code.Code_INVALID_ARGUMENT), "missing workspace id")
 	}
+	reqModel.Destination.WorkspaceID = workspaceID
 
 	if len(reqModel.Destination.Config) == 0 {
 		return &proto.WHValidationResponse{},

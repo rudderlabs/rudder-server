@@ -70,16 +70,16 @@ func TestValidateMaxComputeRoleReachesValidationSteps(t *testing.T) {
 				},
 			})
 			require.NoError(t, err)
-			res, err := g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "steps"})
+			res, err := g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "steps", WorkspaceId: workspaceID})
 			require.NoError(t, err)
 			require.Contains(t, res.GetData(), "Verifying Object Storage")
-			res, err = g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "validate", Step: "1"})
+			res, err = g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "validate", Step: "1", WorkspaceId: workspaceID})
 			require.NoError(t, err)
 			require.Contains(t, res.GetData(), "Verifying Object Storage")
 		})
 	}
 
-	// Static keys still reach the ordinary validation path without a workspace ID.
+	// Static keys still reach the ordinary validation path when the body carries no workspace ID.
 	body, err := jsonrs.Marshal(map[string]any{
 		"destination": backendconfig.DestinationT{
 			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: whutils.MAXCOMPUTE},
@@ -90,7 +90,7 @@ func TestValidateMaxComputeRoleReachesValidationSteps(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	res, err := g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "steps"})
+	res, err := g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "steps", WorkspaceId: "workspace-id"})
 	require.NoError(t, err)
 	require.Contains(t, res.GetData(), "Verifying Object Storage")
 }
@@ -1060,7 +1060,8 @@ func TestGRPC(t *testing.T) {
 			t.Run("warehouse destination", func(t *testing.T) {
 				t.Run("invalid payload", func(t *testing.T) {
 					res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-						Body: "invalid",
+						Body:        "invalid",
+						WorkspaceId: "workspace-a",
 					})
 					require.Error(t, err)
 					require.Empty(t, res)
@@ -1072,10 +1073,20 @@ func TestGRPC(t *testing.T) {
 				})
 				t.Run("empty destination config", func(t *testing.T) {
 					res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-						Body: `{}`,
+						Body:        `{}`,
+						WorkspaceId: "workspace-a",
 					})
 					require.Error(t, err)
 					require.Empty(t, res)
+				})
+				t.Run("missing workspace id", func(t *testing.T) {
+					res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
+						Body: `{"destination":{"workspaceId":"workspace-a","config":{"host":"h"}}}`,
+						Path: "validate",
+					})
+					require.Empty(t, res)
+					require.Equal(t, codes.InvalidArgument, status.Code(err))
+					require.ErrorContains(t, err, "missing workspace id")
 				})
 				t.Run("unsupported destination type", func(t *testing.T) {
 					for _, destType := range []string{"", "invalid", "../../../../../../../../../../etc/hostname/pwn"} {
@@ -1088,9 +1099,10 @@ func TestGRPC(t *testing.T) {
 						require.NoError(t, err)
 
 						res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-							Body: string(body),
-							Path: "validate",
-							Step: "1",
+							Body:        string(body),
+							Path:        "validate",
+							Step:        "1",
+							WorkspaceId: "workspace-a",
 						})
 						require.Empty(t, res)
 
@@ -1126,8 +1138,9 @@ func TestGRPC(t *testing.T) {
 
 					t.Run("steps", func(t *testing.T) {
 						res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-							Body: string(destConfig),
-							Path: "steps",
+							Body:        string(destConfig),
+							Path:        "steps",
+							WorkspaceId: "workspace-a",
 						})
 						require.NoError(t, err)
 						require.NotEmpty(t, res)
@@ -1136,8 +1149,9 @@ func TestGRPC(t *testing.T) {
 					})
 					t.Run("validate", func(t *testing.T) {
 						res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-							Body: string(destConfig),
-							Path: "validate",
+							Body:        string(destConfig),
+							Path:        "validate",
+							WorkspaceId: "workspace-a",
 						})
 						require.NoError(t, err)
 						require.NotEmpty(t, res)
@@ -1216,8 +1230,8 @@ func TestGRPC(t *testing.T) {
 					_, err = grpcClient.Validate(ctx, &proto.WHValidationRequest{
 						Body: strings.ReplaceAll(body, "workspace-b", "workspace-a"), Path: "validate", Step: "2",
 					})
-					require.Equal(t, codes.Internal, status.Code(err), "a workspace in the body alone is not trusted")
-					require.ErrorContains(t, err, "missing workspaceId")
+					require.Equal(t, codes.InvalidArgument, status.Code(err), "a workspace in the body alone is not trusted")
+					require.ErrorContains(t, err, "missing workspace id")
 				})
 				t.Run("tunneling errors do not leak the private key", func(t *testing.T) {
 					body, err := jsonrs.Marshal(map[string]any{
