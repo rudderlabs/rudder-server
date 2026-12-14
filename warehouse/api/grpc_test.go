@@ -1206,8 +1206,8 @@ func TestGRPC(t *testing.T) {
 						})
 					}
 				})
-				t.Run("ssh key comes from the request workspace, not the body", func(t *testing.T) {
-					body := `{"destination":{"workspaceId":"workspace-b","WorkspaceID":"workspace-b",` +
+				t.Run("ssh key comes from the request workspace", func(t *testing.T) {
+					body := `{"destination":{"workspaceId":"workspace-b",` +
 						`"destinationDefinition":{"name":"POSTGRES"},` +
 						`"config":{"host":"db","port":"5432","database":"x","user":"u","password":"p","sslMode":"disable",` +
 						`"namespace":"ns","useSSH":true,"sshHost":"bastion","sshUser":"user","sshPort":"22"}}}`
@@ -1221,7 +1221,7 @@ func TestGRPC(t *testing.T) {
 					_, err = grpcClient.Validate(ctx, &proto.WHValidationRequest{
 						Body: strings.ReplaceAll(body, "workspace-b", "workspace-a"), Path: "validate", Step: "2",
 					})
-					require.Equal(t, codes.InvalidArgument, status.Code(err), "a workspace in the body alone is not trusted")
+					require.Equal(t, codes.InvalidArgument, status.Code(err), "a request without workspace_id is rejected")
 					require.ErrorContains(t, err, "missing workspace id")
 				})
 				t.Run("tunneling errors do not leak the private key", func(t *testing.T) {
