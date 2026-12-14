@@ -153,7 +153,7 @@ jobs:
               mirrors = ["422074288268.dkr.ecr.us-east-1.amazonaws.com/docker-hub"]
 
       - name: Build, scan and push
-        uses: rudderlabs/build-scan-push-action@c47115e5eab78162efec1b4961cba4063dfd8d5f # v2.4.0
+        uses: rudderlabs/build-scan-push-action@f148854ba392b3260d4560cc03c7d91b73db203f # v2.5.0
         with:
           context: .
           file: ./${{ inputs.dockerfile }}
