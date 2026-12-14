@@ -3,6 +3,7 @@ package kafka
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -1093,6 +1094,40 @@ func (t *testCleanup) Defer(fn func() error) {
 	})
 }
 
+func TestNewTLS(t *testing.T) {
+	t.Run("minimum version is unset by default", func(t *testing.T) {
+		require.Zero(t, newTLS("").MinVersion)
+		require.Zero(t, newTLS("some-ca").MinVersion)
+	})
+
+	t.Run("requireTLS12 sets TLS 1.2 as the minimum version", func(t *testing.T) {
+		t.Setenv("RSERVER_ROUTER_KAFKA_REQUIRE_TLS12", "true")
+		require.Equal(t, uint16(tls.VersionTLS12), newTLS("").MinVersion)
+		require.Equal(t, uint16(tls.VersionTLS12), newTLS("some-ca").MinVersion)
+	})
+
+	t.Run("certificate source", func(t *testing.T) {
+		withCA := newTLS("some-ca")
+		require.Equal(t, []byte("some-ca"), withCA.CACertificate)
+		require.Equal(t, clientCert, withCA.Cert)
+		require.Equal(t, clientKey, withCA.Key)
+		require.False(t, withCA.WithSystemCertPool)
+
+		withoutCA := newTLS("")
+		require.True(t, withoutCA.WithSystemCertPool)
+		require.Empty(t, withoutCA.CACertificate)
+		require.Empty(t, withoutCA.Cert)
+		require.Empty(t, withoutCA.Key)
+	})
+
+	t.Run("tlsInsecureSkipVerify", func(t *testing.T) {
+		require.False(t, newTLS("").InsecureSkipVerify)
+		t.Setenv("RSERVER_ROUTER_KAFKA_TLS_INSECURE_SKIP_VERIFY", "true")
+		require.True(t, newTLS("").InsecureSkipVerify)
+		require.True(t, newTLS("some-ca").InsecureSkipVerify)
+	})
+}
+
 func TestProducersBlockPrivateIPs(t *testing.T) {
 	// A listener on a loopback address: reachable unless private IPs are blocked.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1156,5 +1191,97 @@ func TestProducersBlockPrivateIPs(t *testing.T) {
 			t.Setenv(tc.envKey[:len(tc.envKey)-len("BLOCK_PRIVATE_IPS")]+"DIAL_TIMEOUT", "1")
 			require.NotErrorIs(t, tc.create(), privateip.ErrDenied)
 		})
+	}
+}
+
+func TestProducersRequireTLS12(t *testing.T) {
+	// A listener that only speaks TLS 1.1, with a certificate the client does not trust: without the minimum
+	// version the handshake fails on the certificate, with it the handshake fails on the protocol version.
+	certServer := httptest.NewTLSServer(nil)
+	cert := certServer.TLS.Certificates[0]
+	certServer.Close()
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS11,
+		MaxVersion:   tls.VersionTLS11,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.(*tls.Conn).Handshake()
+			_ = conn.Close()
+		}
+	}()
+
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+
+	newKafka := func() error {
+		kafkaStats.creationTime = getMockedTimer(t, gomock.NewController(t), false)
+		dest := backendconfig.DestinationT{
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "KAFKA"},
+			Config:                map[string]any{"topic": "some-topic", "hostname": host, "port": port, "sslEnabled": true},
+		}
+		_, err := NewProducer(&dest, common.Opts{})
+		return err
+	}
+	newAzureEventHubs := func() error {
+		kafkaStats.creationTimeAzureEventHubs = getMockedTimer(t, gomock.NewController(t), false)
+		dest := backendconfig.DestinationT{
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "AZURE_EVENT_HUB"},
+			Config: map[string]any{
+				"topic":                     "some-topic",
+				"bootstrapServer":           listener.Addr().String(),
+				"eventHubsConnectionString": "Endpoint=sb://some-namespace.servicebus.windows.net/;SharedAccessKeyName=some-key;SharedAccessKey=some-secret",
+			},
+		}
+		_, err := NewProducerForAzureEventHubs(&dest, common.Opts{})
+		return err
+	}
+	newConfluentCloud := func() error {
+		kafkaStats.creationTimeConfluentCloud = getMockedTimer(t, gomock.NewController(t), false)
+		dest := backendconfig.DestinationT{
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "CONFLUENT_CLOUD"},
+			Config: map[string]any{
+				"topic":           "some-topic",
+				"bootstrapServer": listener.Addr().String(),
+				"apiKey":          "some-key",
+				"apiSecret":       "some-secret",
+			},
+		}
+		_, err := NewProducerForConfluentCloud(&dest, common.Opts{})
+		return err
+	}
+
+	types := []struct {
+		name   string
+		create func() error
+	}{
+		{"KAFKA", newKafka},
+		{"AZURE_EVENT_HUB", newAzureEventHubs},
+		{"CONFLUENT_CLOUD", newConfluentCloud},
+	}
+	for _, tc := range types {
+		t.Run(tc.name+" accepts TLS 1.1 by default", func(t *testing.T) {
+			require.ErrorContains(t, tc.create(), "certificate")
+		})
+		t.Run(tc.name+" refuses TLS 1.1 with its own key", func(t *testing.T) {
+			t.Setenv("RSERVER_ROUTER_"+tc.name+"_REQUIRE_TLS12", "true")
+			require.ErrorContains(t, tc.create(), "protocol version")
+		})
+		for _, other := range types {
+			if other.name == tc.name {
+				continue
+			}
+			t.Run(tc.name+" accepts TLS 1.1 when only the "+other.name+" key is set", func(t *testing.T) {
+				t.Setenv("RSERVER_ROUTER_"+other.name+"_REQUIRE_TLS12", "true")
+				require.ErrorContains(t, tc.create(), "certificate")
+			})
+		}
 	}
 }
