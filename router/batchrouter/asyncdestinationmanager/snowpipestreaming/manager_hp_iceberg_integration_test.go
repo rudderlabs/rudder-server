@@ -120,7 +120,7 @@ func TestManagerV2IcebergIntegration(t *testing.T) {
 		e.data["SCORE"] = 1.5
 		e.columns["ACTIVE"] = "boolean"
 		e.data["ACTIVE"] = true
-		e.columns["BIG"] = "int" // number(10,0) on Iceberg tables: events are never typed bigint
+		e.columns["BIG"] = "int" // number(19,0) on Iceberg tables: events are never typed bigint
 		e.data["BIG"] = int64(9999999999)
 		e.columns["NOTE"] = "string"
 		e.data["NOTE"] = nil
@@ -132,11 +132,11 @@ func TestManagerV2IcebergIntegration(t *testing.T) {
 
 		require.Equal(t, "1.5", live.scalar(`SELECT SCORE FROM %s WHERE ID = 'id-20'`, "TRACKS"))
 		require.Equal(t, "true", live.scalar(`SELECT LOWER(TO_VARCHAR(ACTIVE)) FROM %s WHERE ID = 'id-20'`, "TRACKS"))
-		require.Equal(t, "9999999999", live.scalar(`SELECT BIG FROM %s WHERE ID = 'id-20'`, "TRACKS"), "the largest number(10,0)")
+		require.Equal(t, "9999999999", live.scalar(`SELECT BIG FROM %s WHERE ID = 'id-20'`, "TRACKS"))
 		require.Equal(t, "null", live.scalar(`SELECT IFF(NOTE IS NULL, 'null', NOTE) FROM %s WHERE ID = 'id-20'`, "TRACKS"))
 	})
 
-	t.Run("an int wider than number(10,0) is rejected by Snowflake: the import's jobs are aborted, the rest lands", func(t *testing.T) {
+	t.Run("an int beyond the 32-bit range lands in the number(19,0) column", func(t *testing.T) {
 		wide := liveTrack(21, "f")
 		wide.columns["BIG"] = "int"
 		wide.data["BIG"] = int64(1795514400123) // a millisecond timestamp sent as a number
@@ -144,13 +144,15 @@ func TestManagerV2IcebergIntegration(t *testing.T) {
 		out := m.Upload(ctx, live.asyncDest(file, jobIDs))
 		require.Equal(t, jobIDs, out.ImportingJobIDs, out.FailedReason+out.AbortReason)
 		importID, _ := importIDOf(t, out)
-		res := live.pollUntilDone(m, importID, true)
-		require.True(t, res.HasFailed)
-		outcome := uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
-		require.ElementsMatch(t, jobIDs, outcome.Metadata.AbortedKeys)
-		require.Contains(t, outcome.Metadata.AbortedReasons[21], "Snowflake rejected 1 rows")
-		require.Equal(t, 0, live.int(`SELECT COUNT(*) FROM %s WHERE ID = 'id-21'`, "TRACKS"), "out-of-range rows are skipped server-side")
-		require.Equal(t, 1, live.int(`SELECT COUNT(*) FROM %s WHERE ID = 'id-22'`, "TRACKS"), "the rest of the batch lands")
+		live.pollUntilDone(m, importID, false)
+
+		var precision int
+		require.NoError(t, live.db.QueryRowContext(ctx,
+			`SELECT NUMERIC_PRECISION FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'TRACKS' AND COLUMN_NAME = 'BIG'`, namespace,
+		).Scan(&precision))
+		require.Equal(t, 19, precision)
+		require.Equal(t, "1795514400123", live.scalar(`SELECT BIG FROM %s WHERE ID = 'id-21'`, "TRACKS"))
+		require.Equal(t, 1, live.int(`SELECT COUNT(*) FROM %s WHERE ID = 'id-22'`, "TRACKS"))
 	})
 
 	t.Run("a value of the wrong type goes to the Iceberg discards table", func(t *testing.T) {
