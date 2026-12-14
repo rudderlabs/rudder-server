@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -1178,14 +1177,6 @@ func TestGRPC(t *testing.T) {
 								"host":   "host",
 								"useSSH": false,
 							},
-						},
-						{
-							name: "no workspace id",
-							inputConfig: map[string]any{
-								"host":   "host",
-								"useSSH": true,
-							},
-							wantError: errors.New("missing workspaceId in validation payload"),
 						},
 						{
 							name:        "ignores a caller supplied ssh key id of another workspace",

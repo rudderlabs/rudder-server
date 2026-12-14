@@ -49,8 +49,8 @@ type internalClient struct {
 	httpClient *http.Client
 }
 
-func (api *internalClient) GetWorkspaceSSHKeys(ctx context.Context, id string) (*PublicPrivateKeyPair, error) {
-	url := fmt.Sprintf("%s/dataplane/admin/workspaces/%s/sshKeys", api.baseURI, neturl.PathEscape(id))
+func (api *internalClient) GetWorkspaceSSHKeys(ctx context.Context, workspaceID string) (*PublicPrivateKeyPair, error) {
+	url := fmt.Sprintf("%s/dataplane/admin/workspaces/%s/sshKeys", api.baseURI, neturl.PathEscape(workspaceID))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
@@ -68,7 +68,7 @@ func (api *internalClient) GetWorkspaceSSHKeys(ctx context.Context, id string) (
 	defer func() { httputil.CloseResponse(resp) }()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("%w: key requested: %s", ErrKeyNotFound, id)
+		return nil, fmt.Errorf("%w: key requested: %s", ErrKeyNotFound, workspaceID)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -128,17 +128,17 @@ func NewInternalClientWithCache(baseURI string, auth BasicAuth) InternalControlP
 	}
 }
 
-func (cc *internalClientWithCache) GetWorkspaceSSHKeys(ctx context.Context, id string) (*PublicPrivateKeyPair, error) {
-	if val, ok := cc.cache.Load(id); ok {
+func (cc *internalClientWithCache) GetWorkspaceSSHKeys(ctx context.Context, workspaceID string) (*PublicPrivateKeyPair, error) {
+	if val, ok := cc.cache.Load(workspaceID); ok {
 		return val.(*PublicPrivateKeyPair), nil
 	}
 
-	keypair, err := cc.client.GetWorkspaceSSHKeys(ctx, id)
+	keypair, err := cc.client.GetWorkspaceSSHKeys(ctx, workspaceID)
 	if err != nil {
 		return nil, fmt.Errorf("fetching and caching workspace ssh keys: %w", err)
 	}
 
-	cc.cache.Store(id, keypair)
+	cc.cache.Store(workspaceID, keypair)
 	return keypair, nil
 }
 

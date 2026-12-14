@@ -683,15 +683,11 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 }
 
 // manageTunnellingSecrets resolves the ssh key by workspace, never by the caller-supplied sshKeyId.
-// workspaceID must come from the request's workspace_id field, not from the body.
+// workspaceID must be the request's workspace_id field, which Validate has already checked is set.
 func (g *GRPC) manageTunnellingSecrets(ctx context.Context, workspaceID string, config map[string]any) error {
 	if !warehouseutils.ReadAsBool("useSSH", config) {
 		return nil
 	}
-	if workspaceID == "" {
-		return fmt.Errorf("missing workspaceId in validation payload")
-	}
-
 	keys, err := g.cpClient.GetWorkspaceSSHKeys(ctx, workspaceID)
 	if err != nil {
 		return fmt.Errorf("fetching destination ssh keys: %w", err)
