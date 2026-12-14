@@ -789,6 +789,7 @@ func TestAsyncWorker(t *testing.T) {
 		t.Run(fmt.Sprintf("an import in progress is finished after a restart, without uploading its jobs again (import ID references: %t)", refs), func(t *testing.T) {
 			env := newAsyncWorkerTestEnv(t, pg, 1)
 			config.Set("BatchRouter.writeImportIdRefs", refs)
+			config.Set("RUDDER_TMPDIR", t.TempDir())
 			config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.payloadsOnDisk", true)
 			dest := env.dests[0]
 			env.importAll()
