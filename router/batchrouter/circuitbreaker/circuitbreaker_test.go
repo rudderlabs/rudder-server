@@ -81,6 +81,22 @@ func TestCircuitBreaker_ReTripAfterFailureInHalfOpen(t *testing.T) {
 	assert.True(t, cb.IsOpen(), "Should be open again after failure in half-open state")
 }
 
+func TestCircuitBreaker_IsClosed(t *testing.T) {
+	timeout := 50 * time.Millisecond
+	cb := circuitbreaker.NewCircuitBreaker("test", circuitbreaker.WithConsecutiveFailures(1), circuitbreaker.WithTimeout(timeout), circuitbreaker.WithMaxRequests(1))
+	assert.True(t, cb.IsClosed(), "Should be closed initially")
+
+	cb.Failure()
+	assert.False(t, cb.IsClosed(), "Should not be closed while open")
+
+	time.Sleep(timeout + 20*time.Millisecond) // Enter Half-Open
+	assert.False(t, cb.IsOpen(), "Should not be open while half-open")
+	assert.False(t, cb.IsClosed(), "Should not be closed while half-open")
+
+	cb.Success()
+	assert.True(t, cb.IsClosed(), "Should be closed after success in half-open state")
+}
+
 func TestCircuitBreaker_SuccessResetsFailures(t *testing.T) {
 	consecutiveFailures := 3
 	cb := circuitbreaker.NewCircuitBreaker("test", circuitbreaker.WithConsecutiveFailures(consecutiveFailures))

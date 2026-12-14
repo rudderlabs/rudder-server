@@ -13,8 +13,8 @@ import (
 // they wait for their upload and their import. Only reporting reads them back, one sample at a time. A nil
 // *asyncPayloads keeps nothing: its jobs hold their own payloads.
 type asyncPayloads struct {
-	fileName string   // named after the batch's upload file
-	file     *os.File // open for writing, while the batch is filling
+	fileName string      // named after the batch's upload file
+	file     *appendFile // open while the batch is filling
 	size     int64
 	spans    map[int64]payloadSpan // job ID -> where its payload is in the file
 }
@@ -34,7 +34,7 @@ func (p *asyncPayloads) add(job *jobsdb.JobT) error {
 	}
 	if p.file == nil {
 		var err error
-		if p.file, err = os.OpenFile(p.fileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err != nil {
+		if p.file, err = openAppendFile(p.fileName); err != nil {
 			return err
 		}
 	}
@@ -70,16 +70,18 @@ func (p *asyncPayloads) payload(job *jobsdb.JobT) (stdjson.RawMessage, error) {
 }
 
 // close closes the file. Adding a job opens it again.
-func (p *asyncPayloads) close() {
-	if p != nil && p.file != nil {
-		_ = p.file.Close()
-		p.file = nil
+func (p *asyncPayloads) close() error {
+	if p == nil || p.file == nil {
+		return nil
 	}
+	err := p.file.close()
+	p.file = nil
+	return err
 }
 
 func (p *asyncPayloads) remove() {
 	if p != nil {
-		p.close()
+		_ = p.close()
 		misc.RemoveFilePaths(p.fileName)
 	}
 }
