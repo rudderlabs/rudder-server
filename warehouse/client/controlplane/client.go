@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	neturl "net/url"
 	"sync"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -49,7 +50,7 @@ type internalClient struct {
 }
 
 func (api *internalClient) GetWorkspaceSSHKeys(ctx context.Context, id string) (*PublicPrivateKeyPair, error) {
-	url := fmt.Sprintf("%s/dataplane/admin/workspaces/%s/sshKeys", api.baseURI, id)
+	url := fmt.Sprintf("%s/dataplane/admin/workspaces/%s/sshKeys", api.baseURI, neturl.PathEscape(id))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {

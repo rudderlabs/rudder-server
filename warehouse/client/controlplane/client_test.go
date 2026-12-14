@@ -100,3 +100,17 @@ func TestGetWorkspaceSSHKeys(t *testing.T) {
 	_, err = client.GetWorkspaceSSHKeys(context.Background(), "workspace-b")
 	require.ErrorIs(t, err, cp.ErrKeyNotFound)
 }
+
+func TestGetWorkspaceSSHKeysEscapesWorkspaceID(t *testing.T) {
+	var gotPath string
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.EscapedPath()
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer svc.Close()
+
+	client := cp.NewInternalClient(svc.URL, cp.BasicAuth{Username: "username", Password: "password"})
+	_, err := client.GetWorkspaceSSHKeys(context.Background(), "../sshKeys/key-123?")
+	require.ErrorIs(t, err, cp.ErrKeyNotFound)
+	require.Equal(t, "/dataplane/admin/workspaces/..%2FsshKeys%2Fkey-123%3F/sshKeys", gotPath)
+}

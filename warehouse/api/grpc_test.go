@@ -1200,6 +1200,14 @@ func TestGRPC(t *testing.T) {
 						})
 					}
 				})
+				t.Run("a second workspace key is refused", func(t *testing.T) {
+					body := `{"destination":{"workspaceId":"workspace-a","WorkspaceID":"workspace-b",` +
+						`"destinationDefinition":{"name":"POSTGRES"},` +
+						`"config":{"useSSH":true,"sshHost":"bastion","sshUser":"user","sshPort":"22"}}}`
+
+					_, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{Body: body, Path: "validate", Step: "2"})
+					require.Equal(t, codes.InvalidArgument, status.Code(err))
+				})
 				t.Run("tunneling errors do not leak the private key", func(t *testing.T) {
 					body, err := jsonrs.Marshal(map[string]any{
 						"destination": map[string]any{
@@ -2354,4 +2362,25 @@ func TestNewGRPCServerIdentityToken(t *testing.T) {
 		_, err := NewGRPCServer(config.New(), logger.NOP, stats.NOP, nil, nil, nil, nil)
 		require.ErrorContains(t, err, "identity token: loading the identity token")
 	})
+}
+
+func TestHasAmbiguousWorkspace(t *testing.T) {
+	testCases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{name: "single workspace", body: `{"destination":{"workspaceId":"a","config":{}}}`},
+		{name: "no workspace", body: `{"destination":{"config":{}}}`},
+		{name: "invalid json", body: `{`},
+		{name: "workspace key inside config", body: `{"destination":{"workspaceId":"a","config":{"WorkspaceID":"b"}}}`},
+		{name: "differently cased workspace", body: `{"destination":{"workspaceId":"a","WorkspaceID":"b"}}`, want: true},
+		{name: "kelvin sign workspace", body: "{\"destination\":{\"workspaceId\":\"a\",\"wor\u212aspaceid\":\"b\"}}", want: true},
+		{name: "differently cased destination", body: `{"destination":{"workspaceId":"a"},"Destination":{"workspaceId":"b"}}`, want: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, hasAmbiguousWorkspace(tc.body))
+		})
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -638,6 +639,11 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 			status.Errorf(codes.Code(code.Code_INVALID_ARGUMENT), "invalid JSON in request body")
 	}
 
+	if hasAmbiguousWorkspace(req.Body) {
+		return &proto.WHValidationResponse{},
+			status.Error(codes.Code(code.Code_INVALID_ARGUMENT), "ambiguous destination workspace in request body")
+	}
+
 	if len(reqModel.Destination.Config) == 0 {
 		return &proto.WHValidationResponse{},
 			status.Errorf(codes.Code(code.Code_INVALID_ARGUMENT), "destination config is empty")
@@ -671,6 +677,34 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 	return &proto.WHValidationResponse{
 		Data: res.Data,
 	}, nil
+}
+
+// hasAmbiguousWorkspace reports whether the body carries the destination, or its workspaceId, under more than
+// one key. The decoder matches keys case-insensitively and keeps the last match, so a second differently cased
+// key would replace the workspace the control plane set.
+func hasAmbiguousWorkspace(body string) bool {
+	var top map[string]any
+	if err := jsonrs.Unmarshal([]byte(body), &top); err != nil {
+		return false
+	}
+	destinations := 0
+	for key, value := range top {
+		if !strings.EqualFold(key, "destination") {
+			continue
+		}
+		destinations++
+		destination, _ := value.(map[string]any)
+		workspaceKeys := 0
+		for destinationKey := range destination {
+			if strings.EqualFold(destinationKey, "workspaceId") {
+				workspaceKeys++
+			}
+		}
+		if workspaceKeys > 1 {
+			return true
+		}
+	}
+	return destinations > 1
 }
 
 // manageTunnellingSecrets resolves the ssh key by workspace, never by the caller-supplied sshKeyId.
