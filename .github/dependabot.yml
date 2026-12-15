@@ -6,10 +6,14 @@ updates:
       interval: "daily"
     cooldown:
       default-days: 10
-      semver-patch-days: 5
+      semver-patch-days: 7
       exclude:
         - "github.com/rudderlabs/*"
     groups:
+      go-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
       frequent:
         patterns:
           - "github.com/aws/aws-sdk-go"
@@ -27,16 +31,45 @@ updates:
       interval: "daily"
     cooldown:
       default-days: 10
+      exclude:
+        - "rudderlabs/*"
+    groups:
+      actions-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      actions:
+        patterns:
+          - "*"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "**/*"
     schedule:
       interval: "daily"
     cooldown:
       default-days: 10
+      exclude:
+        - "rudderstack/*"
+    ignore:
+      # Our ECR bases: Dependabot has no ECR credentials.
+      - dependency-name: "rudderstack/*"
     groups:
       docker-deps:
         patterns:
           - "*"
-        update-types:
-          - "minor"
-          - "patch"
+  - package-ecosystem: "docker-compose"
+    directories:
+      - "**/*"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 10
+      exclude:
+        - "rudderstack/*"
+    ignore:
+      # Our ECR bases: Dependabot has no ECR credentials.
+      - dependency-name: "rudderstack/*"
+    groups:
+      compose-deps:
+        patterns:
+          - "*"
