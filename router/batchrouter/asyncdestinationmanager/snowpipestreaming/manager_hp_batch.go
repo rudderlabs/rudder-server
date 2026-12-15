@@ -37,7 +37,7 @@ func (m *ManagerV2) readBatch(fileName string) ([]*event, error) {
 	parts := make([][]*event, info.Size()/chunkBytes+1) // every chunk but the last holds at least chunkBytes
 	r := bufio.NewReader(file)
 	var g errgroup.Group
-	g.SetLimit(max(1, m.config.decodeConcurrency.Load()))
+	g.SetLimit(concurrencyLimit(m.config.decodeConcurrency))
 	for i := 0; ; i++ {
 		chunk, readErr := readChunk(r)
 		if len(chunk) > 0 {

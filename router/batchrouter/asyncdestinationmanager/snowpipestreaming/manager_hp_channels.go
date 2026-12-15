@@ -43,7 +43,7 @@ func (ch *hpChannel) fromEarlierUpload(lastRejectedOffset string) bool {
 	return err == nil && rejected <= uploadStart
 }
 
-// New columns don't need a reopen, unlike the classic path.
+// New columns don't need a reopen, unlike the classic path. Not recorded here: tables are prepared in parallel.
 func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, destConf *destConfig, table string, eventSchema whutils.ModelTableSchema, existing *hpChannel) (*hpChannel, error) {
 	if existing != nil && !existing.isBroken {
 		return existing, nil

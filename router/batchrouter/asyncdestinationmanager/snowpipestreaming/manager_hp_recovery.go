@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
@@ -15,11 +16,13 @@ import (
 )
 
 type reopening struct {
-	ref     restapi.ChannelRef
-	table   string
-	imports []*importInfo
-	ch      *hpChannel
-	err     error
+	ref      restapi.ChannelRef
+	table    string
+	imports  []*importInfo
+	ch       *hpChannel
+	err      error
+	previous *hpChannel // the channel before the reopen, nil if unknown
+	skipped  bool       // recovery ran out of time before reopening the channel
 }
 
 // Reopening stops retried jobs from also committing later; the committed offset at reopen is final. Returns the
@@ -28,20 +31,23 @@ func (m *ManagerV2) recoverFailedImports(ctx context.Context, destConf *destConf
 	reopenings := m.channelsToReopen(destConf, failed)
 	budget, cancel := context.WithTimeout(ctx, m.config.recoveryTimeout.Load())
 	defer cancel()
-	for i, r := range reopenings {
-		if budget.Err() != nil {
-			for _, left := range reopenings[i:] {
-				deferred = append(deferred, left.imports...)
-			}
-			reopenings = reopenings[:i]
-			break
-		}
-		// Wait so the reopen doesn't discard rows about to land.
-		m.awaitPendingCommits(budget, r.ref, lo.Map(r.imports, func(info *importInfo, _ int) string { return info.Offset }))
-		r.ch, r.err = m.openChannel(ctx, r.ref, m.channelFor(r.imports[0]))
-	}
+	var g errgroup.Group
+	g.SetLimit(concurrencyLimit(m.config.pollConcurrency))
 	for _, r := range reopenings {
-		if !m.recordReopening(r) {
+		r.previous = m.channelFor(r.imports[0])
+		g.Go(func() error {
+			if r.skipped = budget.Err() != nil; r.skipped {
+				return nil
+			}
+			// Wait so the reopen doesn't discard rows about to land.
+			m.awaitPendingCommits(budget, r.ref, lo.Map(r.imports, func(info *importInfo, _ int) string { return info.Offset }))
+			r.ch, r.err = m.openChannel(ctx, r.ref, r.previous)
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for _, r := range reopenings {
+		if r.skipped || !m.recordReopening(r) {
 			deferred = append(deferred, r.imports...)
 		}
 	}

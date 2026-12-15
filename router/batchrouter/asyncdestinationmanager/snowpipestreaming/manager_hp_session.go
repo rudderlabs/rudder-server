@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/samber/lo"
 	"github.com/snowflakedb/gosnowflake/v2"
@@ -27,7 +29,7 @@ const (
 
 var errTableNotFound = errors.New("table not found")
 
-// None of these queries resume the customer's warehouse.
+// None of these queries resume the customer's warehouse. Safe for concurrent use on different tables.
 type warehouseSession interface {
 	Columns(ctx context.Context, table string) (whutils.ModelTableSchema, error)
 	NamespaceColumns(ctx context.Context) (tables map[string]whutils.ModelTableSchema, truncated bool, err error)
@@ -42,8 +44,19 @@ type snowflakeSession struct {
 	namespace string
 	connect   func(ctx context.Context) (*snowflake.Snowflake, error) // on first use: an upload of cached tables never logs in
 
+	mu    sync.Mutex // the first table prepared connects
 	sf    *snowflake.Snowflake
-	sfErr error // kept for the session: every table would otherwise connect again
+	sfErr error // kept for the upload: every table would otherwise connect again
+}
+
+// Kept open across uploads to avoid a login each. Replaced after sessionMaxAge: without client_session_keep_alive the
+// master token expires, and every query then fails on the kept connection.
+type sharedSession struct {
+	warehouseSession
+	conf     destConfig // what the session was opened for
+	openedAt time.Time
+	uses     int // an idle timer set before the last upload closes nothing
+	timer    *time.Timer
 }
 
 type sqlRows interface {
@@ -63,6 +76,60 @@ func (m *ManagerV2) newSnowflakeSession(destConf *destConfig) warehouseSession {
 	}
 }
 
+// A session of another config, or older than sessionMaxAge, is replaced. The state must stay locked until
+// [ManagerV2.releaseSession].
+func (m *ManagerV2) acquireSession(ctx context.Context, destConf *destConfig) *sharedSession {
+	st := m.state
+	st.sessionMu.Lock()
+	defer st.sessionMu.Unlock()
+	now := m.now()
+	if s := st.session; s != nil {
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+		maxAge := m.config.sessionMaxAge.Load()
+		tooOld := maxAge > 0 && now.Sub(s.openedAt) >= maxAge
+		if s.conf == *destConf && !tooOld {
+			s.uses++
+			return s
+		}
+		st.session = nil
+		s.Close(ctx)
+	}
+	st.session = &sharedSession{warehouseSession: m.newWarehouseSession(destConf), conf: *destConf, openedAt: now, uses: 1}
+	return st.session
+}
+
+// releaseSession closes the session once idle for sessionIdleTimeout.
+func (m *ManagerV2) releaseSession(ctx context.Context, s *sharedSession) {
+	st := m.state
+	st.sessionMu.Lock()
+	defer st.sessionMu.Unlock()
+	if st.session != s {
+		return
+	}
+	failed, ok := s.warehouseSession.(*snowflakeSession)
+	idle := m.config.sessionIdleTimeout.Load()
+	if idle <= 0 || ok && failed.connectFailed() { // the next upload connects again
+		st.session = nil
+		s.Close(ctx)
+		return
+	}
+	uses := s.uses
+	s.timer = time.AfterFunc(idle, func() {
+		st.sessionMu.Lock()
+		idle := st.session == s && s.uses == uses
+		if idle {
+			st.session = nil
+		}
+		st.sessionMu.Unlock()
+		if idle {
+			// Unlocked: closing talks to Snowflake, and nothing else uses the session anymore.
+			s.Close(context.Background())
+		}
+	})
+}
+
 // Not via the warehouse factory: its stats decorator hides the connection SHOW COLUMNS needs.
 func (m *ManagerV2) connectSnowflake(ctx context.Context, namespace string) (*snowflake.Snowflake, error) {
 	sf := snowflake.New(m.base.appConfig, m.base.logger, m.statsFactory)
@@ -77,10 +144,13 @@ func (m *ManagerV2) connectSnowflake(ctx context.Context, namespace string) (*sn
 	if err := sf.Setup(ctx, modelWarehouse, whutils.NewNoOpUploader()); err != nil {
 		return nil, fmt.Errorf("setting up snowflake: %w", err)
 	}
+	sf.DB.SetMaxOpenConns(concurrencyLimit(m.config.maxSQLConns))
 	return sf, nil
 }
 
 func (s *snowflakeSession) connected(ctx context.Context) (*snowflake.Snowflake, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.sf != nil || s.sfErr != nil {
 		return s.sf, s.sfErr
 	}
@@ -208,7 +278,15 @@ func (s *snowflakeSession) AddColumns(ctx context.Context, table string, columns
 	return s.withSnowflake(ctx, func(sf *snowflake.Snowflake) error { return sf.AddColumns(ctx, table, columns) })
 }
 
+func (s *snowflakeSession) connectFailed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sfErr != nil
+}
+
 func (s *snowflakeSession) Close(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.sf != nil {
 		s.sf.Cleanup(ctx)
 		s.sf = nil
