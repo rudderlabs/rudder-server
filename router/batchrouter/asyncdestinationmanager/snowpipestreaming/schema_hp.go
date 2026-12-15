@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +72,34 @@ func (s *sqlWarehouseSession) manager(ctx context.Context) (*snowflake.Snowflake
 	}
 	s.mgr = mgr
 	return mgr, nil
+}
+
+// permanentSQLStateClasses are the SQLSTATE classes of statements Snowflake refuses for a reason a retry can't fix:
+// syntax errors and access rule violations (42: a missing privilege, an invalid identifier, an object that doesn't
+// exist or isn't granted), data exceptions (22) and unsupported features (0A, e.g. an unsupported type).
+var permanentSQLStateClasses = []string{"42", "22", "0A"}
+
+// isPermanentSQLError reports whether a statement failed for a reason a retry can't fix: the connection was refused
+// (see [isConnectionRejected]) or Snowflake refused the statement itself. Anything else, e.g. a timeout, a reset
+// connection, a cancelled statement or a warehouse hiccup, may pass on a retry.
+func isPermanentSQLError(err error) bool {
+	if isConnectionRejected(err) {
+		return true
+	}
+	sfErr, ok := errors.AsType[*gosnowflake.SnowflakeError](err)
+	if !ok {
+		return false
+	}
+	return slices.ContainsFunc(permanentSQLStateClasses, func(class string) bool { return strings.HasPrefix(sfErr.SQLState, class) })
+}
+
+// abortIfPermanent marks a failed statement's error to abort the table's jobs, if a retry can't fix it. Other errors
+// fail the jobs for a retry; the batch router's retry limit still aborts them if the error never clears.
+func abortIfPermanent(err error) error {
+	if errors.Is(err, errAbort) || !isPermanentSQLError(err) {
+		return err
+	}
+	return fmt.Errorf("%w, %w", errAbort, err)
 }
 
 // isConnectionRejected reports whether Snowflake refused the connection itself, e.g. for a role, database or warehouse
@@ -438,7 +467,7 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 		}
 		// Another pod may have added the same columns at the same time: what matters is that they exist now.
 		if addErr != nil && len(findNewColumns(eventSchema, schema)) > 0 {
-			return nil, fmt.Errorf("adding columns to %s: %w, %w", table, errAbort, addErr)
+			return nil, fmt.Errorf("adding columns to %s: %w", table, abortIfPermanent(addErr))
 		}
 	}
 
@@ -522,10 +551,10 @@ func (m *ManagerV2) createTable(ctx context.Context, session warehouseSession, t
 			obskit.Error(err),
 		)
 		if err := session.CreateSchema(ctx); err != nil {
-			return fmt.Errorf("creating schema: %w, %w", errAbort, err)
+			return fmt.Errorf("creating schema: %w", abortIfPermanent(err))
 		}
 		if err := session.CreateTable(ctx, table, eventSchema); err != nil {
-			return fmt.Errorf("creating table %s: %w, %w", table, errAbort, err)
+			return fmt.Errorf("creating table %s: %w", table, abortIfPermanent(err))
 		}
 	}
 	return nil
