@@ -42,7 +42,7 @@ func NewProducer(conf *config.Config, destination *backendconfig.DestinationT, o
 		IAMRoleARN:    iamRoleArn,
 		ExternalID:    externalID,
 		RoleBasedAuth: true,
-		// The same as the other stream producers, see awsutils.NewSessionConfigForDestination.
+		// One long-lived client makes few STS calls, so it gains little from credentials that are shared between configs.
 		FreshCredentials: true,
 	}
 	sessionConfig.MaxIdleConnsPerHost = config.GetIntVar(64, 1, "Router.WUNDERKIND.httpMaxIdleConnsPerHost", "Router.WUNDERKIND.noOfWorkers", "Router.noOfWorkers")
