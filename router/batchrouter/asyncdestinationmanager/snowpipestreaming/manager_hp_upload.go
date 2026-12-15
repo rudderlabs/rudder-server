@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -99,6 +100,7 @@ func (u *uploadResult) output(destinationID string) (common.AsyncUploadOutput, e
 	return u.out, nil
 }
 
+// Tables are prepared in parallel; then all discards go in one stream, then the rows.
 func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncUploadInput) common.AsyncUploadOutput {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
@@ -126,8 +128,8 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncUploadInput
 		return m.abortJobs(asyncDest, fmt.Errorf("reading events from file: %w", err).Error())
 	}
 
-	session := m.newSession(&destConf)
-	defer session.Close(ctx)
+	session := m.acquireSession(ctx, &destConf)
+	defer m.releaseSession(ctx, session) // before the state is unlocked
 
 	infos := tablesToSend(events)
 	m.readNamespace(ctx, session, destConf.Namespace, append(lo.Map(infos, func(info *uploadInfo, _ int) string { return info.tableName }), discardsTable()))
@@ -179,7 +181,7 @@ type preparedTable struct {
 	info     *uploadInfo
 	log      func() logger.Logger
 	discards []discardInfo
-	existing *hpChannel
+	existing *hpChannel // read before the tables are prepared in parallel
 	ch       *hpChannel
 	chErr    error // opening failed: the channel is forgotten
 	failed   *tableResult
@@ -190,20 +192,27 @@ func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession,
 	for i, info := range infos {
 		prepared[i] = &preparedTable{info: info, existing: m.state.channels[channelKey{table: info.tableName, channel: m.channelName}]}
 	}
+	var g errgroup.Group
+	g.SetLimit(concurrencyLimit(m.config.prepareConcurrency))
 	for _, prep := range prepared {
-		m.prepareTable(ctx, session, destConf, prep)
+		g.Go(func() error {
+			m.prepareTable(ctx, session, destConf, prep)
+			return nil
+		})
 	}
+	_ = g.Wait() // every outcome is in prepared
 	return prepared
 }
 
 // Lazy: most tables log once, when sent.
 func (m *ManagerV2) tableLogger(info *uploadInfo) func() logger.Logger {
+	events, jobIDs := len(info.events), info.jobIDs // read now: the events are released while sending
 	return sync.OnceValue(func() logger.Logger {
 		return m.logger.Withn(
 			append([]logger.Field{
 				logger.NewStringField("table", info.tableName),
-				logger.NewIntField("events", int64(len(info.events))),
-			}, jobIDRangeFields(info.jobIDs)...)...,
+				logger.NewIntField("events", int64(events)),
+			}, jobIDRangeFields(jobIDs)...)...,
 		)
 	})
 }

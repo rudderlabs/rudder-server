@@ -55,17 +55,23 @@ type ManagerV2 struct {
 	schemas  hpSchemas
 
 	config struct {
-		schemaCacheTTL    config.ValueLoader[time.Duration]
-		compressionLevel  config.ValueLoader[string]
-		pendingCommitWait config.ValueLoader[time.Duration] // 0 disables
-		pendingCommitPoll config.ValueLoader[time.Duration]
-		recoveryTimeout   config.ValueLoader[time.Duration]
-		maxRetries        int
-		retryWaitMin      time.Duration
-		retryWaitMax      time.Duration
-		timeout           time.Duration
-		maxConnsPerHost   int
-		stuckPipelineTime config.ValueLoader[time.Duration]
+		schemaCacheTTL     config.ValueLoader[time.Duration]
+		compressionLevel   config.ValueLoader[string]
+		sessionIdleTimeout config.ValueLoader[time.Duration] // 0 closes it after every upload
+		sessionMaxAge      config.ValueLoader[time.Duration] // 0 for no limit
+		pollConcurrency    config.ValueLoader[int]
+		pendingCommitWait  config.ValueLoader[time.Duration] // 0 disables
+		pendingCommitPoll  config.ValueLoader[time.Duration]
+		recoveryTimeout    config.ValueLoader[time.Duration]
+		uploadConcurrency  config.ValueLoader[int]
+		prepareConcurrency config.ValueLoader[int]
+		maxSQLConns        config.ValueLoader[int]
+		maxRetries         int
+		retryWaitMin       time.Duration
+		retryWaitMax       time.Duration
+		timeout            time.Duration
+		maxConnsPerHost    int
+		stuckPipelineTime  config.ValueLoader[time.Duration]
 	}
 
 	stats hpStats
@@ -106,6 +112,9 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	// Bounds loss from columns dropped outside RudderStack; a schema read costs ~1 s per upload.
 	m.config.schemaCacheTTL = conf.GetReloadableDurationVar(60, time.Minute, "SnowpipeStreaming.HP.schemaCacheTTL")
 	m.config.compressionLevel = conf.GetReloadableStringVar(restapi.DefaultCompressionLevel.String(), "SnowpipeStreaming.HP.compressionLevel")
+	m.config.sessionIdleTimeout = conf.GetReloadableDurationVar(5, time.Minute, "SnowpipeStreaming.HP.sessionIdleTimeout")
+	m.config.sessionMaxAge = conf.GetReloadableDurationVar(60, time.Minute, "SnowpipeStreaming.HP.sessionMaxAge")
+	m.config.pollConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.pollConcurrency")
 	// A reopen discards uncommitted rows, so Snowflake asks to wait for pending commits first: 30 s as its HP SDK example
 	// (https://github.com/snowflakedb/snowpipe-streaming-sdk-examples/blob/356f25406d395737e6a6cb816919ae4467689253/java-example/src/main/java/com/snowflake/example/NamedChannelQuickstart.java#L89-L91),
 	// polled every second as the Java ingest SDK (https://github.com/snowflakedb/snowflake-ingest-java/blob/d7e9488cca707a9c6f75253fc314dfe2be39596b/src/main/java/net/snowflake/ingest/utils/Constants.java#L69-L70).
@@ -113,6 +122,10 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	m.config.pendingCommitPoll = conf.GetReloadableDurationVar(1, time.Second, "SnowpipeStreaming.HP.pendingCommitPollInterval")
 	// Recovery holds the state lock: imports it has no time left to wait for stay in progress.
 	m.config.recoveryTimeout = conf.GetReloadableDurationVar(60, time.Second, "SnowpipeStreaming.HP.recoveryTimeout")
+	m.config.uploadConcurrency = conf.GetReloadableIntVar(8, 1, "SnowpipeStreaming.HP.uploadConcurrency")
+	m.config.prepareConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.prepareConcurrency")
+	// Each connection logs in to Snowflake: tables prepared in parallel share a few.
+	m.config.maxSQLConns = conf.GetReloadableIntVar(4, 1, "SnowpipeStreaming.HP.maxOpenConns")
 	m.config.maxRetries = conf.GetIntVar(restapi.DefaultMaxRetries, 1, "SnowpipeStreaming.HP.retryMax")
 	m.config.retryWaitMin = conf.GetDurationVar(int64(restapi.DefaultMinRetryWait/time.Millisecond), time.Millisecond, "SnowpipeStreaming.HP.retryWaitMin")
 	m.config.retryWaitMax = conf.GetDurationVar(int64(restapi.DefaultMaxRetryWait/time.Second), time.Second, "SnowpipeStreaming.HP.retryWaitMax")
@@ -203,7 +216,13 @@ func (m *ManagerV2) connectSnowflake(ctx context.Context, namespace string) (*sn
 	if err := sf.Setup(ctx, modelWarehouse, whutils.NewNoOpUploader()); err != nil {
 		return nil, fmt.Errorf("setting up snowflake: %w", err)
 	}
+	sf.DB.SetMaxOpenConns(concurrencyLimit(m.config.maxSQLConns))
 	return sf, nil
+}
+
+// errgroup blocks forever on a limit of 0 and lifts it on a negative one.
+func concurrencyLimit(v config.ValueLoader[int]) int {
+	return max(1, v.Load())
 }
 
 // hpState is lost when the manager is rebuilt (restart or config change); poll recovers by reopening channels.
@@ -213,6 +232,68 @@ type hpState struct {
 	channels         map[channelKey]*hpChannel
 	polled           map[channelKey]*importInfo
 	pollingStartTime time.Time
+	session          *sharedSession
+}
+
+// sharedSession is an SQL session kept open across uploads, to avoid logging in each time. Steady traffic never lets it
+// go idle, so it is replaced after sessionMaxAge: nothing renews the master token without client_session_keep_alive,
+// and once it expires every query fails while database/sql keeps the connection.
+type sharedSession struct {
+	warehouseSession
+	conf     destConfig // what the session was opened for
+	openedAt time.Time
+	// uses lets an idle timer set before the last upload close nothing.
+	uses  int
+	timer *time.Timer
+}
+
+// A session of another config, or older than sessionMaxAge, is replaced. The state must stay locked until
+// [ManagerV2.releaseSession].
+func (m *ManagerV2) acquireSession(ctx context.Context, destConf *destConfig) *sharedSession {
+	st := m.state
+	now := m.now()
+	if s := st.session; s != nil {
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+		maxAge := m.config.sessionMaxAge.Load()
+		tooOld := maxAge > 0 && now.Sub(s.openedAt) >= maxAge
+		if s.conf == *destConf && !tooOld {
+			s.uses++
+			return s
+		}
+		st.session = nil
+		s.Close(ctx)
+	}
+	st.session = &sharedSession{warehouseSession: m.newSession(destConf), conf: *destConf, openedAt: now, uses: 1}
+	return st.session
+}
+
+// releaseSession closes the session once idle for sessionIdleTimeout. The state must still be locked.
+func (m *ManagerV2) releaseSession(ctx context.Context, s *sharedSession) {
+	st := m.state
+	if st.session != s {
+		return
+	}
+	idle := m.config.sessionIdleTimeout.Load()
+	if idle <= 0 {
+		st.session = nil
+		s.Close(ctx)
+		return
+	}
+	uses := s.uses
+	s.timer = time.AfterFunc(idle, func() {
+		st.mu.Lock()
+		idle := st.session == s && s.uses == uses
+		if idle {
+			st.session = nil
+		}
+		st.mu.Unlock()
+		if idle {
+			// Unlocked: closing talks to Snowflake, and nothing else uses the session anymore.
+			s.Close(context.Background())
+		}
+	})
 }
 
 func newHPState() *hpState {

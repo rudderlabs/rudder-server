@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -172,6 +174,7 @@ type pipeImports struct {
 	imports  []*importInfo
 }
 
+// One call per pipe, pollConcurrency pipes at a time.
 func (m *ManagerV2) fetchStatuses(ctx context.Context, database string, infos []*importInfo) map[*importInfo]statusResult {
 	var (
 		byPipe = make(map[restapi.PipeRef]*pipeImports)
@@ -191,17 +194,28 @@ func (m *ManagerV2) fetchStatuses(ctx context.Context, database string, infos []
 		p.imports = append(p.imports, info)
 	}
 
-	statuses := make(map[*importInfo]statusResult, len(infos))
+	var (
+		mu       sync.Mutex
+		statuses = make(map[*importInfo]statusResult, len(infos))
+		g        errgroup.Group
+	)
+	g.SetLimit(concurrencyLimit(m.config.pollConcurrency))
 	for _, p := range pipes {
-		found, err := m.channelStatuses(ctx, p.pipe, p.channels)
-		for _, info := range p.imports {
-			res := statusResult{err: err} // a failed read leaves only this pipe's imports in progress
-			if st, ok := found[info.ChannelID]; ok {
-				res.status = &st
+		g.Go(func() error {
+			found, err := m.channelStatuses(ctx, p.pipe, p.channels)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, info := range p.imports {
+				res := statusResult{err: err} // a failed read leaves only this pipe's imports in progress
+				if st, ok := found[info.ChannelID]; ok {
+					res.status = &st
+				}
+				statuses[info] = res
 			}
-			statuses[info] = res
-		}
+			return nil
+		})
 	}
+	_ = g.Wait()
 	return statuses
 }
 
