@@ -2,6 +2,7 @@ package snowpipestreaming
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -153,8 +154,25 @@ func (m *Manager) Now() time.Time {
 	return m.now()
 }
 
+// Transform returns the job's line of the batch file, {"message":<payload>,"metadata":{"job_id":<job ID>}}, as
+// [common.GetMarshalledData] does, but with the payload copied as stored rather than decoded and encoded again: that was
+// most of the time a batch took to build. The payload's numbers, key order and escapes are therefore kept as they are.
+// A payload that isn't a valid JSON object on one line takes [common.GetMarshalledData], which fails as before on what
+// isn't an object.
 func (m *Manager) Transform(job *jobsdb.JobT) (string, error) {
-	return common.GetMarshalledData(string(job.EventPayload), job.JobID)
+	payload := bytes.TrimSpace(job.EventPayload)
+	if len(payload) == 0 || payload[0] != '{' || bytes.ContainsAny(payload, "\r\n") || !jsonrs.Valid(payload) {
+		return common.GetMarshalledData(string(job.EventPayload), job.JobID)
+	}
+	const prefix, metadata, suffix = `{"message":`, `,"metadata":{"job_id":`, `}}`
+	var line strings.Builder
+	line.Grow(len(prefix) + len(payload) + len(metadata) + 20 + len(suffix))
+	line.WriteString(prefix)
+	line.Write(payload)
+	line.WriteString(metadata)
+	line.WriteString(strconv.FormatInt(job.JobID, 10))
+	line.WriteString(suffix)
+	return line.String(), nil
 }
 
 // Upload uploads data to the Snowpipe streaming destination.
@@ -212,9 +230,7 @@ func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) comm
 	includedGroupedEvents, overflowedEvents, oversizedEvents := splitEventsExceedingMaxInsertRequestSize(groupedEvents, maxInsertRequestSizeBytes)
 
 	uploadInfos := lo.MapToSlice(includedGroupedEvents, func(tableName string, tableEvents []*event) *uploadInfo {
-		jobIDs := lo.Map(tableEvents, func(event *event, _ int) int64 {
-			return event.Metadata.JobID
-		})
+		jobIDs := jobIDsOf(tableEvents)
 		latestJobID := lo.MaxBy(tableEvents, func(a, b *event) bool {
 			return a.Metadata.JobID > b.Metadata.JobID
 		})
@@ -306,18 +322,14 @@ func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) comm
 		importInfos = append(importInfos, discardImportInfo)
 	}
 	if len(overflowedEvents) > 0 {
-		failedJobIDs = append(failedJobIDs, lo.Map(overflowedEvents, func(event *event, _ int) int64 {
-			return event.Metadata.JobID
-		})...)
+		failedJobIDs = append(failedJobIDs, jobIDsOf(overflowedEvents)...)
 		// If failed reason is not set, set it to the default reason
 		if failedReason == "" {
 			failedReason = fmt.Sprintf("some events were not uploaded because they exceeded the max insert request size: %d bytes", maxInsertRequestSizeBytes)
 		}
 	}
 	if len(oversizedEvents) > 0 {
-		abortedJobIDs = append(abortedJobIDs, lo.Map(oversizedEvents, func(event *event, _ int) int64 {
-			return event.Metadata.JobID
-		})...)
+		abortedJobIDs = append(abortedJobIDs, jobIDsOf(oversizedEvents)...)
 		if abortReason == "" {
 			abortReason = fmt.Sprintf("some events were aborted because they exceeded the max insert request size: %d bytes", maxInsertRequestSizeBytes)
 		}
@@ -377,6 +389,12 @@ func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) comm
 }
 
 func (m *Manager) eventsFromFile(fileName string, eventsCount int) ([]*event, error) {
+	return m.readEvents(fileName, eventsCount, func(*os.File) (int, error) { return int(m.config.maxBufferCapacity.Load()), nil }, true)
+}
+
+// readEvents reads the batch file's events, one per line. maxLineBytes gives the longest line it can read: a longer one
+// fails the whole read. measureData sets each event's MessageDataByteSize, which only the classic path uses.
+func (m *Manager) readEvents(fileName string, eventsCount int, maxLineBytes func(*os.File) (int, error), measureData bool) ([]*event, error) {
 	file, err := os.Open(fileName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file %s: %w", fileName, err)
@@ -384,12 +402,16 @@ func (m *Manager) eventsFromFile(fileName string, eventsCount int) ([]*event, er
 	defer func() {
 		_ = file.Close()
 	}()
+	maxLine, err := maxLineBytes(file)
+	if err != nil {
+		return nil, fmt.Errorf("sizing lines of file %s: %w", fileName, err)
+	}
 
 	events := make([]*event, 0, eventsCount)
 
 	formattedTS := m.Now().Format(misc.RFC3339Milli)
 	scanner := bufio.NewScanner(file)
-	scanner.Buffer(nil, int(m.config.maxBufferCapacity.Load()))
+	scanner.Buffer(nil, maxLine)
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -400,9 +422,11 @@ func (m *Manager) eventsFromFile(fileName string, eventsCount int) ([]*event, er
 		}
 		isUUIDTimestampSet := e.setUUIDTimestamp(formattedTS)
 
-		e.MessageDataByteSize = int64(len(gjson.GetBytes(line, "message.data").Raw))
-		if isUUIDTimestampSet {
-			e.MessageDataByteSize += int64(len(formattedTS))
+		if measureData {
+			e.MessageDataByteSize = int64(len(gjson.GetBytes(line, "message.data").Raw))
+			if isUUIDTimestampSet {
+				e.MessageDataByteSize += int64(len(formattedTS))
+			}
 		}
 
 		events = append(events, &e)
