@@ -106,7 +106,7 @@ func (m *ManagerV2) laneChannel(ctx context.Context, session warehouseSession, d
 		ch, err = m.openChannel(ctx, ref)
 	}
 	if err != nil {
-		if isChannelOpenRefused(err) {
+		if isAccessRefused(err) {
 			return nil, fmt.Errorf("%w: %w", errAbort, err)
 		}
 		return nil, err

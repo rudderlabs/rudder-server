@@ -368,6 +368,7 @@ func TestClientAuthentication(t *testing.T) {
 		require.Equal(t, 1, f.hostnameCalls)
 	})
 
+	authenticate := func(c *Client) error { return c.Authenticate(ctx) }
 	token := func(c *Client) error {
 		_, err := c.tokens.Token(ctx, "ingest.example")
 		return err
@@ -379,6 +380,10 @@ func TestClientAuthentication(t *testing.T) {
 		wantStatus                  int // of the error; 0 for none
 		hostnameCalls, exchanges    int
 	}{
+		{name: "Authenticate discovers the host and exchanges a token, both kept for the calls that follow", hostnameCalls: 1, exchanges: 1, call: func(c *Client) error {
+			return errors.Join(authenticate(c), status(c))
+		}},
+		{name: "a refused discovery is an API error with its status", hostnameStatus: []int{http.StatusUnauthorized}, call: authenticate, wantStatus: http.StatusUnauthorized, hostnameCalls: 1},
 		{name: "a 503 on discovery is retried, as the token exchange is", hostnameStatus: []int{http.StatusServiceUnavailable}, call: status, hostnameCalls: 2, exchanges: 1},
 		{name: "a 401 on discovery isn't", hostnameStatus: []int{http.StatusUnauthorized}, call: status, wantStatus: http.StatusUnauthorized, hostnameCalls: 1},
 		{name: "a 503 on the token exchange is retried", tokenStatus: []int{http.StatusServiceUnavailable}, call: token, exchanges: 2},

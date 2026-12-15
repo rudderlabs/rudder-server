@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -59,6 +60,7 @@ type fakeHP struct {
 	statusCalls          []statusCall
 	dropped              int              // appends made with a stale token
 	order                []string         // pipes of the accepted appends, in order
+	authErr              error            // of Authenticate, which the pre-flight calls first
 	appendGate, openGate *concurrencyGate // if set, gate the appends and the opens
 }
 
@@ -99,6 +101,8 @@ func (f *fakeHP) status(ref restapi.ChannelRef, ch *fakeHPChannel) restapi.Chann
 		LastErrorMessage:          lo.EmptyableToPtr(ch.lastErrorMessage),
 	}
 }
+
+func (f *fakeHP) Authenticate(context.Context) error { return f.authErr }
 
 func (f *fakeHP) OpenChannel(_ context.Context, ref restapi.ChannelRef) (*restapi.OpenChannelResponse, error) {
 	if f.openGate != nil {
@@ -2433,7 +2437,7 @@ func TestIsChannelOpenRefused(t *testing.T) {
 		{name: "a 503", err: apiErr(http.StatusServiceUnavailable, "")},
 		{name: "a network error", err: errors.New("connection reset")},
 	} {
-		t.Run(tc.name, func(t *testing.T) { require.Equal(t, tc.refused, isChannelOpenRefused(tc.err)) })
+		t.Run(tc.name, func(t *testing.T) { require.Equal(t, tc.refused, isAccessRefused(tc.err)) })
 	}
 }
 
@@ -3135,4 +3139,81 @@ func TestManagerV2_createTable(t *testing.T) {
 		require.ErrorIs(t, err, errAbort)
 		require.Zero(t, w.schemasCreated)
 	})
+}
+
+func TestManagerV2Preflight(t *testing.T) {
+	ctx := context.Background()
+	dnsErr := fmt.Errorf("sending hostname request: %w", &net.DNSError{Err: "no such host", Name: "xy12345.snowflakecomputing.com", IsNotFound: true})
+
+	for _, tc := range []struct {
+		name    string
+		table   string
+		authErr error
+		openErr error
+		check   PreflightCheck // empty: passes
+	}{
+		{name: "the channel opens: every check passes", table: "tracks"},
+		{name: "the discards table by default"},
+		{name: "a refused key or role while getting the token is auth", authErr: fmt.Errorf("getting token: %w", &restapi.APIError{StatusCode: http.StatusBadRequest, RequestID: "req-1"}), check: PreflightAuth},
+		{name: "a refused JWT while discovering the host is auth", authErr: fmt.Errorf("discovering ingest host: %w", &restapi.APIError{StatusCode: http.StatusUnauthorized}), check: PreflightAuth},
+		{name: "a 403 while getting the token is auth, not grants", authErr: fmt.Errorf("getting token: %w", &restapi.APIError{StatusCode: http.StatusForbidden}), check: PreflightAuth},
+		{name: "an unresolvable account is network", authErr: dnsErr, check: PreflightNetwork},
+		{name: "a dial error is network", openErr: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, check: PreflightNetwork},
+		{name: "a timeout is network", openErr: fmt.Errorf("sending request: %w", context.DeadlineExceeded), check: PreflightNetwork},
+		{name: "a server error left after retries is network", openErr: &restapi.APIError{StatusCode: http.StatusServiceUnavailable}, check: PreflightNetwork},
+		{name: "a 401 on the channel is auth", openErr: &restapi.APIError{StatusCode: http.StatusUnauthorized}, check: PreflightAuth},
+		{name: "a 403 on the channel is grants", openErr: &restapi.APIError{StatusCode: http.StatusForbidden, Code: "ERR_ROLE_NOT_AUTHORIZED", RequestID: "req-2", Message: "role LOADER has no INSERT on SECRET_VALUE"}, check: PreflightGrants},
+		{name: "a missing table is table", openErr: &restapi.APIError{StatusCode: http.StatusNotFound, Code: restapi.CodeTableDoesNotExist}, check: PreflightTable},
+		{name: "a missing pipe is table", openErr: &restapi.APIError{StatusCode: http.StatusNotFound, Code: restapi.CodePipeDoesNotExist}, check: PreflightTable},
+		{name: "a missing schema is table", openErr: &restapi.APIError{StatusCode: http.StatusNotFound, Code: restapi.CodeSchemaDoesNotExist}, check: PreflightTable},
+		{name: "any other refusal is other", openErr: &restapi.APIError{StatusCode: http.StatusBadRequest, Code: "ERR_INVALID_REQUEST"}, check: PreflightOther},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHPTest(t, nil)
+			h.api.authErr = tc.authErr
+			h.api.openErr = func(restapi.ChannelRef) error { return tc.openErr }
+			err := h.m.Preflight(ctx, tc.table)
+			if tc.check == "" {
+				require.NoError(t, err)
+			} else {
+				requirePreflightError(t, err, tc.check)
+				require.ErrorContains(t, err, "pre-flight failed on "+string(tc.check))
+				require.NotContains(t, err.Error(), "SECRET_VALUE", "identifiers only")
+			}
+			if tc.authErr != nil {
+				require.Empty(t, h.api.opened, "no channel is opened once authentication failed")
+				return
+			}
+			table := lo.Ternary(tc.table == "", discardsTable(), "TRACKS")
+			require.Equal(t, []restapi.ChannelRef{{PipeRef: restapi.DefaultPipe("DB", "RUDDER", table), Channel: "dest-1-preflight"}}, h.api.opened)
+			require.Zero(t, h.api.appends, "no rows are sent")
+			require.Empty(t, h.m.state.channels, "the manager's channels are left alone")
+		})
+	}
+
+	t.Run("the pre-flight channel never resets a production channel", func(t *testing.T) {
+		h := newHPTest(t, nil)
+		b := h.send(track(1))
+		requireUpload(t, b.out, b.jobIDs, nil, nil)
+		opens := len(h.api.opened)
+
+		require.NoError(t, h.m.Preflight(ctx, "tracks"))
+		require.Len(t, h.api.opened, opens+1)
+		require.Len(t, h.api.lane("TRACKS", 0).pending, 1, "the production channel's appended rows are kept")
+		require.Contains(t, h.m.state.channels, firstLane("TRACKS"))
+	})
+
+	t.Run("a key that can't be parsed is auth", func(t *testing.T) {
+		m := newTestManagerV2(t, nil, newFakeWarehouse(), stats.NOP, nil) // the real client: the fake key isn't PEM
+		err := m.Preflight(ctx, "tracks")
+		requirePreflightError(t, err, PreflightAuth)
+		require.NotContains(t, err.Error(), "unused by the fake")
+	})
+}
+
+func requirePreflightError(t *testing.T, err error, check PreflightCheck) {
+	t.Helper()
+	pfErr, ok := errors.AsType[*PreflightError](err)
+	require.True(t, ok, "%v", err)
+	require.Equal(t, check, pfErr.Check, "%v", err)
 }
