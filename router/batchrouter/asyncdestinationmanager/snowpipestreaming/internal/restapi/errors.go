@@ -70,3 +70,9 @@ func (e *APIError) retryable() bool {
 	}
 	return false
 }
+
+// Snowflake failing rather than refusing.
+func IsRetryable(err error) bool {
+	apiErr, ok := errors.AsType[*APIError](err)
+	return ok && apiErr.retryable()
+}

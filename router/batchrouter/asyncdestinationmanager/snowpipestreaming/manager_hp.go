@@ -34,6 +34,7 @@ type hpAPI interface {
 	OpenChannel(ctx context.Context, ref restapi.ChannelRef) (*restapi.OpenChannelResponse, error)
 	AppendRows(ctx context.Context, ref restapi.ChannelRef, req restapi.AppendRowsRequest) (*restapi.AppendRowsResponse, error)
 	BulkChannelStatus(ctx context.Context, pipe restapi.PipeRef, channelNames []string) (map[string]restapi.ChannelStatus, error)
+	Authenticate(ctx context.Context) error
 }
 
 type hpCredentials struct {
@@ -194,18 +195,22 @@ func (m *ManagerV2) Transform(job *jobsdb.JobT) (string, error) {
 // it comes from the credentials, and a config change builds a new manager.
 func (m *ManagerV2) ensureAPI(destConf *destConfig) error {
 	if m.api == nil && m.apiErr == nil {
-		m.api, m.apiErr = m.newAPI(hpCredentials{
-			account:    destConf.Account,
-			user:       destConf.User,
-			role:       destConf.Role,
-			privateKey: destConf.PrivateKey,
-			passphrase: destConf.PrivateKeyPassphrase,
-		})
+		m.api, m.apiErr = m.newAPI(credentialsOf(destConf))
 	}
 	if m.apiErr != nil {
 		return fmt.Errorf("creating snowflake client: %w", m.apiErr)
 	}
 	return nil
+}
+
+func credentialsOf(destConf *destConfig) hpCredentials {
+	return hpCredentials{
+		account:    destConf.Account,
+		user:       destConf.User,
+		role:       destConf.Role,
+		privateKey: destConf.PrivateKey,
+		passphrase: destConf.PrivateKeyPassphrase,
+	}
 }
 
 // As on the classic path, refused credentials or role abort the jobs.
