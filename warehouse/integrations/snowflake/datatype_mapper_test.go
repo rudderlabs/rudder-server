@@ -17,6 +17,10 @@ func TestCalculateDataType(t *testing.T) {
 		{"VARCHAR", sql.NullInt64{}, "string", true},
 		{"INT", sql.NullInt64{}, "int", true},
 		{"INT", sql.NullInt64{Int64: 2, Valid: true}, "float", true},
+		{"FIXED", sql.NullInt64{}, "int", true},
+		{"FIXED", sql.NullInt64{Int64: 2, Valid: true}, "float", true},
+		{"OBJECT", sql.NullInt64{}, "json", true},
+		{"ARRAY", sql.NullInt64{}, "json", true},
 		{"UNKNOWN", sql.NullInt64{}, "", false},
 	}
 

@@ -1,0 +1,169 @@
+package snowpipestreaming
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/samber/lo"
+
+	"github.com/rudderlabs/rudder-go-kit/jsonrs"
+	"github.com/rudderlabs/rudder-go-kit/logger"
+	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
+
+	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/restapi"
+)
+
+// rowChunker cuts rows into append requests.
+type rowChunker interface {
+	Add(row []byte)
+	Flush()
+}
+
+func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sentRows {
+	results := make([]sentRows, len(sends))
+	for i, send := range sends {
+		res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, send.info.events, send.log)
+		send.log.Debugn("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
+		results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
+	}
+	return results
+}
+
+// After a failed append the rest is still chunked, so rows to abort are aborted rather than retried.
+func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string, events []*event, log logger.Logger) (res tableResult, reopened *hpChannel) {
+	var (
+		jobIDs                   = make([]int64, 0, len(events)) // by row number
+		sent                     []restapi.Chunk                 // without their bodies
+		appendErr                error
+		oversized, unmarshalable []int64
+		marshalErr               error
+	)
+	onChunk := func(chunk restapi.Chunk) {
+		if appendErr != nil {
+			res.failedJobs = append(res.failedJobs, chunkRows(chunk, jobIDs)...)
+			return
+		}
+		err := m.appendChunk(ctx, ch, chunk, jobIDs[chunk.FirstRow], jobIDs[chunk.LastRow])
+		sent = append(sent, restapi.Chunk{FirstRow: chunk.FirstRow, LastRow: chunk.LastRow})
+		if err == nil {
+			res.importingJobs = append(res.importingJobs, chunkRows(chunk, jobIDs)...)
+			return
+		}
+		log.Warnn("Failed to append rows, reopening the channel", logger.NewIntField("chunk", int64(len(sent)-1)), obskit.Error(err))
+		appendErr = err
+		res.importingJobs, res.failedJobs, reopened = m.settleFailedAppend(ctx, ch, table, sent, len(sent)-1, jobIDs, log)
+		res.failedReason = err.Error()
+	}
+	stream, err := m.newStream(onChunk, func(row int) { oversized = append(oversized, jobIDs[row]) })
+	if err != nil {
+		res.failedJobs = jobIDsOf(events)
+		res.failedReason = fmt.Sprintf("chunking rows: %v", err)
+		return res, nil
+	}
+	for _, e := range events {
+		// The job ID goes first: adding a row too large to wait for others sends it right away.
+		jobIDs = append(jobIDs, e.Metadata.JobID)
+		row, err := jsonrs.Marshal(e.Message.Data)
+		if err != nil {
+			jobIDs = jobIDs[:len(jobIDs)-1]
+			unmarshalable, marshalErr = append(unmarshalable, e.Metadata.JobID), err
+			continue
+		}
+		stream.Add(row)
+	}
+	stream.Flush()
+	if len(oversized) > 0 {
+		res.abort(oversized, "some events were aborted because they exceed the 4 MB request limit even when compressed")
+	}
+	if len(unmarshalable) > 0 {
+		res.abort(unmarshalable, fmt.Sprintf("marshalling event: %v", marshalErr))
+	}
+	if n := len(res.importingJobs); n > 0 {
+		res.imported = m.newImportInfo(ch, table, res.importingJobs[n-1], n)
+		res.imported.StartOffset = strconv.FormatInt(res.importingJobs[0], 10)
+	}
+	return res, reopened
+}
+
+func (m *ManagerV2) appendChunk(ctx context.Context, ch *hpChannel, chunk restapi.Chunk, start, end int64) (err error) {
+	defer m.stats.apiTimer("append_rows", &err)()
+	m.stats.requestBodySize.Observe(float64(len(chunk.Body)))
+	endOffset := strconv.FormatInt(end, 10)
+	res, err := m.api.AppendRows(ctx, ch.ref, restapi.AppendRowsRequest{
+		ContinuationToken: ch.continuationToken,
+		StartOffsetToken:  strconv.FormatInt(start, 10),
+		EndOffsetToken:    endOffset,
+		Body:              chunk.Body,
+		RawBytes:          chunk.RawBytes,
+	})
+	if err != nil {
+		return err
+	}
+	ch.continuationToken = res.NextContinuationToken
+	ch.appendedOffset = endOffset
+	return nil
+}
+
+func chunkRows(c restapi.Chunk, jobIDs []int64) []int64 {
+	return jobIDs[c.FirstRow : c.LastRow+1]
+}
+
+// The failed append may have landed: reopen, import chunks up to the committed offset, fail the rest.
+func (m *ManagerV2) settleFailedAppend(ctx context.Context, ch *hpChannel, table string, chunks []restapi.Chunk, failed int, jobIDs []int64, log logger.Logger) (importing, failedJobs []int64, reopened *hpChannel) {
+	// The table may have been dropped or replaced: read its columns again next time.
+	m.forgetTableSchema(ch.ref.Schema, table)
+	reopened, err := m.openChannel(ctx, ch.ref, ch)
+	if err != nil {
+		log.Warnn("Failed to reopen channel after a failed append, its rows are left for poll to settle", obskit.Error(err))
+		ch.isBroken = true
+		return chunkJobIDs(chunks[:failed+1], jobIDs), nil, nil
+	}
+
+	landed := -1
+	// Unchanged, none of the chunks landed. Each append commits whole, at its own offset, so match it exactly.
+	if committed := reopened.committedOffset; committed != ch.committedOffset {
+		for i := failed; i >= 0; i-- {
+			if strconv.FormatInt(jobIDs[chunks[i].LastRow], 10) == committed {
+				landed = i
+				break
+			}
+		}
+	}
+	return chunkJobIDs(chunks[:landed+1], jobIDs), chunkJobIDs(chunks[landed+1:], jobIDs), reopened
+}
+
+func chunkJobIDs(chunks []restapi.Chunk, jobIDs []int64) []int64 {
+	return lo.FlatMap(chunks, func(c restapi.Chunk, _ int) []int64 { return chunkRows(c, jobIDs) })
+}
+
+func newStreamChunker(level zstd.EncoderLevel, onChunk func(restapi.Chunk), onOversized func(int)) (rowChunker, error) {
+	s, err := restapi.NewStream(level, onChunk, onOversized)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (m *ManagerV2) newStream(onChunk func(restapi.Chunk), onOversized func(int)) (rowChunker, error) {
+	return m.newChunker(m.compressionLevel(), onChunk, onOversized)
+}
+
+// An unknown level name falls back to the default, like an unset one.
+func (m *ManagerV2) compressionLevel() zstd.EncoderLevel {
+	if ok, level := zstd.EncoderLevelFromString(m.config.compressionLevel.Load()); ok {
+		return level
+	}
+	return restapi.DefaultCompressionLevel
+}
+
+func (m *ManagerV2) newImportInfo(ch *hpChannel, table string, last int64, count int) *importInfo {
+	return &importInfo{
+		ChannelID: ch.ref.Channel,
+		Offset:    strconv.FormatInt(last, 10),
+		Table:     table,
+		Count:     count,
+		Version:   versionHP,
+	}
+}
