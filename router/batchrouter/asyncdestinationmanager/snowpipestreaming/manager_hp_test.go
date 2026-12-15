@@ -43,16 +43,18 @@ import (
 
 // A stale continuation token gets 200 but its rows are dropped, so tests catch a stale token however Snowflake answers it.
 type fakeHP struct {
-	mu         sync.Mutex
-	channels   map[string]*fakeHPChannel // by pipe + "/" + channel
-	opened     []restapi.ChannelRef      // every open, failed or not
-	openErr    func(ref restapi.ChannelRef) error
-	openStatus func(ref restapi.ChannelRef) string       // the channel status code an open answers with; SUCCESS if empty
-	appendErr  func(ref restapi.ChannelRef, n int) error // n counts appends, from 1
-	appends    int
-	statusErr  error
-	dropped    int      // appends made with a stale token
-	order      []string // pipes of the accepted appends, in order
+	mu          sync.Mutex
+	channels    map[string]*fakeHPChannel // by pipe + "/" + channel
+	opened      []restapi.ChannelRef      // every open, failed or not
+	openErr     func(ref restapi.ChannelRef) error
+	openStatus  func(ref restapi.ChannelRef) string       // the channel status code an open answers with; SUCCESS if empty
+	appendErr   func(ref restapi.ChannelRef, n int) error // n counts appends, from 1
+	appends     int
+	statusErr   error
+	onStatus    func(f *fakeHP, n int) // runs before each status read is answered, n counting reads from 1
+	statusReads int
+	dropped     int      // appends made with a stale token
+	order       []string // pipes of the accepted appends, in order
 }
 
 type fakeHPChannel struct {
@@ -141,6 +143,10 @@ func (f *fakeHP) BulkChannelStatus(_ context.Context, pipe restapi.PipeRef, name
 	defer f.mu.Unlock()
 	if f.statusErr != nil {
 		return nil, f.statusErr
+	}
+	f.statusReads++
+	if f.onStatus != nil {
+		f.onStatus(f, f.statusReads)
 	}
 	out := map[string]restapi.ChannelStatus{}
 	for _, name := range names {
@@ -370,6 +376,9 @@ func newTestManagerV2(t testing.TB, api hpAPI, wh *fakeWarehouse, statsFactory s
 		conf = config.New()
 	}
 	conf.Set("INSTANCE_ID", "rudder-0")
+	if !conf.IsSet("SnowpipeStreaming.HP.pendingCommitWait") {
+		conf.Set("SnowpipeStreaming.HP.pendingCommitWait", "0s") // tests that wait for pending commits set it
+	}
 	base := New(conf, logger.NOP, statsFactory, testHPDestination)
 	defaults := []hpOpt{
 		withWarehouseSession(func(*destConfig) warehouseSession { return wh }),
@@ -1114,6 +1123,110 @@ func TestManagerV2Rejections(t *testing.T) {
 		res := h.poll(b)
 		require.True(t, res.HasFailed)
 		b.requireOutcome(t, h.m, res, nil, nil, b.jobIDs)
+	})
+}
+
+// A channel isn't reopened while rows it accepted may still commit: the reopen would discard them.
+func TestManagerV2AwaitsPendingCommits(t *testing.T) {
+	waiting := func(wait string) *config.Config {
+		return confWith(map[string]any{"SnowpipeStreaming.HP.pendingCommitWait": wait, "SnowpipeStreaming.HP.pendingCommitPollInterval": "10ms"})
+	}
+	commitAll := func(f *fakeHP, _ int) { f.commitAll() }
+
+	t.Run("after a failed append, the accepted chunks commit before the reopen", func(t *testing.T) {
+		for wait, importing := range map[string][]int64{"5s": {1}, "0s": nil} {
+			t.Run("wait "+wait, func(t *testing.T) {
+				h := newHPTest(t, waiting(wait), withOneRowPerChunk())
+				h.api.appendErr = failingAppend(2, &restapi.APIError{StatusCode: http.StatusServiceUnavailable})
+				h.api.onStatus = commitAll // Snowflake commits while the manager waits
+				b := h.send(track(1), track(2), track(3))
+				require.Equal(t, importing, b.out.ImportingJobIDs, "without the wait, the reopen discards the accepted chunk")
+				require.ElementsMatch(t, lo.Without(b.jobIDs, importing...), b.out.FailedJobIDs)
+			})
+		}
+	})
+
+	t.Run("after a restart, rows still committing aren't discarded by recovery", func(t *testing.T) {
+		for wait, failed := range map[string]bool{"5s": false, "0s": true} {
+			t.Run("wait "+wait, func(t *testing.T) {
+				h := newHPTest(t, waiting(wait))
+				b := h.send(track(1), track(2))
+				// The restarted process doesn't know it appended the rows: they commit while recovery waits.
+				h.api.onStatus = func(f *fakeHP, n int) {
+					if n >= 2 {
+						f.commitAll()
+					}
+				}
+				require.Equal(t, failed, poll(h.restart(), b.importID).HasFailed)
+				if !failed {
+					require.Len(t, h.api.committedTracks(), 2, "landed once")
+				}
+			})
+		}
+	})
+
+	t.Run("rows that commit with an error while recovery waits are aborted, unless the process restarted", func(t *testing.T) {
+		commitRejecting := func(f *fakeHP, n int) {
+			if n < 2 {
+				return // the poll's own read: nothing committed yet
+			}
+			for _, ch := range f.channels {
+				if len(ch.pending) > 0 {
+					f.commitN(ch, len(ch.pending))
+					ch.rowErrors++
+					ch.lastErrorOffset = *ch.offset
+				}
+			}
+		}
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("restart %t", restart), func(t *testing.T) {
+				h := newHPTest(t, waiting("5s"))
+				b := h.send(track(1), track(2))
+				if restart {
+					h.m = h.restart()
+				} else {
+					require.True(t, h.poll(b).InProgress)
+					h.advance(16 * time.Minute) // past the stuck threshold: the import fails, and recovery waits
+					h.api.statusReads = 0
+				}
+				h.api.onStatus = commitRejecting
+				res := h.poll(b)
+				if restart {
+					// Without the channel's count from before the restart, the rejection isn't told apart: the jobs succeed.
+					requireCommitted(t, res)
+					return
+				}
+				require.True(t, res.HasFailed)
+				b.requireOutcome(t, h.m, res, nil, nil, b.jobIDs) // the rejected row isn't reported as landed
+			})
+		}
+	})
+
+	t.Run("a poll interval of 0 doesn't spin on the channel's status", func(t *testing.T) {
+		h := newHPTest(t, confWith(map[string]any{"SnowpipeStreaming.HP.pendingCommitWait": "300ms", "SnowpipeStreaming.HP.pendingCommitPollInterval": "0s"}))
+		b := h.send(track(1))
+		require.True(t, poll(h.restart(), b.importID).HasFailed)
+		require.LessOrEqual(t, h.api.statusReads, 10, "one read for the poll, and a few while waiting")
+	})
+
+	t.Run("once recovery runs out of time, the imports left are still in progress", func(t *testing.T) {
+		conf := waiting("5s")
+		conf.Set("SnowpipeStreaming.HP.recoveryTimeout", "50ms")
+		h := newHPTest(t, conf)
+		b := h.send(track(1), tableEvent("PAGES", 2))
+
+		// Recovery waits on the first table until it runs out of time, reopens it, and leaves the other for the next poll.
+		h.m = h.restart()
+		start := time.Now()
+		res := h.poll(b)
+		require.Less(t, time.Since(start), 2*time.Second)
+		require.True(t, res.InProgress)
+		require.False(t, res.HasFailed)
+
+		h.api.onStatus = commitAll
+		res = h.poll(b)
+		require.True(t, res.HasFailed)
+		b.requireOutcome(t, h.m, res, []int64{2}, []int64{1}, nil) // job 1's channel was reopened by the first poll
 	})
 }
 

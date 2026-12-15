@@ -57,6 +57,9 @@ type ManagerV2 struct {
 	config struct {
 		schemaCacheTTL    config.ValueLoader[time.Duration]
 		compressionLevel  config.ValueLoader[string]
+		pendingCommitWait config.ValueLoader[time.Duration] // 0 disables
+		pendingCommitPoll config.ValueLoader[time.Duration]
+		recoveryTimeout   config.ValueLoader[time.Duration]
 		maxRetries        int
 		retryWaitMin      time.Duration
 		retryWaitMax      time.Duration
@@ -103,6 +106,13 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	// Bounds loss from columns dropped outside RudderStack; a schema read costs ~1 s per upload.
 	m.config.schemaCacheTTL = conf.GetReloadableDurationVar(60, time.Minute, "SnowpipeStreaming.HP.schemaCacheTTL")
 	m.config.compressionLevel = conf.GetReloadableStringVar(restapi.DefaultCompressionLevel.String(), "SnowpipeStreaming.HP.compressionLevel")
+	// A reopen discards uncommitted rows, so Snowflake asks to wait for pending commits first: 30 s as its HP SDK example
+	// (https://github.com/snowflakedb/snowpipe-streaming-sdk-examples/blob/356f25406d395737e6a6cb816919ae4467689253/java-example/src/main/java/com/snowflake/example/NamedChannelQuickstart.java#L89-L91),
+	// polled every second as the Java ingest SDK (https://github.com/snowflakedb/snowflake-ingest-java/blob/d7e9488cca707a9c6f75253fc314dfe2be39596b/src/main/java/net/snowflake/ingest/utils/Constants.java#L69-L70).
+	m.config.pendingCommitWait = conf.GetReloadableDurationVar(30, time.Second, "SnowpipeStreaming.HP.pendingCommitWait")
+	m.config.pendingCommitPoll = conf.GetReloadableDurationVar(1, time.Second, "SnowpipeStreaming.HP.pendingCommitPollInterval")
+	// Recovery holds the state lock: imports it has no time left to wait for stay in progress.
+	m.config.recoveryTimeout = conf.GetReloadableDurationVar(60, time.Second, "SnowpipeStreaming.HP.recoveryTimeout")
 	m.config.maxRetries = conf.GetIntVar(restapi.DefaultMaxRetries, 1, "SnowpipeStreaming.HP.retryMax")
 	m.config.retryWaitMin = conf.GetDurationVar(int64(restapi.DefaultMinRetryWait/time.Millisecond), time.Millisecond, "SnowpipeStreaming.HP.retryWaitMin")
 	m.config.retryWaitMax = conf.GetDurationVar(int64(restapi.DefaultMaxRetryWait/time.Second), time.Second, "SnowpipeStreaming.HP.retryWaitMax")
