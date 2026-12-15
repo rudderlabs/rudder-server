@@ -36,6 +36,8 @@ const (
 // Failed imports' channels are reopened at once so failed jobs can't also commit later.
 func (m *ManagerV2) Poll(ctx context.Context, pollInput common.AsyncPoll) common.PollStatusResponse {
 	ctx = context.WithoutCancel(ctx) // a reopen cut off by shutdown leaves the channel's state unknown
+	start := time.Now()
+	defer func() { m.stats.pollStep("total").Since(start) }()
 
 	var infos []*importInfo
 	if err := jsonrs.Unmarshal([]byte(pollInput.ImportId), &infos); err != nil {
@@ -62,6 +64,7 @@ func (m *ManagerV2) Poll(ctx context.Context, pollInput common.AsyncPoll) common
 	pending := lo.Reject(infos, func(info *importInfo, _ int) bool {
 		return lo.HasKey(m.state.polled, importKey(info))
 	})
+	m.stats.pollImports.Observe(float64(len(pending)))
 	inProgress := m.checkImports(ctx, &destConf, pending)
 	if len(inProgress) > 0 {
 		m.stats.pollingInProgress.Increment()
@@ -92,10 +95,14 @@ func (m *ManagerV2) resetPolling() {
 }
 
 func (m *ManagerV2) checkImports(ctx context.Context, destConf *destConfig, infos []*importInfo) []*importInfo {
+	steps := newStepTimer(m.stats.pollStep)
 	statuses := m.fetchStatuses(ctx, destConf, infos)
-	return lo.Filter(infos, func(info *importInfo, _ int) bool {
+	steps.done("fetch_statuses")
+	inProgress := lo.Filter(infos, func(info *importInfo, _ int) bool {
 		return m.resolve(destConf, info, statuses[info]) == importInProgress
 	})
+	steps.done("resolve")
+	return inProgress
 }
 
 // One call per pipe, pollConcurrency pipes at a time.
@@ -183,6 +190,9 @@ func (m *ManagerV2) resolve(destConf *destConfig, info *importInfo, res statusRe
 		} else if m.abortIfRejected(log, rej, info) {
 			return importFailed
 		}
+		if ch != nil && ch.appendedOffset == info.Offset && !ch.appendedAt.IsZero() {
+			m.stats.commitLatency.Since(ch.appendedAt)
+		}
 		m.state.polled[importKey(info)] = info
 	case importFailed:
 		branch := "lost"
@@ -244,7 +254,10 @@ func (m *ManagerV2) markFailed(info *importInfo, failedRange *failedJobIds, reas
 func (m *ManagerV2) settle(ctx context.Context, destConf *destConfig, infos []*importInfo) common.PollStatusResponse {
 	results := lo.Map(infos, func(info *importInfo, _ int) *importInfo { return m.state.polled[importKey(info)] })
 	isFailed := func(info *importInfo, _ int) bool { return info.Failed }
-	if deferred := m.recoverFailedImports(ctx, destConf, lo.Filter(results, isFailed)); len(deferred) > 0 {
+	recoverStart := time.Now()
+	deferred := m.recoverFailedImports(ctx, destConf, lo.Filter(results, isFailed))
+	m.stats.pollStep("recover_failed").Since(recoverStart)
+	if len(deferred) > 0 {
 		// Settled by the next poll; the other imports' outcomes are kept until then.
 		for _, info := range deferred {
 			m.requeue(info)
