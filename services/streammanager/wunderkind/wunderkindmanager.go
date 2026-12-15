@@ -42,6 +42,8 @@ func NewProducer(conf *config.Config, destination *backendconfig.DestinationT, o
 		IAMRoleARN:    iamRoleArn,
 		ExternalID:    externalID,
 		RoleBasedAuth: true,
+		// The same as the other stream producers, see awsutils.NewSessionConfigForDestination.
+		FreshCredentials: true,
 	}
 	sessionConfig.MaxIdleConnsPerHost = config.GetIntVar(64, 1, "Router.WUNDERKIND.httpMaxIdleConnsPerHost", "Router.WUNDERKIND.noOfWorkers", "Router.noOfWorkers")
 	awsConfig, err := awsutil.CreateAWSConfig(context.Background(), sessionConfig)
