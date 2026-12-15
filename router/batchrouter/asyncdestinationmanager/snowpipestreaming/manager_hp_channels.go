@@ -1,0 +1,149 @@
+package snowpipestreaming
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strconv"
+
+	"github.com/samber/lo"
+
+	"github.com/rudderlabs/rudder-go-kit/logger"
+	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
+
+	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/restapi"
+	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
+)
+
+// At most one append in flight per channel.
+type hpChannel struct {
+	ref restapi.ChannelRef
+	// continuationToken is replaced after every call: Snowflake rejects a stale one, which reopens the channel.
+	continuationToken string
+	// appendedOffset is empty after an open, which discards uncommitted rows.
+	appendedOffset    string
+	committedOffset   string
+	rowsErrorBaseline int64
+	// Counted since the last upload: errors can show up after the import commits.
+	rejectedRows       int64
+	lastRejectedOffset string
+	isBroken           bool
+}
+
+func (ch *hpChannel) writesTo(database, schema string) bool {
+	return ch.ref.Database == database && ch.ref.Schema == schema
+}
+
+// New columns don't need a reopen, unlike the classic path, as TestManagerV2Integration's new column subtest shows.
+func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, destConf *destConfig, table string, eventSchema whutils.ModelTableSchema, existing *hpChannel) (*hpChannel, error) {
+	if existing != nil && !existing.isBroken && existing.writesTo(destConf.Database, destConf.Namespace) {
+		return existing, nil
+	}
+	ref := restapi.ChannelRef{PipeRef: restapi.DefaultPipe(destConf.Database, destConf.Namespace, table), Channel: m.channelName}
+	ch, err := m.openChannel(ctx, ref)
+	if isTableGone(err) {
+		// The table was dropped after its schema was cached: recreate it and try once more.
+		m.logger.Infon("Table missing on channel open, recreating it", logger.NewStringField("table", table), obskit.Error(err))
+		m.forgetTableSchema(destConf.Namespace, table)
+		if _, err := m.ensureSchema(ctx, session, destConf.Namespace, table, eventSchema); err != nil {
+			return nil, err
+		}
+		ch, err = m.openChannel(ctx, ref)
+	}
+	if err != nil {
+		if isAuthError(err) {
+			return nil, fmt.Errorf("%w: %w", errAbort, err)
+		}
+		return nil, err
+	}
+	return ch, nil
+}
+
+func (m *ManagerV2) recordChannel(table, name string, ch *hpChannel, err error) {
+	key := channelKey{table: table, channel: name}
+	if err != nil || ch == nil {
+		delete(m.state.channels, key)
+		return
+	}
+	m.state.channels[key] = ch
+}
+
+func (m *ManagerV2) openChannel(ctx context.Context, ref restapi.ChannelRef) (*hpChannel, error) {
+	defer m.stats.apiTimer("open_channel")()
+	res, err := m.api.OpenChannel(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if !res.ChannelStatus.Healthy() {
+		return nil, &channelStatusError{channel: ref.Channel, code: res.ChannelStatus.ChannelStatusCode}
+	}
+	m.logger.Infon("Opened channel",
+		logger.NewStringField("pipe", ref.Pipe),
+		logger.NewStringField("channel", ref.Channel),
+		logger.NewStringField("committedOffset", res.ChannelStatus.CommittedOffset()),
+	)
+	return &hpChannel{
+		ref:               ref,
+		continuationToken: res.NextContinuationToken,
+		committedOffset:   res.ChannelStatus.CommittedOffset(),
+		rowsErrorBaseline: res.ChannelStatus.RowsErrorCount,
+	}, nil
+}
+
+type channelStatusError struct {
+	channel, code string
+}
+
+func (e *channelStatusError) Error() string {
+	return fmt.Sprintf("channel %s opened with status %s", e.channel, e.code)
+}
+
+func (m *ManagerV2) appendChunk(ctx context.Context, ch *hpChannel, chunk restapi.Chunk, start, end int64) error {
+	defer m.stats.apiTimer("append_rows")()
+	m.stats.requestBodySize.Observe(float64(len(chunk.Body)))
+	endOffset := strconv.FormatInt(end, 10)
+	res, err := m.api.AppendRows(ctx, ch.ref, restapi.AppendRowsRequest{
+		ContinuationToken: ch.continuationToken,
+		StartOffsetToken:  strconv.FormatInt(start, 10),
+		EndOffsetToken:    endOffset,
+		Body:              chunk.Body,
+		RawBytes:          chunk.RawBytes,
+	})
+	if err != nil {
+		return err
+	}
+	ch.continuationToken = res.NextContinuationToken
+	ch.appendedOffset = endOffset
+	return nil
+}
+
+func lastOffset(ch *hpChannel) int64 {
+	last := int64(math.MinInt64)
+	for _, o := range []string{ch.appendedOffset, ch.committedOffset} {
+		if v, err := strconv.ParseInt(o, 10, 64); err == nil && v > last {
+			last = v
+		}
+	}
+	return last
+}
+
+func (m *ManagerV2) channelStatuses(ctx context.Context, pipe restapi.PipeRef, channels []string) (map[string]restapi.ChannelStatus, error) {
+	defer m.stats.apiTimer("bulk_channel_status")()
+	statuses, err := m.api.BulkChannelStatus(ctx, pipe, channels)
+	if isTableGone(err) {
+		// Uncommitted rows of a dropped table are gone; we observed Snowflake still accepting appends briefly after a drop.
+		return map[string]restapi.ChannelStatus{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return statuses, nil
+}
+
+func (m *ManagerV2) channelFor(info *importInfo) *hpChannel {
+	ch, ok := m.state.channels[importKey(info)]
+	if !ok || ch.ref.Channel != info.ChannelID || !ch.writesTo(lo.CoalesceOrEmpty(info.Database, ch.ref.Database), info.Schema) {
+		return nil
+	}
+	return ch
+}

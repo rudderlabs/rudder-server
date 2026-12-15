@@ -68,3 +68,16 @@ func DropSchema(t testing.TB, db *sql.DB, namespace string) {
 		time.Second,
 	)
 }
+
+// SkipWithoutCredentials skips the test unless every key is set, and fails it instead when integration tests are forced.
+func SkipWithoutCredentials(t testing.TB, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		if _, exists := os.LookupEnv(key); !exists {
+			if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
+				t.Fatalf("%s environment variable not set", key)
+			}
+			t.Skipf("Skipping %s as %s is not set", t.Name(), key)
+		}
+	}
+}
