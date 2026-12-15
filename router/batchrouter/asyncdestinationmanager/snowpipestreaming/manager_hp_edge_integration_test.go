@@ -233,6 +233,27 @@ func TestManagerV2IntegrationEdgeCases(t *testing.T) {
 		requireOnce(t, 9000, 301, 302, 303)
 	})
 
+	t.Run("job IDs below the channel's committed offset, resolved after a restart from the import's chunk ends", func(t *testing.T) {
+		conf := newConf("hp-edge-b2") // its own channel
+		m := newManager(conf, live.destination, nil, withMaxChunkRawBytes(1))
+		sendAll(t, m, event(9500)) // the channel commits offset 9500
+
+		file, jobIDs := writeBatch(t, event(601), event(602), event(603)) // as if they became visible late
+		out := m.Upload(ctx, live.asyncDest(file, jobIDs))
+		require.Equal(t, jobIDs, out.ImportingJobIDs, out.FailedReason)
+		importID, imports := importIDOf(t, out)
+		require.Len(t, imports, 1)
+		require.Equal(t, []int64{601, 602, 603}, imports[0].ChunkEnds, "one append per row, each ending below 9500")
+
+		// A restart: a fresh state, so nothing records what was appended. Polled at once, the rows may not have
+		// committed yet: then Poll waits for the pending commits before reopening the channel, and the reopen
+		// finds 603, one of the import's chunk ends.
+		restarted := newManager(conf, live.destination, nil)
+		res := live.pollUntilDone(restarted, importID, true)
+		require.False(t, res.HasFailed, res.Error)
+		requireOnce(t, 9500, 601, 602, 603)
+	})
+
 	t.Run("two pods write the same table at once, adding the same new column", func(t *testing.T) {
 		withColumn := func(e testEvent) testEvent {
 			e.columns["PLAN"] = "string"
