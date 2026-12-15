@@ -132,3 +132,7 @@ func (m *ManagerV2) channelStatuses(ctx context.Context, pipe restapi.PipeRef, c
 func (m *ManagerV2) channelFor(info *importInfo) *hpChannel {
 	return m.state.channels[importKey(info)]
 }
+
+func (ch *hpChannel) rejection() rejection {
+	return rejection{rows: ch.rejectedRows, lastOffset: ch.lastRejectedOffset}
+}
