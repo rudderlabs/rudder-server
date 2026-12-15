@@ -640,17 +640,27 @@ func JoinWithFormatting(keys []string, format func(idx int, str string) string, 
 	return strings.Join(output, separator)
 }
 
+// CreateAWSSessionConfig returns the config that GetTemporaryS3Cred gets its credentials with.
+//
+// It always sets FreshCredentials. The credentials leave the process: a warehouse uses them for the whole load.
+// Credentials that go-kit shares between configs can be close to their expiry.
 func CreateAWSSessionConfig(destination *backendconfig.DestinationT, serviceName string) (*awsutil.SessionConfig, error) {
 	if misc.IsConfiguredToUseRudderObjectStorage(destination.Config) {
 		// rudder-warehouse-storage: authenticate via the AWS SDK default
 		// credential chain (pod identity / IRSA). No static credentials.
 		return &awsutil.SessionConfig{
-			Service: serviceName,
-			Region:  misc.GetRegionHint(),
+			Service:          serviceName,
+			Region:           misc.GetRegionHint(),
+			FreshCredentials: true,
 		}, nil
 	}
 	if misc.HasAWSRoleARNInConfig(destination.Config) || misc.HasAWSKeysInConfig(destination.Config) {
-		return awsutils.NewSimpleSessionConfigForDestination(destination, serviceName)
+		sessionConfig, err := awsutils.NewSimpleSessionConfigForDestination(destination, serviceName)
+		if err != nil {
+			return nil, err
+		}
+		sessionConfig.FreshCredentials = true
+		return sessionConfig, nil
 	}
 	// Non-rudder-storage destination without an IAM role ARN or access keys: fall
 	// back to the shared RudderStack S3 copy-user credentials. Customers grant
@@ -658,10 +668,11 @@ func CreateAWSSessionConfig(destination *backendconfig.DestinationT, serviceName
 	// they don't supply their own credentials.
 	accessKeyID, accessKey := misc.GetRudderObjectStorageAccessKeys()
 	return &awsutil.SessionConfig{
-		AccessKeyID: accessKeyID,
-		AccessKey:   accessKey,
-		Service:     serviceName,
-		Region:      misc.GetRegionHint(),
+		AccessKeyID:      accessKeyID,
+		AccessKey:        accessKey,
+		Service:          serviceName,
+		Region:           misc.GetRegionHint(),
+		FreshCredentials: true,
 	}, nil
 }
 
@@ -688,9 +699,6 @@ func GetTemporaryS3Cred(destination *backendconfig.DestinationT) (string, string
 		sessionConfig.Region = region
 	}
 
-	// These credentials leave the process: a warehouse uses them for the whole load. Credentials that go-kit
-	// shares between configs can be close to their expiry, so get new ones.
-	sessionConfig.FreshCredentials = true
 	awsConfig, err := awsutil.CreateAWSConfig(context.Background(), sessionConfig)
 	if err != nil {
 		return "", "", "", err

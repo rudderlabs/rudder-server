@@ -1105,8 +1105,9 @@ func TestCreateAWSSessionConfig(t *testing.T) {
 			},
 			service: "s3",
 			expectedConfig: &awsutil.SessionConfig{
-				Service: "s3",
-				Region:  "us-east-1",
+				FreshCredentials: true,
+				Service:          "s3",
+				Region:           "us-east-1",
 			},
 		},
 		{
@@ -1119,9 +1120,10 @@ func TestCreateAWSSessionConfig(t *testing.T) {
 			},
 			service: "glue",
 			expectedConfig: &awsutil.SessionConfig{
-				AccessKeyID: someAccessKeyID,
-				AccessKey:   someAccessKey,
-				Service:     "glue",
+				FreshCredentials: true,
+				AccessKeyID:      someAccessKeyID,
+				AccessKey:        someAccessKey,
+				Service:          "glue",
 			},
 		},
 		{
@@ -1134,10 +1136,11 @@ func TestCreateAWSSessionConfig(t *testing.T) {
 			},
 			service: "redshift",
 			expectedConfig: &awsutil.SessionConfig{
-				RoleBasedAuth: true,
-				IAMRoleARN:    someIAMRoleARN,
-				ExternalID:    someWorkspaceID,
-				Service:       "redshift",
+				FreshCredentials: true,
+				RoleBasedAuth:    true,
+				IAMRoleARN:       someIAMRoleARN,
+				ExternalID:       someWorkspaceID,
+				Service:          "redshift",
 			},
 		},
 		{
@@ -1148,10 +1151,11 @@ func TestCreateAWSSessionConfig(t *testing.T) {
 			},
 			service: "redshift",
 			expectedConfig: &awsutil.SessionConfig{
-				AccessKeyID: rudderAccessKeyID,
-				AccessKey:   rudderAccessKey,
-				Service:     "redshift",
-				Region:      "us-east-1",
+				FreshCredentials: true,
+				AccessKeyID:      rudderAccessKeyID,
+				AccessKey:        rudderAccessKey,
+				Service:          "redshift",
+				Region:           "us-east-1",
 			},
 		},
 	}
