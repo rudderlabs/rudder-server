@@ -3,6 +3,8 @@ package wunderkind
 import (
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -48,6 +50,24 @@ func TestNewProducer(t *testing.T) {
 		producer, err := NewProducer(conf, nil, common.Opts{})
 		require.Nil(t, producer)
 		require.Contains(t, err.Error(), "externalID is required for IAM role")
+	})
+
+	t.Run("does not share credentials with other configs", func(t *testing.T) {
+		tokenFile := filepath.Join(t.TempDir(), "token")
+		require.NoError(t, os.WriteFile(tokenFile, []byte("token"), 0o600))
+		t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", tokenFile)
+		t.Setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/pod")
+
+		conf := config.New()
+		conf.Set("WUNDERKIND_REGION", "us-east-1")
+		conf.Set("WUNDERKIND_IAM_ROLE_ARN", sampleIAMRoleARN)
+		conf.Set("WUNDERKIND_EXTERNAL_ID", sampleExternalID)
+		credentials := func() aws.CredentialsProvider {
+			producer, err := NewProducer(conf, nil, common.Opts{})
+			require.NoError(t, err)
+			return producer.(*Producer).client.(*lambda.Client).Options().Credentials
+		}
+		require.NotSame(t, credentials(), credentials())
 	})
 }
 
