@@ -67,8 +67,12 @@ type fakeHP struct {
 	appendErr func(ref restapi.ChannelRef, n int) error // n counts appends, from 1
 	appends   int
 	statusErr error
-	dropped   int      // appends made with a stale token
-	order     []string // pipes of the accepted appends, in order
+	// onStatus runs on every status read, before it is answered, with the number of reads so far (from 1), e.g. to
+	// commit pending appends while the manager waits for them.
+	onStatus    func(f *fakeHP, n int)
+	statusReads int
+	dropped     int      // appends made with a stale token
+	order       []string // pipes of the accepted appends, in order
 }
 
 type fakeHPChannel struct {
@@ -166,6 +170,10 @@ func (f *fakeHP) BulkChannelStatus(_ context.Context, pipe restapi.PipeRef, name
 	defer f.mu.Unlock()
 	if f.statusErr != nil {
 		return nil, f.statusErr
+	}
+	f.statusReads++
+	if f.onStatus != nil {
+		f.onStatus(f, f.statusReads)
 	}
 	out := map[string]restapi.ChannelStatus{}
 	for _, name := range names {
@@ -400,6 +408,9 @@ func newTestManagerV2(t testing.TB, api hpAPI, wh *fakeWarehouse, statsFactory s
 		conf = config.New()
 	}
 	conf.Set("INSTANCE_ID", "rudder-0")
+	if !conf.IsSet("SnowpipeStreaming.HP.pendingCommitWait") {
+		conf.Set("SnowpipeStreaming.HP.pendingCommitWait", "0s") // tests that wait for pending commits set it
+	}
 	base := New(conf, logger.NOP, statsFactory, testHPDestination)
 	defaults := []hpOpt{
 		withWarehouseSession(func(*destConfig) warehouseSession { return wh }),
@@ -1693,6 +1704,67 @@ func TestManagerV2ChunkEnds(t *testing.T) {
 		st := uploadStats(t, restarted, file, jobIDs, res.FailedJobParameters)
 		require.ElementsMatch(t, []int64{1001, 1042}, st.Metadata.SucceededKeys)
 		require.ElementsMatch(t, []int64{2500, 3000}, st.Metadata.FailedKeys)
+	})
+}
+
+// TestManagerV2AwaitsPendingCommits checks that a channel isn't reopened while rows it accepted may still commit: the
+// reopen would discard them, only for them to be resent.
+func TestManagerV2AwaitsPendingCommits(t *testing.T) {
+	waiting := func(wait string) *config.Config {
+		conf := config.New()
+		conf.Set("SnowpipeStreaming.HP.pendingCommitWait", wait)
+		conf.Set("SnowpipeStreaming.HP.pendingCommitPollInterval", "10ms")
+		return conf
+	}
+	commitAll := func(f *fakeHP) {
+		for _, ch := range f.channels {
+			f.commitN(ch, len(ch.pending))
+		}
+	}
+
+	t.Run("after a failed append, the accepted chunks commit before the reopen", func(t *testing.T) {
+		for wait, importing := range map[string][]int64{"5s": {1}, "0s": nil} {
+			t.Run("wait "+wait, func(t *testing.T) {
+				api := newFakeHP()
+				api.appendErr = func(_ restapi.ChannelRef, n int) error {
+					if n == 2 {
+						return &restapi.APIError{StatusCode: http.StatusServiceUnavailable}
+					}
+					return nil
+				}
+				api.onStatus = func(f *fakeHP, _ int) { commitAll(f) } // Snowflake commits while the manager waits
+				m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, waiting(wait), withMaxChunkRawBytes(1))
+				file, jobIDs := writeBatch(t, track(1), track(2), track(3))
+				out := upload(m, file, jobIDs)
+				require.Equal(t, importing, out.ImportingJobIDs, "without the wait, the reopen discards the accepted chunk")
+				require.ElementsMatch(t, lo.Without(jobIDs, importing...), out.FailedJobIDs)
+			})
+		}
+	})
+
+	t.Run("after a restart, rows still committing aren't discarded by recovery", func(t *testing.T) {
+		for wait, failed := range map[string]bool{"5s": false, "0s": true} {
+			t.Run("wait "+wait, func(t *testing.T) {
+				api := newFakeHP()
+				m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, waiting(wait))
+				file, jobIDs := writeBatch(t, track(1), track(2))
+				importID, _ := importIDOf(t, upload(m, file, jobIDs))
+
+				// The restarted process doesn't know it appended the rows: the first read finds them not committed, and
+				// they commit while recovery waits.
+				api.onStatus = func(f *fakeHP, n int) {
+					if n >= 2 {
+						commitAll(f)
+					}
+				}
+				restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, waiting(wait))
+				res := poll(restarted, importID)
+				require.Equal(t, failed, res.HasFailed)
+				if !failed {
+					require.Len(t, api.committedRows("TRACKS"), 2, "landed once")
+				}
+			})
+		}
 	})
 }
 

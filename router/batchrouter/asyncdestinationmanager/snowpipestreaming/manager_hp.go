@@ -123,6 +123,8 @@ type (
 			sessionIdleTimeout config.ValueLoader[time.Duration] // an SQL session unused for this long is closed; 0 closes it after every upload
 			sessionMaxAge      config.ValueLoader[time.Duration] // an SQL session opened this long ago is replaced at the next upload; 0 for no limit
 			pollConcurrency    config.ValueLoader[int]           // concurrent channel status calls, then reopens, per poll
+			pendingCommitWait  config.ValueLoader[time.Duration] // how long to wait for pending commits before a reopen; 0 disables
+			pendingCommitPoll  config.ValueLoader[time.Duration] // how often the channel's status is read while waiting
 			uploadConcurrency  config.ValueLoader[int]           // table lanes whose rows are appended at the same time per upload
 			channelsPerTable   config.ValueLoader[int]           // lanes a table's rows can be split across, each on its own channel
 			prepareConcurrency config.ValueLoader[int]           // tables prepared (schema, channel) at the same time per upload
@@ -201,6 +203,10 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	m.config.sessionIdleTimeout = conf.GetReloadableDurationVar(5, time.Minute, "SnowpipeStreaming.HP.sessionIdleTimeout")
 	m.config.sessionMaxAge = conf.GetReloadableDurationVar(60, time.Minute, "SnowpipeStreaming.HP.sessionMaxAge")
 	m.config.pollConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.pollConcurrency")
+	// Reopening a channel discards its uncommitted rows, so Snowflake asks to wait for pending commits first. A commit
+	// took about 9 s in the load test.
+	m.config.pendingCommitWait = conf.GetReloadableDurationVar(30, time.Second, "SnowpipeStreaming.HP.pendingCommitWait")
+	m.config.pendingCommitPoll = conf.GetReloadableDurationVar(1, time.Second, "SnowpipeStreaming.HP.pendingCommitPollInterval")
 	m.config.uploadConcurrency = conf.GetReloadableIntVar(8, 1, "SnowpipeStreaming.HP.uploadConcurrency")
 	m.config.prepareConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.prepareConcurrency")
 	// A channel takes at most 20 MB/s of uncompressed rows and 10 requests/s: a table larger than a chunk can be sent on
@@ -1373,6 +1379,14 @@ func (m *ManagerV2) warnInvalidLevel(name string) {
 func (m *ManagerV2) settleFailedAppend(ctx context.Context, ch *hpChannel, table string, chunks []restapi.Chunk, failed int, jobIDs []int64, log logger.Logger) (importing, failedJobs []int64, reopened *hpChannel, unconfirmed string) {
 	// The append may have failed because the table was dropped or replaced: its columns are read again next time.
 	m.forgetTableSchema(ch.ref.Schema, table)
+	if failed > 0 {
+		// The chunks accepted before the failure may still commit: wait for them, so the reopen doesn't discard them
+		// only for them to be resent. The failed chunk's end is a target too: if it landed, so did they.
+		m.awaitPendingCommits(ctx, ch.ref, []string{
+			strconv.FormatInt(jobIDs[chunks[failed-1].Last], 10),
+			strconv.FormatInt(jobIDs[chunks[failed].Last], 10),
+		})
+	}
 	reopened, err := m.openChannel(ctx, ch.ref)
 	if err != nil {
 		warnAPIError(log, "Failed to reopen channel after a failed append", err)
@@ -2169,6 +2183,9 @@ func (m *ManagerV2) recoverFailedImports(ctx context.Context, database string, f
 	g.SetLimit(m.config.pollConcurrency.Load())
 	for _, r := range reopenings {
 		g.Go(func() error {
+			// Rows of the imports may still commit, e.g. after a restart, when this process no longer knows what it
+			// appended: wait for them, so the reopen doesn't discard rows about to land.
+			m.awaitPendingCommits(ctx, r.ref, pendingOffsets(r.imports))
 			r.ch, r.err = m.openChannel(ctx, r.ref)
 			return nil
 		})
@@ -2176,6 +2193,62 @@ func (m *ManagerV2) recoverFailedImports(ctx context.Context, database string, f
 	_ = g.Wait() // the goroutines never fail: every outcome is in reopenings
 	for _, r := range reopenings {
 		m.recordReopening(r)
+	}
+}
+
+// pendingOffsets returns the committed offsets that would mean the imports' rows landed: each import's last offset, and
+// its unconfirmed offset, if any.
+func pendingOffsets(imports []*importInfo) []string {
+	var offsets []string
+	for _, info := range imports {
+		offsets = append(offsets, info.Offset)
+		if info.UnconfirmedOffset != "" {
+			offsets = append(offsets, info.UnconfirmedOffset)
+		}
+	}
+	return offsets
+}
+
+// awaitPendingCommits waits, before a channel is reopened, until its committed offset is one of the given offsets, or
+// SnowpipeStreaming.HP.pendingCommitWait passes: reopening discards a channel's uncommitted rows, and Snowflake asks to
+// wait for pending commits first. Without the wait, rows about to commit would be discarded and resent: nothing is
+// lost or duplicated, but the work is done twice. It returns at once when the wait is disabled or nothing is given,
+// and as soon as the channel is gone, unhealthy or its status can't be read.
+func (m *ManagerV2) awaitPendingCommits(ctx context.Context, ref restapi.ChannelRef, offsets []string) {
+	limit := m.config.pendingCommitWait.Load()
+	if limit <= 0 || len(offsets) == 0 {
+		return
+	}
+	start := time.Now()
+	outcome := "timeout"
+	defer func() { m.stats.pendingCommitWait(outcome).Since(start) }()
+	interval := m.config.pendingCommitPoll.Load()
+	for {
+		statuses, err := m.channelStatuses(ctx, ref.PipeRef, []string{ref.Channel})
+		if err != nil {
+			outcome = "status_error"
+			return
+		}
+		status, ok := statuses[ref.Channel]
+		switch {
+		case !ok:
+			outcome = "channel_gone"
+			return
+		case !status.Healthy():
+			outcome = "unhealthy"
+			return
+		case slices.Contains(offsets, status.CommittedOffset()):
+			outcome = "committed"
+			return
+		case time.Since(start)+interval > limit:
+			return
+		}
+		select {
+		case <-ctx.Done():
+			outcome = "cancelled"
+			return
+		case <-time.After(interval):
+		}
 	}
 }
 
