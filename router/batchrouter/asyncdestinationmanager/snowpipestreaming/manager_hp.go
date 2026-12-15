@@ -232,8 +232,8 @@ func warnAPIError(log logger.Logger, msg string, err error, fields ...logger.Fie
 	)
 }
 
-// As on the classic path, refused credentials or role abort the jobs.
-func isAuthError(err error) bool {
+// A 401 or 403 left after one token refresh can't be fixed by a retry: abort, as on the classic path.
+func isChannelOpenRefused(err error) bool {
 	apiErr, ok := errors.AsType[*restapi.APIError](err)
 	return ok && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden)
 }

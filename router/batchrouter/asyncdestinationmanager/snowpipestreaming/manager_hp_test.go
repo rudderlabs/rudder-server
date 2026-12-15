@@ -263,9 +263,10 @@ type fakeWarehouse struct {
 	addedColumns      []string
 	loseColumns       bool // AddColumns succeeds without adding anything
 	addColumnsErr     error
-	schemaMissing     bool  // CreateTable fails as Snowflake does until CreateSchema runs
-	createTableErr    error // any other CreateTable failure
+	schemaMissing     bool // CreateTable fails as Snowflake does until CreateSchema runs
 	schemasCreated    int
+	// createSchemaErr and createTableErr fail CREATE SCHEMA and CREATE TABLE.
+	createSchemaErr, createTableErr error
 }
 
 func newFakeWarehouse() *fakeWarehouse {
@@ -303,6 +304,9 @@ func (w *fakeWarehouse) NamespaceColumns(context.Context) (map[string]whutils.Mo
 func (w *fakeWarehouse) CreateSchema(context.Context) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.createSchemaErr != nil {
+		return w.createSchemaErr
+	}
 	w.schemaMissing = false
 	w.schemasCreated++
 	return nil
@@ -640,6 +644,10 @@ func TestManagerV2(t *testing.T) {
 	})
 
 	t.Run("an upload whose rows can't all be sent fails them for a retry, or aborts them when a retry can't help", func(t *testing.T) {
+		sqlErr := func(number int, state string) error {
+			return &gosnowflake.SnowflakeError{Number: number, SQLState: state}
+		}
+		creating := func(err error) func(h *hpTest) { return func(h *hpTest) { h.wh.createTableErr = err } }
 		opening := func(err error) func(h *hpTest) {
 			return func(h *hpTest) { h.api.openErr = func(restapi.ChannelRef) error { return err } }
 		}
@@ -663,15 +671,31 @@ func TestManagerV2(t *testing.T) {
 					h.wh.loseColumns = true
 				},
 			},
-			{name: "adding columns: any error", aborted: one, setup: func(h *hpTest) {
-				h.wh.tables["TRACKS"] = whutils.ModelTableSchema{"ID": "string"}
-				h.wh.addColumnsErr = errors.New("insufficient privileges")
+			{name: "creating the table times out", setup: creating(context.DeadlineExceeded), failed: one},
+			{name: "creating the table: connection reset", setup: creating(errors.New("read tcp: connection reset by peer")), failed: one},
+			{name: "creating the table: missing privilege", setup: creating(sqlErr(3001, "42501")), aborted: one},
+			{name: "creating the table: invalid type", setup: creating(sqlErr(2040, "0A000")), aborted: one},
+			// A failed login may be throttling.
+			{name: "creating the table: failed login", setup: creating(sqlErr(gosnowflake.ErrFailedToAuth, gosnowflake.SQLStateConnectionRejected)), failed: one},
+			{name: "creating the schema: transient error", failed: one, setup: func(h *hpTest) {
+				h.wh.schemaMissing = true
+				h.wh.createSchemaErr = errors.New("i/o timeout")
 			}},
-			// As on the classic path.
+			{name: "adding columns: permanent error", aborted: one, setup: func(h *hpTest) {
+				h.wh.tables["TRACKS"] = whutils.ModelTableSchema{"ID": "string"}
+				h.wh.addColumnsErr = sqlErr(3001, "42501")
+			}},
+			// As on the classic path; TestIsChannelOpenRefused pins which codes abort.
 			{name: "opening the channel: role refused", setup: opening(&restapi.APIError{StatusCode: http.StatusForbidden, Code: "ERR_ROLE_DOES_NOT_EXIST_OR_NOT_AUTHORIZED"}), aborted: one},
 			{name: "opening the channel: credentials refused", setup: opening(&restapi.APIError{StatusCode: http.StatusUnauthorized}), aborted: one},
 			{name: "opening the channel: transient error", setup: opening(&restapi.APIError{StatusCode: http.StatusServiceUnavailable}), failed: one},
 			{name: "opening the channel: a 400 isn't taken for refused credentials", setup: opening(&restapi.APIError{StatusCode: http.StatusBadRequest}), failed: one},
+			{
+				name: "a table still missing right after it was recreated fails the batch for a retry", setup: opening(missingTable), failed: one,
+				check: func(t *testing.T, h *hpTest, _ *sentBatch) {
+					require.Len(t, h.api.opened, 2, "opened once more after the table was recreated")
+				},
+			},
 			{
 				name: "an invalid private key aborts the batch", aborted: one,
 				setup: func(h *hpTest) { h.m = newTestManagerV2(h.t, nil, newFakeWarehouse(), stats.NOP, nil) }, // the real REST client
@@ -1670,6 +1694,52 @@ func TestIsObjectNotFound(t *testing.T) {
 	}
 }
 
+func TestIsPermanentSQLError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		permanent bool
+	}{
+		{name: "not a Snowflake error", err: errors.New("i/o timeout")},
+		{name: "deadline", err: context.DeadlineExceeded},
+		{name: "cancelled statement", err: &gosnowflake.SnowflakeError{Number: 604, SQLState: "57014"}},
+		{name: "internal error", err: &gosnowflake.SnowflakeError{Number: 1, SQLState: "XX000"}},
+		{name: "insufficient privileges", err: &gosnowflake.SnowflakeError{Number: 3001, SQLState: "42501"}, permanent: true},
+		{name: "invalid identifier", err: &gosnowflake.SnowflakeError{Number: 904, SQLState: "42000"}, permanent: true},
+		{name: "unsupported feature", err: &gosnowflake.SnowflakeError{Number: 2040, SQLState: "0A000"}, permanent: true},
+		{name: "data exception", err: &gosnowflake.SnowflakeError{Number: 100038, SQLState: "22018"}, permanent: true},
+		{name: "wrapped", err: fmt.Errorf("creating table: %w", &gosnowflake.SnowflakeError{SQLState: "42501"}), permanent: true},
+		{name: "role doesn't exist", err: &gosnowflake.SnowflakeError{Number: gosnowflake.ErrRoleNotExist}, permanent: true},
+		{name: "object doesn't exist or isn't authorized", err: &gosnowflake.SnowflakeError{Number: gosnowflake.ErrObjectNotExistOrAuthorized}, permanent: true},
+		{name: "failed login", err: &gosnowflake.SnowflakeError{Number: gosnowflake.ErrFailedToAuth, SQLState: gosnowflake.SQLStateConnectionRejected}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.permanent, isPermanentSQLError(tc.err))
+			require.Equal(t, tc.permanent, errors.Is(abortIfPermanent(tc.err), errAbort))
+		})
+	}
+}
+
+func TestIsChannelOpenRefused(t *testing.T) {
+	apiErr := func(status int, code string) error { return &restapi.APIError{StatusCode: status, Code: code} }
+	for _, tc := range []struct {
+		name    string
+		err     error
+		refused bool
+	}{
+		{name: "a 401 the client couldn't fix by refreshing its token", err: apiErr(http.StatusUnauthorized, ""), refused: true},
+		{name: "a 403", err: apiErr(http.StatusForbidden, ""), refused: true},
+		{name: "a missing schema may not be visible yet right after it was created", err: apiErr(http.StatusNotFound, restapi.CodeSchemaDoesNotExist)},
+		{name: "an open in progress", err: apiErr(http.StatusConflict, restapi.CodeOpenChannelInProgress)},
+		{name: "uncommitted data", err: apiErr(http.StatusBadRequest, "ERR_CHANNEL_HAS_UNCOMMITTED_DATA")},
+		{name: "other 400s are retried", err: apiErr(http.StatusBadRequest, "ERR_SOMETHING")},
+		{name: "a 503", err: apiErr(http.StatusServiceUnavailable, "")},
+		{name: "a network error", err: errors.New("connection reset")},
+	} {
+		t.Run(tc.name, func(t *testing.T) { require.Equal(t, tc.refused, isChannelOpenRefused(tc.err)) })
+	}
+}
+
 func TestIsConnectionRejected(t *testing.T) {
 	badKey := &gosnowflake.SnowflakeError{Number: 390144, SQLState: gosnowflake.SQLStateConnectionRejected}
 	// gosnowflake sets 08004 on a login failed on HTTP 429 or 500 too: the SQL state alone isn't a refusal.
@@ -1844,9 +1914,9 @@ func TestManagerV2_createTable(t *testing.T) {
 		require.Equal(t, 1, w.schemasCreated)
 		require.Equal(t, schema, w.tables["TRACKS"])
 	})
-	t.Run("any other failure aborts without creating the schema", func(t *testing.T) {
+	t.Run("any other failure doesn't create the schema; a permanent one aborts", func(t *testing.T) {
 		w := newFakeWarehouse()
-		w.createTableErr = errors.New("timeout")
+		w.createTableErr = &gosnowflake.SnowflakeError{Number: 3001, SQLState: "42501"}
 		err := m.createTable(context.Background(), w, "TRACKS", schema)
 		require.ErrorIs(t, err, errAbort)
 		require.Zero(t, w.schemasCreated)
