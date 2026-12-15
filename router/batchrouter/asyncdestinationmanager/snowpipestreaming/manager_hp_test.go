@@ -1265,6 +1265,46 @@ func TestManagerV2AwaitsPendingCommits(t *testing.T) {
 	})
 }
 
+func TestManagerV2StepStats(t *testing.T) {
+	h := newHPTest(t, nil)
+	timed := func(name string, extra stats.Tags) {
+		t.Helper()
+		measurement := h.stats.Get(name, hpTestTags(extra))
+		require.NotNil(t, measurement, "%s %v not recorded", name, extra)
+		require.NotEmpty(t, measurement.Durations(), "%s %v not recorded", name, extra)
+	}
+	observed := func(name string) []float64 {
+		t.Helper()
+		measurement := h.stats.Get(name, hpTestTags(nil))
+		require.NotNil(t, measurement, "%s not recorded", name)
+		return measurement.Values()
+	}
+
+	b := h.send(track(1001), track(1002), track(1003))
+	require.Empty(t, b.out.FailedJobIDs)
+	for _, step := range []string{"read_events", "group_tables", "read_namespace", "prepare_tables", "send_discards", "send_rows", "total"} {
+		timed("snowpipe_streaming_upload_step_duration", stats.Tags{"step": step})
+	}
+	for _, step := range []string{"ensure_schema", "prepare_events", "channel", "marshal", "chunk", "append"} {
+		timed("snowpipe_streaming_table_step_duration", stats.Tags{"step": step})
+	}
+	require.Equal(t, []float64{1}, observed("snowpipe_streaming_upload_tables"))
+	require.Positive(t, h.stat("snowpipe_streaming_uncompressed_bytes", nil))
+
+	require.True(t, h.poll(b).InProgress)
+	require.Empty(t, h.stats.Get("snowpipe_streaming_commit_latency", hpTestTags(nil)).Durations(), "nothing committed yet")
+
+	h.api.commit()
+	requireCommitted(t, h.poll(b))
+	for _, step := range []string{"fetch_statuses", "resolve", "recover_failed", "total"} {
+		timed("snowpipe_streaming_poll_step_duration", stats.Tags{"step": step})
+	}
+	timed("snowpipe_streaming_commit_latency", nil)
+	require.Len(t, h.stats.Get("snowpipe_streaming_commit_latency", hpTestTags(nil)).Durations(), 1, "timed once, when the import commits")
+	require.Equal(t, []float64{1, 1}, observed("snowpipe_streaming_poll_imports"), "each poll checks the one pending import")
+}
+
+// Records each session with the config it was opened for.
 type countedSessions struct {
 	wh       *fakeWarehouse
 	mu       sync.Mutex
@@ -1592,6 +1632,15 @@ func testColumns(columns map[string]string) *hpColumns {
 	return c
 }
 
+// columnsMap returns the columns by name, as decoding them into a map returns them.
+func columnsMap(c *hpColumns) map[string]string {
+	m := make(map[string]string, len(c.columns))
+	for _, column := range c.columns {
+		m[column.name] = column.typ
+	}
+	return m
+}
+
 func newTestDataEvent(jobID int64, data map[string]any) *hpEvent {
 	e := testHPEvents("TRACKS", nil, jobID, []map[string]any{data})[0]
 	e.columns = nil
@@ -1608,6 +1657,50 @@ func preparedInfo(tb testing.TB, m *ManagerV2, events []*hpEvent) *uploadInfo {
 	info := &uploadInfo{tableName: "TRACKS", hpEvents: events, jobIDs: lo.Map(events, func(e *hpEvent, _ int) int64 { return e.jobID }), uuidTS: testUUIDTS}
 	m.prepareEvents(info, schemaOfColumns(events))
 	return info
+}
+
+func TestDuplicateIDs(t *testing.T) {
+	m := newReadManager()
+	// count returns the duplicate ids as the HP path, the reference and, if asked, the classic path count them (it can't
+	// count JSON ids); absent leaves the id out.
+	const absent = "absent"
+	count := func(t *testing.T, idType string, withClassic bool, ids ...any) (got, want, classic int) {
+		t.Helper()
+		data := lo.Map(ids, func(id any, _ int) map[string]any {
+			if id == absent {
+				return map[string]any{"EVENT": "e"}
+			}
+			return map[string]any{"ID": id}
+		})
+		events := testHPEvents("TRACKS", map[string]string{"ID": idType, "EVENT": "string"}, 1, data)
+		info := preparedInfo(t, m, events)
+		decoded := lo.Map(events, func(e *hpEvent, _ int) *event { return refDecoded(t, e, testUUIDTS) })
+		if withClassic {
+			classic = checkForDuplicateIDsInBatch(decoded)
+		}
+		refPrepare(decoded, info.rows.schema, "TRACKS", "")
+		return info.rows.duplicates, refDuplicateIDs(decoded), classic
+	}
+
+	t.Run("counts as the classic path does", func(t *testing.T) {
+		got, want, classic := count(t, "string", true, "a", "b", "a", "a", absent, absent, 1.0, 1.0, "1", true, true, false, nil, nil)
+		require.Equal(t, 5, classic)
+		require.Equal(t, 5, want)
+		require.Equal(t, 5, got)
+	})
+	t.Run("JSON ids, which the classic path can't compare, are compared by their text or skipped", func(t *testing.T) {
+		got, want, _ := count(t, "json", false, `{"k":1}`, `{"k":1}`, ` {"k":1}`, `{"k": 1}`, map[string]any{"k": 1.0}, map[string]any{"k": 1.0}, []any{1.0}, "x", "x")
+		require.Equal(t, 3, want, "the JSON text, trimmed, and the string")
+		require.Equal(t, want, got)
+	})
+	t.Run("arrays and objects in other columns are compared by their JSON text", func(t *testing.T) {
+		got, want, _ := count(t, "string", false, map[string]any{"k": 1.0}, `{"k":1}`, []any{1.0}, []any{1.0})
+		require.Equal(t, 2, want)
+		require.Equal(t, want, got)
+	})
+	t.Run("no events", func(t *testing.T) {
+		require.Zero(t, preparedInfo(t, m, nil).rows.duplicates)
+	})
 }
 
 // newLaneTest splits tables across up to maxLanes lanes, counting 1 KB per chunk, so that a table of a few track events
@@ -2587,6 +2680,50 @@ func refPrepare(events []*event, schema whutils.ModelTableSchema, table, formatt
 	return rows, discards
 }
 
+// The event as classic decodes its line.
+func refDecoded(tb testing.TB, e *hpEvent, uuidTS string) *event {
+	tb.Helper()
+	var decoded event
+	decoded.Metadata.JobID, decoded.Message.Metadata.Table = e.jobID, e.table
+	if e.columns != nil {
+		decoded.Message.Metadata.Columns = columnsMap(e.columns)
+	}
+	if e.data != nil {
+		require.NoError(tb, jsonrs.Unmarshal(e.data, &decoded.Message.Data))
+	}
+	decoded.setUUIDTimestamp(uuidTS)
+	return &decoded
+}
+
+// Duplicate ids of a table's decoded events, counted the classic way.
+func refDuplicateIDs(events []*event) (n int) {
+	idColumn := whutils.ToProviderCase(whutils.SnowpipeStreaming, "id")
+	var (
+		strs   = make(map[string]struct{}, len(events))
+		raws   = make(map[string]struct{})
+		others = make(map[any]struct{})
+	)
+	for _, e := range events {
+		id, ok := e.Message.Data[idColumn]
+		if !ok {
+			continue
+		}
+		var dup bool
+		switch v := id.(type) {
+		case string:
+			dup = seenBefore(strs, v)
+		case json.RawMessage:
+			dup = seenBefore(raws, string(v))
+		case nil, float64, bool, json.Number:
+			dup = seenBefore(others, id)
+		}
+		if dup {
+			n++
+		}
+	}
+	return n
+}
+
 // columns and data are raw JSON; empty leaves them out.
 func hpLine(table, columns, data string, jobID int64) string {
 	var message []string
@@ -2609,7 +2746,7 @@ func newReadManager() *ManagerV2 {
 }
 
 // diffBatch builds each table's rows from a batch file of the lines both as the HP path does and with the reference,
-// and requires the same rows (byte for byte, in order), discards (in any order) and table schemas.
+// and requires the same rows (byte for byte, in order), discards (in any order), table schemas and duplicate ids.
 func diffBatch(t *testing.T, lines []string, schemas map[string]whutils.ModelTableSchema) {
 	t.Helper()
 	path := writeFile(t, strings.Join(lines, "\n")+"\n")
@@ -2633,6 +2770,7 @@ func diffBatch(t *testing.T, lines []string, schemas map[string]whutils.ModelTab
 		wantRows, wantDiscards := refPrepare(refEvents, schema, info.tableName, formattedTS)
 		discards := m.prepareEvents(info, schema)
 		require.Equal(t, discardRowsOf(t, wantDiscards), discardRowsOf(t, discards), "discards of table %s", info.tableName)
+		require.Equal(t, refDuplicateIDs(refEvents), info.rows.duplicates, "duplicate ids of table %s", info.tableName)
 
 		decoded := make(map[string]any) // reused, as lanes reuse it
 		for i, e := range info.hpEvents {
