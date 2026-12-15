@@ -114,6 +114,13 @@ func chunkRows(c restapi.Chunk, jobIDs []int64) []int64 {
 func (m *ManagerV2) settleFailedAppend(ctx context.Context, ch *hpChannel, table string, chunks []restapi.Chunk, failed int, jobIDs []int64, log logger.Logger) (importing, failedJobs []int64, reopened *hpChannel) {
 	// The table may have been dropped or replaced: read its columns again next time.
 	m.forgetTableSchema(ch.ref.Schema, table)
+	if failed > 0 {
+		// Wait for the chunks accepted before the failure, so the reopen doesn't discard them.
+		m.awaitPendingCommits(ctx, ch.ref, []string{
+			strconv.FormatInt(jobIDs[chunks[failed-1].LastRow], 10),
+			strconv.FormatInt(jobIDs[chunks[failed].LastRow], 10),
+		})
+	}
 	reopened, err := m.openChannel(ctx, ch.ref, ch)
 	if err != nil {
 		log.Warnn("Failed to reopen channel after a failed append, its rows are left for poll to settle", obskit.Error(err))

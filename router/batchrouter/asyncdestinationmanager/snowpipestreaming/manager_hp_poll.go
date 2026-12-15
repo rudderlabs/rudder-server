@@ -233,7 +233,11 @@ func (m *ManagerV2) markFailed(info *importInfo, failedRange *failedJobIds, reas
 func (m *ManagerV2) settle(ctx context.Context, destConf *destConfig, infos []*importInfo) common.PollStatusResponse {
 	results := lo.Map(infos, func(info *importInfo, _ int) *importInfo { return m.state.polled[importKey(info)] })
 	isFailed := func(info *importInfo, _ int) bool { return info.Failed }
-	if !m.recoverFailedImports(ctx, destConf, lo.Filter(results, isFailed)) {
+	if deferred := m.recoverFailedImports(ctx, destConf, lo.Filter(results, isFailed)); len(deferred) > 0 {
+		// Settled by the next poll; the other imports' outcomes are kept until then.
+		for _, info := range deferred {
+			m.requeue(info)
+		}
 		m.startPollingTimer()
 		return common.PollStatusResponse{InProgress: true}
 	}
