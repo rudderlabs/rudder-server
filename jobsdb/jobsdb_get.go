@@ -800,6 +800,11 @@ func (jd *Handle) doGetJobs(ctx context.Context, params GetQueryParams, more Mor
 	if jd.conf.dsLimit != nil {
 		dsLimit = jd.conf.dsLimit.Load()
 	}
+	if dsLimit == 1 {
+		// A read that continues from a more token queries again the dataset that it stopped in. With a limit of 1, that
+		// dataset would use the whole limit, and the read would never get past it.
+		dsLimit = 2
+	}
 	// The ranges are sorted and hold no entry for the last dataset, so the skippable datasets are the
 	// first ones of dsRangeList. A dataset without a range in between is queried, it holds no jobs.
 	skippable := sort.Search(len(dsRangeList), func(i int) bool { return dsRangeList[i].maxJobID >= params.skipBelowJobID })

@@ -11,6 +11,7 @@ import (
 
 type CircuitBreaker interface {
 	IsOpen() bool
+	IsClosed() bool // half-open is neither open nor closed
 	Success()
 	Failure()
 }
@@ -79,6 +80,10 @@ type circuitBreaker struct {
 
 func (cb *circuitBreaker) IsOpen() bool {
 	return cb.cb.State() == gobreaker.StateOpen
+}
+
+func (cb *circuitBreaker) IsClosed() bool {
+	return cb.cb.State() == gobreaker.StateClosed
 }
 
 func (cb *circuitBreaker) Success() {
