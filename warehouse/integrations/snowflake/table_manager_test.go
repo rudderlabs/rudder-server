@@ -55,7 +55,7 @@ func TestTableManager(t *testing.T) {
 				name:      "iceberg table",
 				warehouse: icebergWarehouse,
 				columns:   columns,
-				expectedCreateTableQuery: `CREATE OR REPLACE ICEBERG TABLE myschema."mytable" ( "col1" boolean,"col2" number(19,0),"col3" number(19,0),"col4" double precision,"col5" varchar,"col6" timestamp_ntz(6),"col7" varchar )
+				expectedCreateTableQuery: `CREATE ICEBERG TABLE IF NOT EXISTS myschema."mytable" ( "col1" boolean,"col2" number(19,0),"col3" number(19,0),"col4" double precision,"col5" varchar,"col6" timestamp_ntz(6),"col7" varchar )
 		CATALOG = 'SNOWFLAKE'
 		EXTERNAL_VOLUME = 'myvolume'
 		BASE_LOCATION = 'myschema/mytable'`,
@@ -134,7 +134,7 @@ func TestTableManager(t *testing.T) {
 			"col1": "string",
 		})
 
-		require.Contains(t, result, `CREATE OR REPLACE ICEBERG TABLE "MYSCHEMA"."table'y"`)
+		require.Contains(t, result, `CREATE ICEBERG TABLE IF NOT EXISTS "MYSCHEMA"."table'y"`)
 		require.Contains(t, result, `EXTERNAL_VOLUME = 'vol\\''; DROP TABLE x; --'`)
 		require.Contains(t, result, `BASE_LOCATION = '"MYSCHEMA"/table''y'`)
 	})
