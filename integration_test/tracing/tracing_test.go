@@ -72,7 +72,7 @@ func TestTracing(t *testing.T) {
 
 		wg, ctx := errgroup.WithContext(ctx)
 		wg.Go(func() error {
-			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir())
+			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir(), true)
 			if err != nil {
 				t.Logf("rudder-server exited with error: %v", err)
 			}
@@ -84,7 +84,7 @@ func TestTracing(t *testing.T) {
 
 		eventsCount := 12
 
-		err := sendEvents(eventsCount, "identify", "writekey-1", url)
+		err := sendEvents(http.DefaultClient, eventsCount, "identify", "writekey-1", url)
 		require.NoError(t, err)
 
 		requireJobsCount(t, ctx, tc.postgresResource.DB, "gw", jobsdb.Succeeded.State, eventsCount)
@@ -135,7 +135,9 @@ func TestTracing(t *testing.T) {
 
 		wg, ctx := errgroup.WithContext(ctx)
 		wg.Go(func() error {
-			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, jaegerDownURL, bcServer.URL, trServer.URL, t.TempDir())
+			// Use the async batch processor (matching production): OTel v1.48 retries OTLP/HTTP dial errors,
+			// so a synchronous processor would block gateway requests on an unreachable backend.
+			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, jaegerDownURL, bcServer.URL, trServer.URL, t.TempDir(), false)
 			if err != nil {
 				t.Logf("rudder-server exited with error: %v", err)
 			}
@@ -147,7 +149,7 @@ func TestTracing(t *testing.T) {
 
 		eventsCount := 12
 
-		err := sendEvents(eventsCount, "identify", "writekey-1", url)
+		err := sendEvents(&http.Client{Timeout: 5 * time.Second}, eventsCount, "identify", "writekey-1", url)
 		require.NoError(t, err)
 
 		requireJobsCount(t, ctx, tc.postgresResource.DB, "gw", jobsdb.Succeeded.State, eventsCount)
@@ -191,7 +193,7 @@ func TestTracing(t *testing.T) {
 			t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "Router.guaranteeUserEventOrder"), "false")
 			t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "Router.WEBHOOK.enableBatching"), "false")
 
-			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir())
+			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir(), true)
 			if err != nil {
 				t.Logf("rudder-server exited with error: %v", err)
 			}
@@ -203,7 +205,7 @@ func TestTracing(t *testing.T) {
 
 		eventsCount := 12
 
-		err := sendEvents(eventsCount, "identify", "writekey-1", url)
+		err := sendEvents(http.DefaultClient, eventsCount, "identify", "writekey-1", url)
 		require.NoError(t, err)
 
 		requireJobsCount(t, ctx, tc.postgresResource.DB, "gw", jobsdb.Succeeded.State, eventsCount)
@@ -257,7 +259,7 @@ func TestTracing(t *testing.T) {
 			t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "Router.guaranteeUserEventOrder"), "false")
 			t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "Router.WEBHOOK.enableBatching"), "true")
 
-			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir())
+			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir(), true)
 			if err != nil {
 				t.Logf("rudder-server exited with error: %v", err)
 			}
@@ -269,7 +271,7 @@ func TestTracing(t *testing.T) {
 
 		eventsCount := 12
 
-		err := sendEvents(eventsCount, "identify", "writekey-1", url)
+		err := sendEvents(http.DefaultClient, eventsCount, "identify", "writekey-1", url)
 		require.NoError(t, err)
 
 		requireJobsCount(t, ctx, tc.postgresResource.DB, "gw", jobsdb.Succeeded.State, eventsCount)
@@ -318,7 +320,7 @@ func TestTracing(t *testing.T) {
 		wg.Go(func() error {
 			t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "Gateway.maxReqSizeInKB"), "0")
 
-			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir())
+			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir(), true)
 			if err != nil {
 				t.Logf("rudder-server exited with error: %v", err)
 			}
@@ -331,7 +333,7 @@ func TestTracing(t *testing.T) {
 		eventsCount := 12
 
 		for range eventsCount {
-			err := sendEvents(1, "identify", "writekey-1", url)
+			err := sendEvents(http.DefaultClient, 1, "identify", "writekey-1", url)
 			require.Error(t, err)
 		}
 
@@ -393,7 +395,7 @@ func TestTracing(t *testing.T) {
 		wg.Go(func() error {
 			t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "Router.jobQueryBatchSize"), "1")
 
-			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir())
+			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir(), true)
 			if err != nil {
 				t.Logf("rudder-server exited with error: %v", err)
 			}
@@ -405,7 +407,7 @@ func TestTracing(t *testing.T) {
 
 		eventsCount := 3
 
-		err := sendEvents(eventsCount, "identify", "writekey-1", url)
+		err := sendEvents(http.DefaultClient, eventsCount, "identify", "writekey-1", url)
 		require.NoError(t, err)
 
 		requireJobsCount(t, ctx, tc.postgresResource.DB, "gw", jobsdb.Succeeded.State, eventsCount)
@@ -463,7 +465,7 @@ func TestTracing(t *testing.T) {
 
 		wg, ctx := errgroup.WithContext(ctx)
 		wg.Go(func() error {
-			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir())
+			err := runRudderServer(t, ctx, cancel, tc.gwPort, tc.prometheusPort, tc.postgresResource, tc.jaegerResource.OTLPEndpoint, bcServer.URL, trServer.URL, t.TempDir(), true)
 			if err != nil {
 				t.Logf("rudder-server exited with error: %v", err)
 			}
@@ -475,7 +477,7 @@ func TestTracing(t *testing.T) {
 
 		eventsCount := 3
 
-		err := sendEvents(eventsCount, "identify", "writekey-1", url)
+		err := sendEvents(http.DefaultClient, eventsCount, "identify", "writekey-1", url)
 		require.NoError(t, err)
 
 		requireJobsCount(t, ctx, tc.postgresResource.DB, "gw", jobsdb.Succeeded.State, eventsCount)
@@ -539,6 +541,7 @@ func runRudderServer(
 	prometheusPort int,
 	postgresContainer *postgres.Resource,
 	otlpEndpoint, cbURL, transformerURL, tmpDir string,
+	withSyncer bool,
 ) (err error) {
 	t.Setenv("CONFIG_BACKEND_URL", cbURL)
 	t.Setenv("WORKSPACE_TOKEN", "token")
@@ -573,7 +576,7 @@ func runRudderServer(
 	t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "OpenTelemetry.enabled"), "true")
 	t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "OpenTelemetry.traces.endpoint"), otlpEndpoint)
 	t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "OpenTelemetry.traces.samplingRate"), "1.0")
-	t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "OpenTelemetry.traces.withSyncer"), "true")
+	t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "OpenTelemetry.traces.withSyncer"), strconv.FormatBool(withSyncer))
 	t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "OpenTelemetry.traces.withOTLPHTTP"), "true")
 	t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "OpenTelemetry.metrics.prometheus.enabled"), "true")
 	t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "OpenTelemetry.metrics.prometheus.port"), strconv.Itoa(prometheusPort))
@@ -594,6 +597,7 @@ func runRudderServer(
 
 // nolint: unparam, bodyclose
 func sendEvents(
+	client *http.Client,
 	num int,
 	eventType, writeKey,
 	url string,
@@ -627,7 +631,7 @@ func sendEvents(
 		}
 		req.SetBasicAuth(writeKey, "password")
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			return err
 		}

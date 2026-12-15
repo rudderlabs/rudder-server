@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	stunnel "github.com/rudderlabs/sql-tunnels/driver/ssh"
+	stunnel "github.com/rudderlabs/rudder-go-kit/sqltunnels/driver/ssh"
 
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
