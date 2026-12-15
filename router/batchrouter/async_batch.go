@@ -1,12 +1,16 @@
 package batchrouter
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/rudderlabs/rudder-go-kit/bytesize"
 
 	"github.com/rudderlabs/rudder-server/jobsdb"
 	"github.com/rudderlabs/rudder-server/utils/misc"
@@ -28,7 +32,7 @@ type asyncBatch struct {
 	size          int
 	full          bool // it takes no more jobs
 	fileName      string
-	file          *os.File       // the upload file, while it is open
+	file          *appendFile    // the upload file, while it is open
 	payloads      *asyncPayloads // the payloads of its jobs, unless the jobs hold them
 	createdAt     time.Time
 }
@@ -60,7 +64,7 @@ func (b *asyncBatch) add(job *jobsdb.JobT, line string) (bool, error) {
 	}
 	if b.file == nil {
 		var err error
-		if b.file, err = os.OpenFile(b.fileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err != nil {
+		if b.file, err = openAppendFile(b.fileName); err != nil {
 			return false, fmt.Errorf("opening the upload file: %w", err)
 		}
 	}
@@ -88,17 +92,37 @@ func (b *asyncBatch) nameFile() error {
 }
 
 // closeFile closes the upload file and the payloads file. Adding a job opens them again.
-func (b *asyncBatch) closeFile() {
+func (b *asyncBatch) closeFile() error {
+	var err error
 	if b.file != nil {
-		_ = b.file.Close()
+		err = b.file.close()
 		b.file = nil
 	}
-	b.payloads.close()
+	return errors.Join(err, b.payloads.close())
 }
 
 // removeFile removes the upload file and the payloads file
 func (b *asyncBatch) removeFile() {
-	b.closeFile()
+	_ = b.closeFile()
 	misc.RemoveFilePaths(b.fileName)
 	b.payloads.remove()
+}
+
+// appendFile is a local file open for appending, whose writes are buffered until it is closed
+type appendFile struct {
+	*bufio.Writer
+	file *os.File
+}
+
+func openAppendFile(name string) (*appendFile, error) {
+	file, err := os.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return &appendFile{Writer: bufio.NewWriterSize(file, int(64*bytesize.KB)), file: file}, nil
+}
+
+// close writes the buffered writes and closes the file
+func (f *appendFile) close() error {
+	return errors.Join(f.Flush(), f.file.Close())
 }

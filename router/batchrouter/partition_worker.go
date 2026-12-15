@@ -117,7 +117,7 @@ func (pw *PartitionWorker) Start() {
 	}
 	pw.wg.Go(func() {
 		for {
-			jobs, jobsLength, _, ok := lo.BufferWithTimeout(pw.channel, pw.brt.maxEventsInABatch, uploadFreq.Load())
+			jobs, jobsLength, _, ok := lo.BufferWithTimeout(pw.channel, pw.brt.maxEventsInABatch.Load(), uploadFreq.Load())
 			if jobsLength > 0 {
 				processJobs(jobs)
 			}

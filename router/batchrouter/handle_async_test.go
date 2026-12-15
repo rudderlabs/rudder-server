@@ -58,8 +58,8 @@ func (m mockAsyncDestinationManager) GetUploadStats(common.GetUploadStatsInput) 
 func defaultHandle(destType string) *Handle {
 	batchRouter := &Handle{}
 	batchRouter.destType = destType
-	batchRouter.maxPayloadSizeInBytes = 10000
-	batchRouter.maxEventsInABatch = 100
+	batchRouter.maxPayloadSizeInBytes = config.SingleValueLoader(10000)
+	batchRouter.maxEventsInABatch = config.SingleValueLoader(100)
 	batchRouter.destinationsMap = make(map[string]*routerutils.DestinationWithSources)
 	batchRouter.setupReloadableVars()
 	batchRouter.logger = logger.NOP
@@ -685,7 +685,7 @@ func TestAsyncDestinationManager(t *testing.T) {
 				}).Return(nil)
 
 			w := newTestAsyncWorker(t, batchRouter, destination.ID, invalidManager)
-			w.fetch()
+			w.fetch(t.Context(), w.batch)
 			require.True(t, w.batch.empty())
 		})
 	})

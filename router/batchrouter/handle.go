@@ -86,8 +86,8 @@ type Handle struct {
 
 	// configuration
 
-	maxEventsInABatch            int
-	maxPayloadSizeInBytes        int
+	maxEventsInABatch            config.ValueLoader[int]
+	maxPayloadSizeInBytes        config.ValueLoader[int]
 	maxFailedCountForJob         config.ValueLoader[int]
 	maxFailedCountForSourcesJob  config.ValueLoader[int]
 	asyncUploadTimeout           config.ValueLoader[time.Duration]
@@ -153,7 +153,9 @@ type Handle struct {
 	// asyncPayloadsOnDisk makes the new batches of async workers keep the payloads of their jobs in local files while
 	// the jobs wait for their upload and import, so that the jobs don't hold them in memory.
 	asyncPayloadsOnDisk config.ValueLoader[bool]
-	asyncCalls          *asyncCallTracker
+	// asyncPrefetch makes async workers fill their next batch while the current one is uploaded and imported
+	asyncPrefetch config.ValueLoader[bool]
+	asyncCalls    *asyncCallTracker
 
 	asyncGetImportingIterations stats.Measurement
 }

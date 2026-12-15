@@ -1,16 +1,20 @@
 package batchrouter
 
 import (
+	"cmp"
 	"context"
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +33,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/jobsdb"
 	asynccommon "github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
+	routerutils "github.com/rudderlabs/rudder-server/router/utils"
 	destinationdebugger "github.com/rudderlabs/rudder-server/services/debugger/destination"
 	oauthv2 "github.com/rudderlabs/rudder-server/services/oauth/v2"
 	"github.com/rudderlabs/rudder-server/services/rsources"
@@ -63,11 +68,17 @@ func (m *fakeAsyncManager) Transform(job *jobsdb.JobT) (string, error) {
 
 func (m *fakeAsyncManager) Upload(ctx context.Context, input *asynccommon.AsyncUploadInput) asynccommon.AsyncUploadOutput {
 	jobIDs := slices.Clone(input.ImportingJobIDs)
+	if input.FileName != "" {
+		assert.Equal(m.env.t, jobIDs, uploadFileJobIDs(m.env.t, input.FileName), "the upload file holds a line for each job")
+	}
 	m.env.mu.Lock()
 	m.env.uploads[m.destinationID] = append(m.env.uploads[m.destinationID], jobIDs)
 	m.env.partNumbers = append(m.env.partNumbers, input.PartFileNumber)
-	upload := m.env.upload
+	upload, beforeOutcome := m.env.upload, m.env.beforeOutcome
 	m.env.mu.Unlock()
+	if beforeOutcome != nil {
+		beforeOutcome()
+	}
 	if upload != nil {
 		return upload(ctx, m.destinationID, jobIDs)
 	}
@@ -77,8 +88,11 @@ func (m *fakeAsyncManager) Upload(ctx context.Context, input *asynccommon.AsyncU
 func (m *fakeAsyncManager) Poll(ctx context.Context, input asynccommon.AsyncPoll) asynccommon.PollStatusResponse {
 	m.env.mu.Lock()
 	m.env.polls[m.destinationID]++
-	poll := m.env.poll
+	poll, beforeOutcome := m.env.poll, m.env.beforeOutcome
 	m.env.mu.Unlock()
+	if beforeOutcome != nil {
+		beforeOutcome()
+	}
 	if poll != nil {
 		return poll(ctx, m.destinationID, input)
 	}
@@ -95,6 +109,16 @@ func (m *fakeAsyncManager) GetUploadStats(input asynccommon.GetUploadStatsInput)
 	return asynccommon.GetUploadStatsResponse{StatusCode: http.StatusOK}
 }
 
+// uploadFileJobIDs returns the job IDs of the lines of an upload file
+func uploadFileJobIDs(t *testing.T, fileName string) []int64 {
+	content, err := os.ReadFile(fileName)
+	if !assert.NoError(t, err) {
+		return nil
+	}
+	lines := strings.Split(strings.TrimSuffix(string(content), "\n"), "\n")
+	return lo.Map(lines, func(line string, _ int) int64 { return gjson.Get(line, "metadata.job_id").Int() })
+}
+
 // fakeReporting records the reported metrics
 type fakeReporting struct {
 	utilTypes.Reporting
@@ -107,12 +131,14 @@ func (r *fakeReporting) Report(_ context.Context, metrics []*utilTypes.PUReporte
 }
 
 type asyncWorkerTestEnv struct {
-	t       *testing.T
-	pg      *postgres.Resource
-	prefix  string
-	db      jobsdb.JobsDB
-	configs map[string]backendconfig.ConfigT
-	dests   []string
+	t             *testing.T
+	pg            *postgres.Resource
+	prefix        string
+	db            jobsdb.JobsDB
+	addDS         chan time.Time
+	configs       map[string]backendconfig.ConfigT
+	dests         []string
+	adaptiveLimit func(int64) int64 // the batch router's, if set
 
 	mu          sync.Mutex
 	uploads     map[string][][]int64 // destinationID -> job IDs of each upload
@@ -123,7 +149,9 @@ type asyncWorkerTestEnv struct {
 	upload      func(ctx context.Context, destinationID string, jobIDs []int64) asynccommon.AsyncUploadOutput
 	poll        func(ctx context.Context, destinationID string, input asynccommon.AsyncPoll) asynccommon.PollStatusResponse
 	uploadStats func(destinationID string, input asynccommon.GetUploadStatsInput) asynccommon.GetUploadStatsResponse
-	reports     []*utilTypes.PUReportedMetric
+	// called by the managers before they return the outcome of an upload or a poll
+	beforeOutcome func()
+	reports       []*utilTypes.PUReportedMetric
 }
 
 func newAsyncWorkerTestEnv(t *testing.T, pg *postgres.Resource, destinations int) *asyncWorkerTestEnv {
@@ -138,21 +166,33 @@ func newAsyncWorkerTestEnv(t *testing.T, pg *postgres.Resource, destinations int
 	config.Set("BatchRouter.uploadFreq", "10ms")
 	config.Set("BatchRouter.pingFrequency", "10ms")
 	config.Set("Router.jobRetention", "175200h")
+	config.Set("JobsDB.maxDSSize", 1) // so that rotate always adds a dataset
+	// read cursors, which fail the test if they turn themselves off
+	config.Set("JobsDB.readCursor.mode", "on")
+	config.Set("JobsDB.readCursor.panicOnDisable", true)
 
 	tablePrefix := fmt.Sprintf("brt_%d", time.Now().UnixNano())
-	db := jobsdb.NewForReadWrite(tablePrefix, jobsdb.WithDBHandle(pg.DB), jobsdb.WithStats(stats.NOP))
+	addDS, never := make(chan time.Time), make(chan time.Time)
+	handle := jobsdb.NewForReadWrite(tablePrefix, jobsdb.WithDBHandle(pg.DB), jobsdb.WithStats(stats.NOP),
+		jobsdb.WithTriggerAddNewDS(func() <-chan time.Time { return addDS }), jobsdb.WithDSLimit(config.GetReloadableIntVar(0, 1, "JobsDB.dsLimit")))
+	handle.TriggerCompaction = func() <-chan time.Time { return never }
+	db := jobsdb.NewReadCursor(handle, handle)
 	require.NoError(t, db.Start())
-	t.Cleanup(db.TearDown)
+	t.Cleanup(func() {
+		db.Stop()
+		handle.Close()
+	})
 
 	env := &asyncWorkerTestEnv{
 		t:       t,
 		pg:      pg,
 		prefix:  tablePrefix,
 		db:      db,
+		addDS:   addDS,
 		uploads: map[string][][]int64{},
 		polls:   map[string]int{},
 	}
-	source := backendconfigtest.NewSourceBuilder().WithID("source-1")
+	source := backendconfigtest.NewSourceBuilder().WithID("source-1").WithWorkspaceID("workspace-1")
 	for i := range destinations {
 		dest := backendconfigtest.NewDestinationBuilder(asyncWorkerTestDestType).WithID(fmt.Sprintf("dest-%d", i)).Build()
 		source.WithConnection(dest)
@@ -167,6 +207,7 @@ func newAsyncWorkerTestEnv(t *testing.T, pg *postgres.Resource, destinations int
 // setup sets up a batch router without starting its main loop
 func (env *asyncWorkerTestEnv) setup() (brt *Handle, stop func()) {
 	brt = &Handle{
+		adaptiveLimit: env.adaptiveLimit,
 		asyncManagerFactory: func(_ *config.Config, _ logger.Logger, _ stats.Stats, destination *backendconfig.DestinationT, _ backendconfig.BackendConfig, _ oauthv2.SecretVersionProvider) (asynccommon.AsyncDestinationManager, error) {
 			env.mu.Lock()
 			defer env.mu.Unlock()
@@ -221,6 +262,22 @@ func (env *asyncWorkerTestEnv) storeJobs(destinationID string, n int) {
 	env.storeSourceJobs("source-1", destinationID, n)
 }
 
+// storeInDatasets stores jobs in as many datasets as sizes
+func (env *asyncWorkerTestEnv) storeInDatasets(destinationID string, sizes ...int) {
+	for i, n := range sizes {
+		if i > 0 {
+			env.rotate()
+		}
+		env.storeJobs(destinationID, n)
+	}
+}
+
+// rotate seals the last dataset, so that the jobs stored next go to a new one
+func (env *asyncWorkerTestEnv) rotate() {
+	env.addDS <- time.Now()
+	env.addDS <- time.Now() // the loop takes the second only after it handled the first
+}
+
 func (env *asyncWorkerTestEnv) storeSourceJobs(sourceID, destinationID string, n int) {
 	jobs := make([]*jobsdb.JobT, n)
 	for i := range jobs {
@@ -238,29 +295,67 @@ func (env *asyncWorkerTestEnv) storeSourceJobs(sourceID, destinationID string, n
 	require.NoError(env.t, env.db.Store(context.Background(), jobs))
 }
 
-// jobsInState returns the IDs of the destination's jobs whose last status is the given state
-func (env *asyncWorkerTestEnv) jobsInState(destinationID, state string) []int64 {
-	rows, err := env.pg.DB.Query(fmt.Sprintf(`SELECT j.job_id FROM %[1]q j
-		JOIN (SELECT DISTINCT ON (job_id) job_id, job_state FROM %[2]q ORDER BY job_id, id DESC) s ON s.job_id = j.job_id
-		WHERE j.parameters->>'destination_id' = $1 AND s.job_state = $2 ORDER BY j.job_id`, env.prefix+"_jobs_1", env.prefix+"_job_status_1"), destinationID, state)
+// datasets returns the union of the tables of a kind, jobs or job_status, of all datasets
+func (env *asyncWorkerTestEnv) datasets(kind string) string {
+	rows, err := env.pg.DB.Query(`SELECT tablename FROM pg_tables WHERE tablename LIKE $1`, env.prefix+"_"+kind+"_%")
 	require.NoError(env.t, err)
 	defer func() { _ = rows.Close() }()
-	var ids []int64
+	var tables []string
 	for rows.Next() {
-		var id int64
-		require.NoError(env.t, rows.Scan(&id))
-		ids = append(ids, id)
+		var table string
+		require.NoError(env.t, rows.Scan(&table))
+		tables = append(tables, fmt.Sprintf("SELECT * FROM %q", table))
 	}
 	require.NoError(env.t, rows.Err())
+	return "(" + strings.Join(tables, " UNION ALL ") + ")"
+}
+
+// lastStatus is the state and attempt of the last status of a job. A job without status has an empty state.
+type lastStatus struct {
+	state   string
+	attempt int
+}
+
+// lastStatuses returns the last status of each job of the destination
+func (env *asyncWorkerTestEnv) lastStatuses(destinationID string) map[int64]lastStatus {
+	rows, err := env.pg.DB.Query(fmt.Sprintf(`SELECT j.job_id, coalesce(s.job_state, ''), coalesce(s.attempt, 0) FROM %s j
+		LEFT JOIN (SELECT DISTINCT ON (job_id) job_id, job_state, attempt FROM %s s ORDER BY job_id, id DESC) s ON s.job_id = j.job_id
+		WHERE j.parameters->>'destination_id' = $1`, env.datasets("jobs"), env.datasets("job_status")), destinationID)
+	require.NoError(env.t, err)
+	defer func() { _ = rows.Close() }()
+	statuses := map[int64]lastStatus{}
+	for rows.Next() {
+		var id int64
+		var status lastStatus
+		require.NoError(env.t, rows.Scan(&id, &status.state, &status.attempt))
+		statuses[id] = status
+	}
+	require.NoError(env.t, rows.Err())
+	return statuses
+}
+
+// jobsInState returns the IDs of the destination's jobs whose last status is the given state
+func (env *asyncWorkerTestEnv) jobsInState(destinationID string, states ...string) []int64 {
+	ids := lo.Keys(lo.PickBy(env.lastStatuses(destinationID), func(_ int64, s lastStatus) bool { return slices.Contains(states, s.state) }))
+	slices.Sort(ids)
 	return ids
 }
 
-// everFailed returns true if any job of the destination ever had a failed status
-func (env *asyncWorkerTestEnv) everFailed(destinationID string) bool {
-	var n int
-	require.NoError(env.t, env.pg.DB.QueryRow(fmt.Sprintf(`SELECT count(*) FROM %[1]q s JOIN %[2]q j ON s.job_id = j.job_id
-		WHERE j.parameters->>'destination_id' = $1 AND s.job_state = 'failed'`, env.prefix+"_job_status_1", env.prefix+"_jobs_1"), destinationID).Scan(&n))
-	return n > 0
+// failures returns the number of failed statuses of each job of the destination that ever failed
+func (env *asyncWorkerTestEnv) failures(destinationID string) map[int64]int {
+	rows, err := env.pg.DB.Query(fmt.Sprintf(`SELECT s.job_id, count(*) FROM %s s JOIN %s j ON s.job_id = j.job_id
+		WHERE j.parameters->>'destination_id' = $1 AND s.job_state = 'failed' GROUP BY s.job_id`, env.datasets("job_status"), env.datasets("jobs")), destinationID)
+	require.NoError(env.t, err)
+	defer func() { _ = rows.Close() }()
+	failures := map[int64]int{}
+	for rows.Next() {
+		var id int64
+		var n int
+		require.NoError(env.t, rows.Scan(&id, &n))
+		failures[id] = n
+	}
+	require.NoError(env.t, rows.Err())
+	return failures
 }
 
 func (env *asyncWorkerTestEnv) uploadsOf(destinationID string) [][]int64 {
@@ -311,7 +406,7 @@ func (env *asyncWorkerTestEnv) set(f func()) {
 func (env *asyncWorkerTestEnv) requireSamples(statuses ...string) {
 	env.t.Helper()
 	jobOf := map[string]int64{} // payload -> job ID
-	rows, err := env.pg.DB.Query(fmt.Sprintf(`SELECT job_id, event_payload FROM %q`, env.prefix+"_jobs_1"))
+	rows, err := env.pg.DB.Query(fmt.Sprintf(`SELECT job_id, event_payload FROM %s j`, env.datasets("jobs")))
 	require.NoError(env.t, err)
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
@@ -327,13 +422,102 @@ func (env *asyncWorkerTestEnv) requireSamples(statuses ...string) {
 			jobID, ok := jobOf[string(m.StatusDetail.SampleEvent)]
 			require.True(env.t, ok, "the sample event of a %s report is the payload of a job", m.StatusDetail.Status)
 			var n int
-			require.NoError(env.t, env.pg.DB.QueryRow(fmt.Sprintf(`SELECT count(*) FROM %q WHERE job_id = $1 AND job_state = $2`, env.prefix+"_job_status_1"),
+			require.NoError(env.t, env.pg.DB.QueryRow(fmt.Sprintf(`SELECT count(*) FROM %s s WHERE job_id = $1 AND job_state = $2`, env.datasets("job_status")),
 				jobID, m.StatusDetail.Status).Scan(&n))
 			require.Positive(env.t, n, "the sample event of a %s report is the payload of a job that had that status", m.StatusDetail.Status)
 			reported = append(reported, m.StatusDetail.Status)
 		}
 	})
 	require.Subset(env.t, reported, statuses)
+}
+
+// setStatuses writes a status for each of the unprocessed jobs with the given IDs
+func (env *asyncWorkerTestEnv) setStatuses(ids []int64, status func(job *jobsdb.JobT, i int) *jobsdb.JobStatusT) {
+	res, err := env.db.GetUnprocessed(context.Background(), jobsdb.GetQueryParams{CustomValFilters: []string{asyncWorkerTestDestType}, JobsLimit: 1000})
+	require.NoError(env.t, err)
+	jobs := lo.Filter(res.Jobs, func(job *jobsdb.JobT, _ int) bool { return slices.Contains(ids, job.JobID) })
+	require.Len(env.t, jobs, len(ids))
+	require.NoError(env.t, env.db.UpdateJobStatus(context.Background(), lo.Map(jobs, status)))
+}
+
+// outcomes of the fake destination for a job, besides job states
+const (
+	leftOut    = ""            // the manager leaves the job out of the outcome
+	importLost = "import lost" // the job goes to an import whose ID can't be found
+)
+
+// destination makes the managers give each job the outcome that atUpload, then atImport, return for it, given the
+// number of its earlier uploads: a job state, leftOut, or importLost at upload. It also requires that no job goes out
+// before an older job that waits to be retried.
+func (env *asyncWorkerTestEnv) destination(atUpload, atImport func(jobID int64, earlier int) string) {
+	uploads := map[int64]int{} // job ID -> uploads so far
+	retrying := map[int64]bool{}
+	env.set(func() {
+		env.upload = func(_ context.Context, destinationID string, ids []int64) asynccommon.AsyncUploadOutput {
+			env.mu.Lock()
+			defer env.mu.Unlock()
+			for id := range retrying {
+				assert.True(env.t, slices.Contains(ids, id) || id > slices.Max(ids), "job %d goes out before the older job %d, which waits to be retried", slices.Max(ids), id)
+			}
+			out := asynccommon.AsyncUploadOutput{DestinationID: destinationID, FailedReason: "failed", AbortReason: "aborted"}
+			var lost bool
+			for _, id := range ids {
+				delete(retrying, id)
+				switch atUpload(id, uploads[id]) {
+				case jobsdb.Succeeded.State:
+					out.SucceededJobIDs = append(out.SucceededJobIDs, id)
+				case jobsdb.Failed.State:
+					out.FailedJobIDs = append(out.FailedJobIDs, id)
+					retrying[id] = true
+				case jobsdb.Aborted.State:
+					out.AbortJobIDs = append(out.AbortJobIDs, id)
+				case leftOut:
+					retrying[id] = true
+				case importLost:
+					lost = true
+					fallthrough
+				case jobsdb.Importing.State:
+					out.ImportingJobIDs = append(out.ImportingJobIDs, id)
+				}
+				uploads[id]++
+			}
+			if len(out.ImportingJobIDs) > 0 {
+				out.ImportingParameters = fmt.Appendf(nil, `{"importId":"import-%d-%d"}`, ids[0], uploads[ids[0]])
+			}
+			if lost {
+				out.ImportingParameters = []byte(`{"importIdRef":"lost"}`)
+				for _, id := range out.ImportingJobIDs {
+					retrying[id] = true
+				}
+			}
+			return out
+		}
+		env.poll = func(context.Context, string, asynccommon.AsyncPoll) asynccommon.PollStatusResponse {
+			return asynccommon.PollStatusResponse{StatusCode: http.StatusOK, Complete: true, HasFailed: true}
+		}
+		env.uploadStats = func(_ string, input asynccommon.GetUploadStatsInput) asynccommon.GetUploadStatsResponse {
+			env.mu.Lock()
+			defer env.mu.Unlock()
+			meta := asynccommon.EventStatMeta{FailedReasons: map[int64]string{}, AbortedReasons: map[int64]string{}}
+			for _, job := range input.ImportingList {
+				id := job.JobID
+				switch atImport(id, uploads[id]-1) {
+				case jobsdb.Succeeded.State:
+					meta.SucceededKeys = append(meta.SucceededKeys, id)
+				case jobsdb.Failed.State:
+					meta.FailedKeys = append(meta.FailedKeys, id)
+					meta.FailedReasons[id] = "failed"
+					retrying[id] = true
+				case jobsdb.Aborted.State:
+					meta.AbortedKeys = append(meta.AbortedKeys, id)
+					meta.AbortedReasons[id] = "aborted"
+				case leftOut:
+					retrying[id] = true
+				}
+			}
+			return asynccommon.GetUploadStatsResponse{StatusCode: http.StatusOK, Metadata: meta}
+		}
+	})
 }
 
 // asyncFiles returns the local files of async destinations
@@ -369,7 +553,7 @@ func TestAsyncWorker(t *testing.T) {
 		uploads := env.uploadsOf(dest)
 		require.Equal(t, []int{10, 10, 10, 5}, lo.Map(uploads, func(u []int64, _ int) int { return len(u) }))
 		require.True(t, slices.IsSorted(slices.Concat(uploads...)), "batches go out in job ID order")
-		require.False(t, env.everFailed(dest), "no job is marked failed because its batch was full")
+		require.Empty(t, env.failures(dest), "no job is marked failed because its batch was full")
 	})
 
 	t.Run("with a backlog, a worker continues without waiting for a ping", func(t *testing.T) {
@@ -515,11 +699,15 @@ func TestAsyncWorker(t *testing.T) {
 		env := newAsyncWorkerTestEnv(t, pg, 1)
 		env.storeJobs(env.dests[0], 20)
 		w := env.newWorker()
-		require.Len(t, w.getJobs(), 10)
+		fetchable := func() int {
+			jobs, _ := w.getJobs(t.Context(), w.batch)
+			return len(jobs)
+		}
+		require.Equal(t, 10, fetchable())
 		w.batch.jobs = make([]*jobsdb.JobT, 3)
-		require.Len(t, w.getJobs(), 7)
+		require.Equal(t, 7, fetchable())
 		w.batch.size = w.batch.limits.bytes - 1
-		require.Len(t, w.getJobs(), 1)
+		require.Equal(t, 1, fetchable())
 	})
 
 	t.Run("a batch that is old enough takes the jobs that arrived while it waited", func(t *testing.T) {
@@ -1306,7 +1494,497 @@ func TestAsyncWorkerBatchLimits(t *testing.T) {
 		"ELOQUA": {jobs: 10, bytes: 100},
 		"SFTP":   {bytes: 100},
 	} {
-		w := &asyncWorker{brt: &Handle{destType: destType, maxEventsInABatch: 10, maxPayloadSizeInBytes: 100, asyncPayloadsOnDisk: config.SingleValueLoader(false)}}
+		w := &asyncWorker{brt: &Handle{destType: destType, maxEventsInABatch: config.SingleValueLoader(10), maxPayloadSizeInBytes: config.SingleValueLoader(100), asyncPayloadsOnDisk: config.SingleValueLoader(false)}}
 		require.Equal(t, limits, w.newBatch().limits, destType)
 	}
+}
+
+// outcomeTiming is when the outcome of the batch in flight lands, relative to the fill of the next batch. Above zero,
+// the fill waits before the read with that number until the statuses of the outcome are written.
+type outcomeTiming int
+
+const (
+	outcomeAfterFill  outcomeTiming = iota // the manager returns the outcome once the fill has ended
+	outcomeBeforeFill                      // the fill reads only once the statuses of the outcome are written
+	outcomeDuringFill                      // the fill reads once, then waits for the statuses of the outcome
+)
+
+// prefetchRun is what a run of runPrefetch leaves
+type prefetchRun struct {
+	uploads  [][]int64
+	statuses map[int64]lastStatus
+	failures map[int64]int
+	reported map[string]int64 // job count by reported status
+	fills    int
+}
+
+// runPrefetch prepares a fresh environment with setup, then runs a worker until all jobs are succeeded or aborted, with
+// reads smaller than a batch that stop at a dataset limit. A batch that the worker stops filling goes out at
+// once. With prefetch, the outcome of the batch in flight lands at the given time relative to the fill.
+func runPrefetch(t *testing.T, pg *postgres.Resource, prefetch bool, timing outcomeTiming, uploadInterval time.Duration, setup func(env *asyncWorkerTestEnv)) prefetchRun {
+	env := newAsyncWorkerTestEnv(t, pg, 1)
+	dest := env.dests[0]
+	config.Set("RUDDER_TMPDIR", t.TempDir())
+	config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.payloadsOnDisk", true)
+	config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.prefetch", prefetch)
+	config.Set("BatchRouter."+asyncWorkerTestDestType+".pollStatusLoopSleep", "1ms")
+	config.Set("BatchRouter.asyncUploadTimeout", cmp.Or(uploadInterval, time.Hour).String())
+	config.Set("BatchRouter.jobQueryBatchSize", 4)
+	config.Set("JobsDB.dsLimit", 1)
+	setup(env)
+	w := env.newWorker()
+
+	var run prefetchRun
+	inFlight := func() []int64 { return env.jobsInState(dest, jobsdb.Executing.State, jobsdb.Importing.State) }
+	var fill context.Context // of the fill that the hook last saw
+	var reads int
+	var batch []int64 // the jobs in flight when the fill started
+	holding := make(chan struct{}, 1)
+	w.beforeFillRead = func(ctx context.Context) {
+		if ctx != fill {
+			fill, reads, batch = ctx, 0, inFlight()
+			run.fills++
+		}
+		if reads++; reads == int(timing) {
+			holding <- struct{}{}
+			for ctx.Err() == nil && len(lo.Intersect(batch, inFlight())) > 0 {
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}
+	var seen *asyncNext // the next batch whose fill an outcome waited for
+	env.set(func() {
+		env.beforeOutcome = func() {
+			next := w.next
+			if next == nil || next == seen {
+				return
+			}
+			seen = next
+			assert.True(t, w.cb.IsClosed(), "a next batch fills only while the breaker is closed")
+			if timing == outcomeAfterFill {
+				<-next.done
+				return
+			}
+			select { // until the fill holds, unless it ends first
+			case <-holding:
+			case <-next.done:
+			}
+		}
+	})
+
+	require.Eventually(t, func() bool {
+		if !w.Work() {
+			w.batch.createdAt = time.Time{}
+		}
+		return lo.EveryBy(lo.Values(env.lastStatuses(dest)), func(s lastStatus) bool {
+			return s.state == jobsdb.Succeeded.State || s.state == jobsdb.Aborted.State
+		})
+	}, time.Minute, time.Millisecond)
+	w.Stop()
+	files, err := asyncFiles()
+	require.NoError(t, err)
+	require.Empty(t, files, "the files of each batch are removed")
+
+	run.uploads, run.statuses, run.failures = env.uploadsOf(dest), env.lastStatuses(dest), env.failures(dest)
+	run.reported = map[string]int64{}
+	env.set(func() {
+		for _, m := range env.reports {
+			run.reported[m.StatusDetail.Status] += m.StatusDetail.Count
+		}
+	})
+	return run
+}
+
+// requireSameRuns requires that two runs uploaded the same batches, in the same order, and left the same statuses and
+// reports
+func requireSameRuns(t *testing.T, want, got prefetchRun) {
+	t.Helper()
+	require.Equal(t, want.uploads, got.uploads, "batches")
+	require.Equal(t, want.statuses, got.statuses, "last statuses")
+	require.Equal(t, want.reported, got.reported, "reported job counts")
+}
+
+// weighted is an outcome and its chance in percent
+type weighted struct {
+	outcome string
+	percent int
+}
+
+// randomOutcomes returns outcomes picked at random with their chances, the same for the same source, job and earlier
+// uploads, and the final outcome once a job was uploaded twice
+func randomOutcomes(source uint64, outcomes []weighted, final string) func(jobID int64, earlier int) string {
+	return func(jobID int64, earlier int) string {
+		if earlier >= 2 {
+			return final
+		}
+		n := rand.New(rand.NewPCG(source, uint64(jobID)<<2|uint64(earlier))).IntN(100)
+		for _, o := range outcomes {
+			if n < o.percent {
+				return o.outcome
+			}
+			n -= o.percent
+		}
+		return final
+	}
+}
+
+func TestAsyncWorkerPrefetch(t *testing.T) {
+	pool, err := dockertest.NewPool("")
+	require.NoError(t, err)
+	pg, err := postgres.Setup(pool, t)
+	require.NoError(t, err)
+	require.NoError(t, (&migrator.Migrator{Handle: pg.DB, MigrationsTable: "node_migrations"}).Migrate("node"))
+
+	succeeded, failed, aborted, importing := jobsdb.Succeeded.State, jobsdb.Failed.State, jobsdb.Aborted.State, jobsdb.Importing.State
+	always := func(outcome string) func(int64, int) string { return func(int64, int) string { return outcome } }
+	// once gives outcome to the jobs that match on their first upload, and otherwise to the rest
+	once := func(match func(jobID int64) bool, outcome, otherwise string) func(int64, int) string {
+		return func(jobID int64, earlier int) string {
+			if earlier == 0 && match(jobID) {
+				return outcome
+			}
+			return otherwise
+		}
+	}
+	every := func(n int64) func(int64) bool { return func(jobID int64) bool { return jobID%n == 0 } }
+	is := func(id int64) func(int64) bool { return func(jobID int64) bool { return jobID == id } }
+	scenarios := []struct {
+		name               string
+		store              func(env *asyncWorkerTestEnv) // the jobs, if not a backlog of 45 jobs in 3 datasets
+		atUpload, atImport func(jobID int64, earlier int) string
+		setup              func(env *asyncWorkerTestEnv) // run after the jobs are stored and the outcomes are set
+		noBacklog          bool
+		check              func(t *testing.T, timing outcomeTiming, on prefetchRun)
+	}{
+		{
+			name:      "without a backlog, nothing is prefetched",
+			store:     func(env *asyncWorkerTestEnv) { env.storeJobs(env.dests[0], 5) },
+			atUpload:  always(importing),
+			atImport:  always(succeeded),
+			noBacklog: true,
+		},
+		{
+			name:     "all jobs succeed",
+			atUpload: always(succeeded),
+		},
+		{
+			name:     "some jobs fail at upload, and the rest go to an import",
+			atUpload: once(every(7), failed, importing),
+			atImport: always(succeeded),
+		},
+		{
+			name:     "some jobs fail in the import",
+			atUpload: always(importing),
+			atImport: once(every(6), failed, succeeded),
+		},
+		{
+			name:     "the manager leaves jobs out of the outcome",
+			atUpload: once(every(9), leftOut, importing),
+			atImport: once(every(8), leftOut, succeeded),
+		},
+		{
+			name:     "the ID of an import can't be found",
+			atUpload: once(is(15), importLost, importing),
+			atImport: always(succeeded),
+		},
+		{
+			name: "all jobs fail, so the breaker opens, and nothing is prefetched until it closes",
+			atUpload: func(jobID int64, earlier int) string {
+				if jobID <= 10 && earlier < 2 {
+					return failed
+				}
+				return importing
+			},
+			atImport: always(succeeded),
+			setup:    func(*asyncWorkerTestEnv) { config.Set("BatchRouter.maxConsecutiveFailures", 2) },
+		},
+		{
+			name:     "jobs that the destination aborts don't throw the next batch away",
+			atUpload: once(every(5), aborted, importing),
+			atImport: always(succeeded),
+			check: func(t *testing.T, _ outcomeTiming, on prefetchRun) {
+				require.Empty(t, on.failures, "no next batch was thrown away")
+			},
+		},
+		{
+			name: "jobs that a fetch aborts sit in the middle of the backlog",
+			store: func(env *asyncWorkerTestEnv) {
+				dest := env.dests[0]
+				env.storeJobs(dest, 15)
+				env.storeSourceJobs("disconnected", dest, 3)
+				env.rotate()
+				env.storeJobs(dest, 27)
+			},
+			atUpload: once(is(12), failed, importing),
+			atImport: always(succeeded),
+			setup: func(env *asyncWorkerTestEnv) {
+				env.set(func() {
+					env.transform = func(job *jobsdb.JobT) error {
+						if job.JobID == 25 {
+							return errors.New("invalid job")
+						}
+						return nil
+					}
+				})
+			},
+			check: func(t *testing.T, _ outcomeTiming, on prefetchRun) {
+				ids := lo.Keys(lo.PickBy(on.statuses, func(_ int64, s lastStatus) bool { return s.state == aborted }))
+				slices.Sort(ids)
+				require.Equal(t, []int64{16, 17, 18, 25}, ids)
+			},
+		},
+		{
+			name:     "new jobs arrive while a batch is in flight",
+			atUpload: once(is(3), failed, importing),
+			atImport: always(succeeded),
+			setup: func(env *asyncWorkerTestEnv) {
+				env.set(func() {
+					upload, stored := env.upload, false
+					env.upload = func(ctx context.Context, destinationID string, ids []int64) asynccommon.AsyncUploadOutput {
+						if !stored {
+							stored = true
+							env.storeJobs(destinationID, 10)
+						}
+						return upload(ctx, destinationID, ids)
+					}
+				})
+			},
+		},
+		{
+			name:     "a thrown-away batch holds a job on its last retry, a job past its retry window, and a job never tried",
+			atUpload: once(is(5), failed, importing),
+			atImport: always(succeeded),
+			setup: func(env *asyncWorkerTestEnv) {
+				config.Set("BatchRouter.maxFailedCountForJob", 3)
+				config.Set("BatchRouter.retryTimeWindow", "1h")
+				env.setStatuses([]int64{12, 13}, func(job *jobsdb.JobT, i int) *jobsdb.JobStatusT {
+					status := executingStatus(job)
+					status.JobState, status.AttemptNum, status.ErrorCode = failed, 2+i, "500"
+					status.ErrorResponse = routerutils.EnhanceJsonWithTime(time.Now().Add(-2*time.Hour), "firstAttemptedAt", []byte(`{}`))
+					return status
+				})
+			},
+			check: func(t *testing.T, timing outcomeTiming, on prefetchRun) {
+				for id, want := range map[int64]lastStatus{12: {succeeded, 3}, 13: {succeeded, 4}, 14: {succeeded, 1}} {
+					require.Equal(t, want, on.statuses[id], "job %d is retried with its attempts, not aborted", id)
+				}
+				if timing != outcomeBeforeFill {
+					require.Equal(t, 1, on.failures[14], "the next batch held job 14 when it was thrown away")
+				}
+			},
+		},
+		{
+			name:     "the pod is short of memory",
+			atUpload: once(is(7), failed, importing),
+			atImport: always(succeeded),
+			setup: func(env *asyncWorkerTestEnv) {
+				var reads atomic.Int64
+				env.adaptiveLimit = func(limit int64) int64 {
+					if reads.Add(1)%2 == 0 {
+						return limit / 2
+					}
+					return limit
+				}
+			},
+		},
+		{
+			name:     "after a restart, the imports in progress finish before anything is read",
+			atUpload: once(is(13), failed, importing),
+			atImport: always(succeeded),
+			setup: func(env *asyncWorkerTestEnv) {
+				dest := env.dests[0]
+				env.setStatuses(lo.RangeFrom(int64(1), 10), func(job *jobsdb.JobT, i int) *jobsdb.JobStatusT {
+					status := executingStatus(job)
+					status.JobState, status.ErrorCode, status.Parameters = importing, "200", fmt.Appendf(nil, `{"importId":"found-%d"}`, i/5)
+					return status
+				})
+				env.set(func() {
+					poll := env.poll
+					env.poll = func(ctx context.Context, destinationID string, input asynccommon.AsyncPoll) asynccommon.PollStatusResponse {
+						if strings.HasPrefix(input.ImportId, "found") {
+							assert.Empty(env.t, env.jobsInState(dest, jobsdb.Executing.State), "nothing is read while an import found at start is in progress")
+						}
+						return poll(ctx, destinationID, input)
+					}
+				})
+			},
+		},
+	}
+	for _, sc := range scenarios {
+		setup := func(env *asyncWorkerTestEnv) {
+			if sc.store != nil {
+				sc.store(env)
+			} else {
+				env.storeInDatasets(env.dests[0], 15, 15, 15)
+			}
+			env.destination(sc.atUpload, sc.atImport)
+			if sc.setup != nil {
+				sc.setup(env)
+			}
+		}
+		t.Run(sc.name, func(t *testing.T) {
+			off := runPrefetch(t, pg, false, outcomeAfterFill, 0, setup)
+			require.Zero(t, off.fills, "no next batch fills with prefetch off")
+			for _, timing := range []outcomeTiming{outcomeAfterFill, outcomeBeforeFill, outcomeDuringFill} {
+				on := runPrefetch(t, pg, true, timing, 0, setup)
+				requireSameRuns(t, off, on)
+				require.Equal(t, !sc.noBacklog, on.fills > 0, "whether a next batch was filled")
+				if sc.check != nil {
+					sc.check(t, timing, on)
+				}
+			}
+		})
+	}
+
+	uploadOutcomes := []weighted{{importing, 60}, {succeeded, 15}, {failed, 12}, {aborted, 6}, {leftOut, 5}, {importLost, 2}}
+	importOutcomes := []weighted{{succeeded, 75}, {failed, 13}, {aborted, 6}, {leftOut, 6}}
+	randomly := func(seed uint64) func(env *asyncWorkerTestEnv) {
+		return func(env *asyncWorkerTestEnv) {
+			env.storeInDatasets(env.dests[0], 20, 20, 20)
+			env.destination(randomOutcomes(2*seed, uploadOutcomes, importing), randomOutcomes(2*seed+1, importOutcomes, succeeded))
+		}
+	}
+	t.Run("with random outcomes, batches are the same with prefetch on or off", func(t *testing.T) {
+		for seed := range uint64(12) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				off := runPrefetch(t, pg, false, outcomeAfterFill, 0, randomly(seed))
+				require.Zero(t, off.fills, "no next batch fills with prefetch off")
+				requireSameRuns(t, off, runPrefetch(t, pg, true, outcomeTiming(seed%3), 0, randomly(seed)))
+			})
+		}
+	})
+	t.Run("with random outcomes and upload intervals, no job goes out before an older one that waits to be retried", func(t *testing.T) {
+		for seed := uint64(100); seed < 106; seed++ {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				runPrefetch(t, pg, true, outcomeTiming(seed%3), time.Duration(1+seed%5)*time.Millisecond, randomly(seed))
+			})
+		}
+	})
+
+	t.Run("a thrown-away batch writes back the status that each job had before the fill, as failed", func(t *testing.T) {
+		env := newAsyncWorkerTestEnv(t, pg, 1)
+		dest := env.dests[0]
+		config.Set("RUDDER_TMPDIR", t.TempDir())
+		config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.payloadsOnDisk", true)
+		config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.prefetch", true)
+		env.storeJobs(dest, 3)
+		failedBefore := fmt.Sprintf(`{"error":"rejected","firstAttemptedAt":%q}`, time.Now().Add(-2*time.Hour).Format(misc.RFC3339Milli))
+		env.setStatuses([]int64{2}, func(job *jobsdb.JobT, _ int) *jobsdb.JobStatusT {
+			status := executingStatus(job)
+			status.JobState, status.AttemptNum, status.ErrorCode, status.ErrorResponse = failed, 2, "500", []byte(failedBefore)
+			return status
+		})
+		w := env.newWorker()
+		w.backlog = true
+		w.startFill(time.Hour)
+		<-w.next.done
+		require.Len(t, env.jobsInState(dest, jobsdb.Executing.State), 3)
+		w.discardNext()
+
+		type status struct {
+			state, code, response string
+			attempt               int
+		}
+		lastStatus := func(jobID int64) (s status) {
+			require.NoError(t, pg.DB.QueryRow(fmt.Sprintf(`SELECT job_state, error_code, error_response::text, attempt FROM %s s
+				WHERE job_id = $1 ORDER BY id DESC LIMIT 1`, env.datasets("job_status")), jobID).Scan(&s.state, &s.code, &s.response, &s.attempt))
+			return s
+		}
+		got := lastStatus(2)
+		require.JSONEq(t, failedBefore, got.response)
+		require.Equal(t, status{state: failed, code: "500", response: got.response, attempt: 2}, got, "a job that failed before")
+		require.Equal(t, status{state: failed, response: "{}"}, lastStatus(3), "a job never tried")
+		env.set(func() { require.Empty(t, env.reports) })
+		files, err := asyncFiles()
+		require.NoError(t, err)
+		require.Empty(t, files)
+	})
+
+	t.Run("short of memory, a fill stops after its read, and the next upload starts no fill", func(t *testing.T) {
+		env := newAsyncWorkerTestEnv(t, pg, 1)
+		dest := env.dests[0]
+		config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.prefetch", true)
+		config.Set("BatchRouter.asyncUploadTimeout", "1h")
+		config.Set("BatchRouter.jobQueryBatchSize", 4)
+		var short atomic.Bool
+		env.adaptiveLimit = func(limit int64) int64 {
+			if short.Load() {
+				return limit / 2
+			}
+			return limit
+		}
+		env.storeJobs(dest, 30)
+		w := env.newWorker()
+		var reads atomic.Int64
+		w.beforeFillRead = func(context.Context) {
+			reads.Add(1)
+			short.Store(true)
+		}
+
+		w.Work()
+		require.EqualValues(t, 1, reads.Load())
+		require.Len(t, w.batch.jobs, 4, "the worker took the next batch, with the jobs of one read")
+		require.Eventually(t, func() bool {
+			w.Work()
+			return len(env.uploadsOf(dest)) == 2
+		}, 30*time.Second, time.Millisecond)
+		require.EqualValues(t, 1, reads.Load())
+	})
+
+	t.Run("shutdown waits for a fill, whose jobs stay executing until the next start", func(t *testing.T) {
+		env := newAsyncWorkerTestEnv(t, pg, 1)
+		dest := env.dests[0]
+		config.Set("RUDDER_TMPDIR", t.TempDir())
+		config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.payloadsOnDisk", true)
+		config.Set("BatchRouter."+asyncWorkerTestDestType+".asyncWorker.prefetch", true)
+		config.Set("BatchRouter.asyncUploadTimeout", "1h")
+		config.Set("BatchRouter.jobQueryBatchSize", 4)
+		env.importAll()
+		env.pollWith(asynccommon.PollStatusResponse{InProgress: true})
+		env.storeJobs(dest, 25)
+		brt, stop := env.setup()
+		ctx, cancel := context.WithCancel(t.Context())
+		w := brt.asyncWorkerSupplier(ctx)(dest).(*asyncWorker)
+		held, release := make(chan struct{}), make(chan struct{})
+		unblock := env.releaser(release)
+		var reads int
+		w.beforeFillRead = func(context.Context) {
+			if reads++; reads == 2 {
+				close(held)
+				<-release
+			}
+		}
+
+		w.Work()
+		<-held
+		cancel()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			w.Stop()
+		}()
+		require.Never(t, func() bool {
+			select {
+			case <-stopped:
+				return true
+			default:
+				return false
+			}
+		}, 200*time.Millisecond, 20*time.Millisecond)
+		unblock()
+		<-stopped
+		stop()
+		require.Len(t, env.jobsInState(dest, importing), 10)
+		require.Len(t, env.jobsInState(dest, jobsdb.Executing.State), 4, "a migration waits for the jobs of the next batch")
+		files, err := asyncFiles()
+		require.NoError(t, err)
+		require.Len(t, files, 3, "the payloads of the import, and the files of the next batch")
+
+		env.db.FailExecuting() // as the next start does
+		config.Set("BatchRouter.asyncUploadTimeout", "200ms")
+		env.pollWith(asynccommon.PollStatusResponse{StatusCode: http.StatusOK, Complete: true})
+		env.start()
+		env.requireJobsInState(dest, succeeded, 25)
+		require.Equal(t, [][]int64{lo.RangeFrom(int64(1), 10), lo.RangeFrom(int64(11), 10), lo.RangeFrom(int64(21), 5)}, env.uploadsOf(dest))
+	})
 }

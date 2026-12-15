@@ -1454,24 +1454,35 @@ func TestCacheScenarios(t *testing.T) {
 
 		require.NoError(t, dbWithOneLimit.Store(context.Background(), generateJobs(3, "")))
 
+		triggerAddNewDS <- time.Now()
+		require.Eventually(
+			t,
+			func() bool {
+				return len(dbWithOneLimit.getDSListSnapshot()) == 3
+			},
+			time.Second, time.Millisecond,
+			"expected cache to be auto-updated with DS list length 3")
+
+		require.NoError(t, dbWithOneLimit.Store(context.Background(), generateJobs(4, "")))
+
 		res, err = dbWithOneLimit.GetUnprocessed(context.Background(), GetQueryParams{CustomValFilters: []string{customVal}, JobsLimit: 100})
 		require.NoError(t, err)
 		fmt.Println("res jobs:", len(res.Jobs))
 		return res
 	}
 
-	t.Run("Test cache with ds limit as one", func(t *testing.T) {
+	t.Run("Test cache with ds limit as one, which reads two datasets", func(t *testing.T) {
 		limit := 1
 		jobs := checkDSLimitJobs(t, limit)
 		fmt.Println("jobs:", jobs)
-		require.Equal(t, 2, len(jobs.Jobs)) // Should return only 2 jobs since ds limit is 1
+		require.Equal(t, 5, len(jobs.Jobs)) // the jobs of the first two datasets
 		require.True(t, jobs.DSLimitsReached)
 	})
 
 	t.Run("Test cache with no ds limit i.e. using default limit", func(t *testing.T) {
 		limit := -1
 		jobs := checkDSLimitJobs(t, limit)
-		require.Equal(t, 5, len(jobs.Jobs)) // Should return all jobs since there is no ds limit
+		require.Equal(t, 9, len(jobs.Jobs)) // Should return all jobs since there is no ds limit
 		require.False(t, jobs.DSLimitsReached)
 	})
 
