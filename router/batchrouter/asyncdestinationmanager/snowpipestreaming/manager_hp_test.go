@@ -242,12 +242,12 @@ func (f *fakeHP) appendsOf(table string) []fakeAppend {
 	return out
 }
 
-// rejectRows makes Snowflake report one more rejected row on the table's channel, in the append ending at offset.
-func rejectRows(api *fakeHP, table, offset string) {
+// rejectRows makes Snowflake report one more rejected row on the TRACKS channel, in the append ending at offset.
+func rejectRows(api *fakeHP, offset string) {
 	api.mu.Lock()
 	defer api.mu.Unlock()
 	for k, ch := range api.channels {
-		if strings.HasPrefix(k, table+"-STREAMING/") {
+		if strings.HasPrefix(k, "TRACKS-STREAMING/") {
 			ch.rowErrors++
 			ch.lastErrorOffset = offset
 		}
@@ -544,7 +544,7 @@ func TestManagerV2(t *testing.T) {
 		require.Len(t, infos, 1)
 		require.Equal(t, importInfo{
 			ChannelID: "dest-1-rudder-0", Offset: "1003", FirstOffset: "1001", Table: "TRACKS", Count: 3, Version: versionHP, Schema: "RUDDER", Database: "DB", Account: "XY12345",
-			ChunkEnds: []int64{1003}, ChunkRows: []int{3}, RowsErrorBaseline: lo.ToPtr(int64(0)),
+			ChunkEnds: []int64{1003}, ChunkRows: []int{3}, RowsErrorBaseline: new(int64(0)),
 		}, *infos[0])
 
 		appends := api.appendsOf("TRACKS")
@@ -1542,7 +1542,7 @@ func TestManagerV2RejectionsUntilTheBatchSettles(t *testing.T) {
 		file, jobIDs := writeBatch(t, track(1), page)
 		importID, _ := importIDOf(t, upload(m, file, jobIDs))
 		api.commitTable("TRACKS", 1)
-		rejectRows(api, "TRACKS", "1")
+		rejectRows(api, "1")
 		require.True(t, poll(m, importID).InProgress, "TRACKS is aborted, PAGES not committed yet")
 
 		// batchrouter rebuilds the manager when the destination's config changes.
@@ -1561,7 +1561,7 @@ func TestManagerV2RejectionsUntilTheBatchSettles(t *testing.T) {
 		file, jobIDs := writeBatch(t, track(1), track(2))
 		importID, _ := importIDOf(t, upload(m, file, jobIDs))
 		api.commit()
-		rejectRows(api, "TRACKS", "2")
+		rejectRows(api, "2")
 		require.True(t, poll(m, importID).HasFailed)
 
 		// e.g. batchrouter failed to write the jobs' statuses, and polls the import again.
@@ -1582,7 +1582,7 @@ func TestManagerV2RejectionsUntilTheBatchSettles(t *testing.T) {
 		m := newTestManagerV2(t, api, wh, stats.NOP, nil, withClock(func() time.Time { return now }))
 		file, jobIDs := writeBatch(t, track(1), track(2))
 		importID, _ := importIDOf(t, upload(m, file, jobIDs))
-		rejectRows(api, "TRACKS", "2")
+		rejectRows(api, "2")
 		require.True(t, poll(m, importID).InProgress, "the rejection is recorded, the rows aren't committed yet")
 
 		// Past the stuck threshold, the import fails and its channel is reopened; the rows commit just before.
@@ -1640,7 +1640,7 @@ func TestManagerV2ChunkEnds(t *testing.T) {
 		file, jobIDs := writeBatch(t, track(1), track(2), track(3))
 		importID, _ := importIDOf(t, upload(m, file, jobIDs))
 		api.commit()
-		rejectRows(api, "TRACKS", "2")
+		rejectRows(api, "2")
 		res := poll(m, importID)
 		require.True(t, res.HasFailed)
 		st := uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
@@ -1655,7 +1655,7 @@ func TestManagerV2ChunkEnds(t *testing.T) {
 		file, jobIDs := writeBatch(t, track(1), track(2), track(3))
 		importID, _ := importIDOf(t, upload(m, file, jobIDs))
 		api.commit()
-		rejectRows(api, "TRACKS", "3")
+		rejectRows(api, "3")
 
 		restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
 		res := poll(restarted, importID)

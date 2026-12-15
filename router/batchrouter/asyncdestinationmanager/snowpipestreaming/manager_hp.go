@@ -1313,7 +1313,7 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, info *uploadI
 		res.imported = m.newImportInfo(ch, table, res.importingJobs[0], res.importingJobs[n-1], n)
 		res.imported.UnconfirmedOffset = unconfirmed
 		res.imported.ChunkEnds, res.imported.ChunkRows = chunkBounds(sent, jobIDs, n)
-		res.imported.RowsErrorBaseline = lo.ToPtr(ch.rowsErrorBaseline)
+		res.imported.RowsErrorBaseline = new(ch.rowsErrorBaseline)
 	}
 	return res, reopened
 }
