@@ -2285,7 +2285,10 @@ func runWarehouseServer(
 	if err := warehouseApp.Setup(ctx); err != nil {
 		return fmt.Errorf("setting up warehouse: %w", err)
 	}
-	if err := warehouseApp.Run(ctx); err != nil {
+	err := warehouseApp.Run(ctx)
+	// stops reporting after the warehouse returns, as the runner does: the mock's config subscription ends only then
+	mainApp.Features().Reporting.Stop()
+	if err != nil {
 		return fmt.Errorf("running warehouse: %w", err)
 	}
 
