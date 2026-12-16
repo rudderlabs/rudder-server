@@ -79,6 +79,7 @@ type DefaultReporter struct {
 	eventNamePrefixLength config.ValueLoader[int]
 	eventNameSuffixLength config.ValueLoader[int]
 	commonClient          *client.Client
+	hourly                *hourlyReporting
 
 	activeTransactionsByReportedAtMutex sync.Mutex
 	activeTransactionsByReportedAt      map[int64]int64
@@ -144,6 +145,7 @@ func NewDefaultReporter(ctx context.Context, conf *config.Config, log logger.Log
 		eventNamePrefixLength:                eventNamePrefixLength,
 		eventNameSuffixLength:                eventNameSuffixLength,
 		commonClient:                         client.New(client.RouteMetrics, conf, log, statsFactory),
+		hourly:                               configuredHourlyReporting(conf, log),
 		activeTransactionsByReportedAt:       make(map[int64]int64),
 	}
 }
@@ -199,6 +201,10 @@ func (r *DefaultReporter) DatabaseSyncer(c types.SyncerConfig) types.ReportingSy
 	}
 	return func() {
 		r.g.Go(func() error {
+			if r.hourly != nil && !r.whActionsOnly && c.Label == types.CoreReportingLabel &&
+				r.runHourlySyncer(r.ctx, dbHandle) {
+				return nil
+			}
 			r.mainLoop(r.ctx, c)
 			return nil
 		})
@@ -265,8 +271,28 @@ func (r *DefaultReporter) getReports(currentMs, aggregationIntervalMin int64, sy
 		return nil, 0, errBlockedByActiveTransactions
 	}
 
+	queryStart = time.Now()
+	rows, err := dbHandle.Query(reportBucketQuery(false), bucketStart, bucketEnd)
+	if err != nil {
+		panic(err)
+	}
+	r.getReportsQueryTime.Since(queryStart)
+	defer func() { _ = rows.Close() }()
+	metricReports, err := scanReports(rows)
+	if err != nil {
+		panic(err)
+	}
+	return metricReports, queryMin.Int64, nil
+}
+
+func reportBucketQuery(claimed bool) string {
 	groupByColumns := "workspace_id, namespace, instance_id, source_definition_id, source_category, source_id, destination_definition_id, destination_id, source_task_run_id, source_job_id, source_job_run_id, transformation_id, transformation_version_id, tracking_plan_id, tracking_plan_version, in_pu, pu, status, terminal_state, initial_state, status_code, event_name, event_type, error_type"
-	sqlStatement = fmt.Sprintf(`
+	var claimFilter, ordering string
+	if claimed {
+		claimFilter = " AND id IN (SELECT report_id FROM reporting_hourly_delivery_rows)"
+		ordering = " ORDER BY " + groupByColumns + ", MAX(reported_at)"
+	}
+	return fmt.Sprintf(`
     SELECT
         %s, MAX(reported_at),
         COALESCE(
@@ -282,24 +308,17 @@ func (r *DefaultReporter) getReports(currentMs, aggregationIntervalMin int64, sy
     FROM
         %s
     WHERE
-        reported_at >= $1 and reported_at < $2
+        reported_at >= $1 and reported_at < $2%s
 		GROUP BY
-        %s`, groupByColumns, ReportsTable, groupByColumns)
-	var rows *sql.Rows
-	queryStart = time.Now()
-	rows, err = dbHandle.Query(sqlStatement, bucketStart, bucketEnd)
-	if err != nil {
-		panic(err)
-	}
+        %s%s`, groupByColumns, ReportsTable, claimFilter, groupByColumns, ordering)
+}
 
-	r.getReportsQueryTime.Since(queryStart)
-	defer func() { _ = rows.Close() }()
-
+func scanReports(rows *sql.Rows) ([]*types.ReportByStatus, error) {
 	var metricReports []*types.ReportByStatus
 	for rows.Next() {
 		metricReport := types.ReportByStatus{StatusDetail: &types.StatusDetail{}}
 		var sampleEvent string
-		err = rows.Scan(
+		err := rows.Scan(
 			&metricReport.WorkspaceID, &metricReport.Namespace, &metricReport.InstanceID,
 			&metricReport.SourceDefinitionID,
 			&metricReport.SourceCategory,
@@ -324,20 +343,19 @@ func (r *DefaultReporter) getReports(currentMs, aggregationIntervalMin int64, sy
 			&metricReport.StatusDetail.Count, &metricReport.StatusDetail.ViolationCount,
 		)
 		if err != nil {
-			panic(err)
+			return nil, err
 		}
 		metricReport.StatusDetail.SampleEvent = []byte(sampleEvent)
 		metricReports = append(metricReports, &metricReport)
 	}
-	if err := rows.Err(); err != nil {
-		// Handle rows error
-		panic(err)
-	}
-
-	return metricReports, queryMin.Int64, err
+	return metricReports, rows.Err()
 }
 
 func (r *DefaultReporter) getAggregatedReports(reports []*types.ReportByStatus) []*types.Metric {
+	return r.aggregateReports(reports, false)
+}
+
+func (r *DefaultReporter) aggregateReports(reports []*types.ReportByStatus, includeSourceCategory bool) []*types.Metric {
 	metricsByGroup := map[string]*types.Metric{}
 	maxReportsCountInARequest := r.maxReportsCountInARequest.Load()
 	sampleEventBucket, _ := GetAggregationBucketMinute(reports[0].ReportedAt, int64(r.eventSamplingDuration.Load().Minutes()))
@@ -358,6 +376,9 @@ func (r *DefaultReporter) getAggregatedReports(reports []*types.ReportByStatus) 
 			report.InPU, report.PU,
 			strconv.FormatBool(report.TerminalPU), strconv.FormatBool(report.InitialPU),
 			strconv.FormatInt(report.ReportedAt, 10),
+		}
+		if includeSourceCategory {
+			groupingIdentifiers = append(groupingIdentifiers, report.SourceDefinitionID, report.SourceCategory)
 		}
 		return strings.Join(groupingIdentifiers, `::`)
 	}
@@ -462,7 +483,6 @@ func (r *DefaultReporter) mainLoop(ctx context.Context, c types.SyncerConfig) {
 					obskit.Error(ctx.Err()))
 				return ctx.Err()
 			}
-			requestChan := make(chan struct{}, r.maxConcurrentRequests.Load())
 			loopStart := time.Now()
 			currentMin := time.Now().UTC().Unix() / 60
 
@@ -507,27 +527,7 @@ func (r *DefaultReporter) mainLoop(ctx context.Context, c types.SyncerConfig) {
 			getAggregatedReportsTimer.Since(getAggregatedReportsStart)
 			getAggregatedReportsCount.Observe(float64(len(metrics)))
 
-			errGroup, errCtx := errgroup.WithContext(ctx)
-			for _, metric := range metrics {
-				if r.whActionsOnly && metric.SourceCategory != "warehouse" {
-					// if whActionsOnly is true, we only send reports for wh actions sources
-					// we silently drop all other reports
-					continue
-				}
-				metricToSend := metric
-				requestChan <- struct{}{}
-				if errCtx.Err() != nil {
-					// if any of errGroup's goroutines fail - don't send anymore requests for this batch
-					break
-				}
-				errGroup.Go(func() error {
-					err := r.sendMetric(errCtx, metricToSend)
-					<-requestChan
-					return err
-				})
-			}
-
-			err = errGroup.Wait()
+			err = r.sendMetrics(ctx, metrics, r.whActionsOnly)
 			if err != nil {
 				r.log.Errorn(`[ Reporting ]: Error sending metrics to service`, obskit.Error(err))
 			} else {
@@ -587,6 +587,24 @@ func (r *DefaultReporter) mainLoop(ctx context.Context, c types.SyncerConfig) {
 	}
 }
 
+func (r *DefaultReporter) sendMetrics(ctx context.Context, metrics []*types.Metric, warehousesOnly bool) error {
+	group, sendContext := errgroup.WithContext(ctx)
+	group.SetLimit(max(1, r.maxConcurrentRequests.Load()))
+	for _, metric := range metrics {
+		if warehousesOnly && metric.SourceCategory != "warehouse" {
+			continue
+		}
+		if sendContext.Err() != nil {
+			break
+		}
+		group.Go(func() error { return r.sendMetric(sendContext, metric) })
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 func (r *DefaultReporter) vacuum(ctx context.Context, db *sql.DB, tags stats.Tags) error {
 	defer r.stats.NewTaggedStat(StatReportingVacuumDuration, stats.TimerType, tags).RecordDuration()()
 	var (
@@ -626,6 +644,18 @@ func (r *DefaultReporter) Report(ctx context.Context, metrics []*types.PUReporte
 		return err
 	}
 
+	var databaseMinute int64
+	if r.hourly != nil {
+		var err error
+		databaseMinute, err = reportWriteMinute(ctx, txn.Tx)
+		if err != nil {
+			return err
+		}
+		if err := markHourlyInputGaps(ctx, txn.Tx, databaseMinute, metrics); err != nil {
+			return err
+		}
+	}
+
 	stmt, err := txn.PrepareContext(ctx, misc.DBCopyIn(ReportsTable,
 		"workspace_id", "namespace", "instance_id",
 		"source_definition_id",
@@ -657,6 +687,9 @@ func (r *DefaultReporter) Report(ctx context.Context, metrics []*types.PUReporte
 
 	r.activeTransactionsByReportedAtMutex.Lock()
 	reportedAt := time.Now().UTC().Unix() / 60
+	if r.hourly != nil {
+		reportedAt = databaseMinute
+	}
 	r.activeTransactionsByReportedAt[reportedAt]++
 	r.activeTransactionsByReportedAtMutex.Unlock()
 
@@ -675,7 +708,13 @@ func (r *DefaultReporter) Report(ctx context.Context, metrics []*types.PUReporte
 	})
 
 	for _, metric := range metrics {
-		workspaceID := r.configSubscriber.WorkspaceIDFromSource(metric.SourceID)
+		if metric.ReportingInputMissing {
+			continue
+		}
+		workspaceID := metric.ReportingWorkspaceID
+		if r.hourly == nil || workspaceID == "" {
+			workspaceID = r.configSubscriber.WorkspaceIDFromSource(metric.SourceID)
+		}
 		metric := *metric
 
 		if metric.SourceCategory == "warehouse" || slices.Contains(r.sourcesWithEventNameTrackingDisabled, metric.SourceID) {

@@ -2,6 +2,7 @@ package reporting
 
 import (
 	"context"
+	"slices"
 
 	"golang.org/x/sync/errgroup"
 
@@ -79,8 +80,17 @@ func NewReportingMediator(ctx context.Context, conf *config.Config, log logger.L
 }
 
 func (rm *Mediator) Report(ctx context.Context, metrics []*types.PUReportedMetric, txn *Tx) error {
+	ordinaryMetrics := metrics
+	missingInput := func(metric *types.PUReportedMetric) bool { return metric.ReportingInputMissing }
+	if slices.ContainsFunc(metrics, missingInput) {
+		ordinaryMetrics = slices.DeleteFunc(slices.Clone(metrics), missingInput)
+	}
 	for _, reporter := range rm.reporters {
-		if err := reporter.Report(ctx, metrics, txn); err != nil {
+		input := ordinaryMetrics
+		if _, ok := reporter.(*DefaultReporter); ok {
+			input = metrics
+		}
+		if err := reporter.Report(ctx, input, txn); err != nil {
 			rm.log.Errorn("error occurred while reporting metrics", obskit.Error(err))
 			return err
 		}
