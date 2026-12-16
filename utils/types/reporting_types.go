@@ -17,8 +17,9 @@ const (
 
 	SupportedTransformerApiVersion = 2
 
-	DefaultReportingEnabled = true
-	DefaultReplayEnabled    = false
+	DefaultReportingEnabled   = true
+	HourlyReportingEnabledKey = "Reporting.hourlyCompleteness.enabled"
+	DefaultReplayEnabled      = false
 )
 
 const (
@@ -198,6 +199,11 @@ type PUReportedMetric struct {
 	ConnectionDetails
 	PUDetails
 	StatusDetail *StatusDetail
+
+	// Hourly reporting uses the workspace captured with the gateway job rather
+	// than looking up ownership again after a source may have been deleted.
+	ReportingWorkspaceID  string `json:"-"`
+	ReportingInputMissing bool   `json:"-"`
 }
 
 // ErrorMetricParams holds the parameters needed for converting PUReportedMetric to EDReportsDB

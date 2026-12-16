@@ -129,6 +129,7 @@ type Handle struct {
 	dedup                      deduptypes.Dedup
 	reporting                  reportingtypes.Reporting
 	reportingEnabled           bool
+	hourlyReporting            bool
 	backgroundCtx              context.Context
 	backgroundWait             func() error
 	backgroundCancel           context.CancelFunc
@@ -448,10 +449,11 @@ func (proc *Handle) Setup(
 	proc.reporting = reporting
 	proc.destDebugger = destDebugger
 	proc.transDebugger = transDebugger
-	proc.reportingEnabled = proc.conf.GetBoolVar(reportingtypes.DefaultReportingEnabled, "Reporting.enabled")
 	if proc.conf == nil {
 		proc.conf = config.Default
 	}
+	proc.reportingEnabled = proc.conf.GetBoolVar(reportingtypes.DefaultReportingEnabled, "Reporting.enabled")
+	proc.hourlyReporting = proc.conf.GetBoolVar(false, reportingtypes.HourlyReportingEnabledKey)
 	// Stats
 	if proc.statsFactory == nil {
 		proc.statsFactory = stats.Default
@@ -1865,6 +1867,12 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 	var jobsWithMetaData []jobWithMetaData
 	var dedupBatchKeys []dedup.BatchKey
 	var dedupBatchKeysIdx int
+	var reportingWorkspaceBySource map[string]string
+	var missingReportingInput map[string]struct{}
+	if proc.hourlyReporting {
+		reportingWorkspaceBySource = make(map[string]string)
+		missingReportingInput = make(map[string]struct{})
+	}
 	for _, job := range jobList {
 		var eventParams types.EventParams
 		if err := jsonrs.Unmarshal(job.Parameters, &eventParams); err != nil {
@@ -1911,6 +1919,9 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 			}
 			proc.logger.Warnn("json parsing of event payload", logger.NewIntField("jobID", job.JobID), obskit.Error(err))
 			gatewayBatchEvent.Batch = []types.SingularEventT{}
+			if proc.hourlyReporting {
+				missingReportingInput[job.WorkspaceId] = struct{}{}
+			}
 			continue
 		}
 		requestIP := gatewayBatchEvent.RequestIP
@@ -1928,7 +1939,20 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 			if span != nil {
 				span.SetStatus(stats.SpanStatusError, "source not found for sourceId")
 			}
+			if proc.hourlyReporting {
+				missingReportingInput[job.WorkspaceId] = struct{}{}
+			}
 			continue
+		}
+		if proc.hourlyReporting {
+			workspaceID, seen := reportingWorkspaceBySource[source.ID]
+			if seen && workspaceID != job.WorkspaceId {
+				missingReportingInput[workspaceID] = struct{}{}
+				missingReportingInput[job.WorkspaceId] = struct{}{}
+				reportingWorkspaceBySource[source.ID] = ""
+			} else {
+				reportingWorkspaceBySource[source.ID] = job.WorkspaceId
+			}
 		}
 
 		for _, e := range proc.enrichers {
@@ -2312,6 +2336,21 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 			dedupStatusDetailsMap,
 			gatewayIngestedStatusDetailsMap,
 		)...)
+		if proc.hourlyReporting {
+			for _, metric := range reportMetrics {
+				if metric.PU == reportingtypes.GATEWAY && metric.InitialPU && metric.StatusDetail.Status == jobsdb.Succeeded.State {
+					metric.ReportingWorkspaceID = reportingWorkspaceBySource[metric.SourceID]
+					if metric.ReportingWorkspaceID == "" {
+						missingReportingInput[""] = struct{}{}
+					}
+				}
+			}
+			for workspaceID := range missingReportingInput {
+				reportMetrics = append(reportMetrics, &reportingtypes.PUReportedMetric{
+					ReportingWorkspaceID: workspaceID, ReportingInputMissing: true,
+				})
+			}
+		}
 	}
 	// REPORTING - side-PU status details assembly - END
 
