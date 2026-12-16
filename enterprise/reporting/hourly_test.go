@@ -428,9 +428,9 @@ func TestHourlyReportingDefaultOffAndGatewayTransaction(t *testing.T) {
 
 	report := func(source, definition, category string, count int64) *types.PUReportedMetric {
 		return &types.PUReportedMetric{
-			ConnectionDetails: types.ConnectionDetails{SourceID: source, SourceDefinitionID: definition, SourceCategory: category},
-			PUDetails:         types.PUDetails{PU: types.GATEWAY, InitialPU: true},
-			StatusDetail:      &types.StatusDetail{Status: "succeeded", Count: count},
+			SourceID: source, SourceDefinitionID: definition, SourceCategory: category,
+			PU: types.GATEWAY, InitialPU: true,
+			StatusDetail: &types.StatusDetail{Status: "succeeded", Count: count},
 			// The source may no longer exist in the config subscriber when
 			// processing an already-created metric.
 			ReportingWorkspaceID: "workspace-a",
