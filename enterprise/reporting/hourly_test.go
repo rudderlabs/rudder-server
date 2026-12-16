@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/postgres"
 
+	"github.com/rudderlabs/rudder-server/enterprise/reporting/client"
 	migrator "github.com/rudderlabs/rudder-server/services/sql-migrator"
 	utilsTx "github.com/rudderlabs/rudder-server/utils/tx"
 	"github.com/rudderlabs/rudder-server/utils/types"
@@ -30,13 +33,21 @@ func hourlyTestDatabase(t *testing.T) *sql.DB {
 	t.Helper()
 	pool, err := dockertest.NewPool("")
 	require.NoError(t, err)
-	container, err := postgres.Setup(pool, t)
+	var options []func(*postgres.Config)
+	if tag := os.Getenv("HOURLY_TEST_POSTGRES_TAG"); tag != "" {
+		options = append(options, postgres.WithTag(tag))
+	}
+	container, err := postgres.Setup(pool, t, options...)
 	require.NoError(t, err)
 	db, err := sql.Open("postgres", container.DBDsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	migration := migrator.Migrator{Handle: db, MigrationsTable: "reports_migrations"}
 	require.NoError(t, migration.Migrate("reports"))
+	_, err = db.ExecContext(t.Context(), `CREATE TABLE gw_journal (operation TEXT, done BOOLEAN, operation_payload JSONB);
+		CREATE TABLE gw_jobs_1 (job_id BIGINT PRIMARY KEY, workspace_id TEXT);
+		CREATE TABLE gw_job_status_1 (job_id BIGINT, job_state TEXT)`)
+	require.NoError(t, err)
 	return db
 }
 
@@ -45,6 +56,13 @@ func hourlyTestEnrollment(t *testing.T, db *sql.DB, workspace string, start, hou
 	_, err := db.ExecContext(t.Context(), `INSERT INTO reporting_hourly_source (emitter_id, region)
 		VALUES ('emitter-a', 'us') ON CONFLICT DO NOTHING`)
 	require.NoError(t, err)
+	var guardInstalled bool
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT reporting_hourly_gateway_guard_valid()`).Scan(&guardInstalled))
+	if !guardInstalled {
+		_, err := db.ExecContext(t.Context(), `SELECT reporting_hourly_install_gateway_guard();
+			UPDATE reporting_hourly_source SET coverage_from=0`)
+		require.NoError(t, err)
+	}
 	// The synthetic stream has been enrolled for fixture history. Normal
 	// provisioning uses the database creation timestamp and a future start.
 	_, err = db.ExecContext(t.Context(), `INSERT INTO reporting_hourly_enrollment
@@ -309,6 +327,73 @@ func closeTestResponse(t *testing.T, w http.ResponseWriter) {
 	_ = conn.Close()
 }
 
+func TestHourlyReportingStalledSealDoesNotBlockOrdinaryDelivery(t *testing.T) {
+	db := hourlyTestDatabase(t)
+	db.SetMaxOpenConns(1)
+	ctx := t.Context()
+	start := time.Now().UTC().Truncate(time.Hour).Add(-2*time.Hour).Unix() / 60
+	hourlyTestEnrollment(t, db, "workspace-a", start, 1)
+
+	var sealStarted, sealFinished, metricsDelivered atomic.Bool
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if _, err := io.Copy(io.Discard, req.Body); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch req.URL.Path {
+		case string(client.RouteHourlyCompleteness):
+			sealStarted.Store(true)
+			<-req.Context().Done()
+			sealFinished.Store(true)
+		case "/metrics":
+			w.WriteHeader(http.StatusOK)
+			metricsDelivered.Store(true)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(svc.Close)
+	r := hourlyTestReporter(t, svc.URL, "local-test-token", "", "")
+	r.hourly.requestTimeout = 4 * time.Second
+	r.mainLoopSleepInterval = config.SingleValueLoader(10 * time.Millisecond)
+	require.NoError(t, r.hourly.prepare(ctx, db, true))
+
+	loopCtx, stop := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		r.hourlyLoop(loopCtx, db)
+	}()
+	t.Cleanup(func() {
+		stop()
+		<-stopped
+	})
+
+	require.Eventually(t, sealStarted.Load, 5*time.Second, 10*time.Millisecond)
+	var attempt int
+	var retryInFuture bool
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT attempt, retry_at > clock_timestamp()
+		FROM reporting_hourly_outbox WHERE workspace_id='workspace-a' AND start_minute=$1`, start).
+		Scan(&attempt, &retryInFuture))
+	require.Equal(t, 1, attempt)
+	require.True(t, retryInFuture, "the retry schedule must be durable before HTTP finishes")
+
+	insertHourlyTestMetric(t, db, "outside-coverage", start+65, 5, "source-a", "")
+	require.Eventually(t, metricsDelivered.Load, 3*time.Second, 10*time.Millisecond)
+	require.False(t, sealFinished.Load(), "ordinary metrics should arrive while the seal request is blocked")
+	require.Eventually(t, func() bool {
+		var retryAt time.Time
+		var lastError sql.NullString
+		var ack sql.NullString
+		err := db.QueryRowContext(ctx, `SELECT retry_at, last_error, ack_revision
+			FROM reporting_hourly_outbox WHERE workspace_id='workspace-a' AND start_minute=$1`, start).
+			Scan(&retryAt, &lastError, &ack)
+		return err == nil && !ack.Valid && lastError.String == "sending hourly reporting request" && retryAt.After(time.Now())
+	}, 6*time.Second, 20*time.Millisecond)
+	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reports WHERE workspace_id='outside-coverage'`))
+}
+
 func TestHourlyReportingDefaultOffAndGatewayTransaction(t *testing.T) {
 	db := hourlyTestDatabase(t)
 	ctx := t.Context()
@@ -319,6 +404,8 @@ func TestHourlyReportingDefaultOffAndGatewayTransaction(t *testing.T) {
 	conf.Set("Reporting.hourlyCompleteness.region", "us")
 	conf.Set("Reporting.hourlyCompleteness.bearerToken", "local-test-token")
 	require.Nil(t, configuredHourlyReporting(conf, logger.NOP))
+	require.NoError(t, (&DefaultReporter{}).Report(ctx, nil, nil))
+	copyWithConstrainedTempStorage(t, db, start-60)
 	insertHourlyTestMetric(t, db, "workspace-a", start, 300, "initial-history", "")
 	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_points`))
 	_, err := db.ExecContext(ctx, `INSERT INTO reporting_hourly_enrollment
@@ -343,6 +430,12 @@ func TestHourlyReportingDefaultOffAndGatewayTransaction(t *testing.T) {
 	require.NoError(t, err)
 	txn := &utilsTx.Tx{Tx: write}
 	t.Cleanup(func() { _ = txn.Rollback() })
+	_, err = txn.ExecContext(ctx, `INSERT INTO gw_jobs_1 VALUES (1,'workspace-a');
+		INSERT INTO gw_job_status_1 VALUES (1,'succeeded')`)
+	require.NoError(t, err)
+	var witnesses int
+	require.NoError(t, txn.QueryRowContext(ctx, `SELECT count(*) FROM reporting_hourly_gateway_pending`).Scan(&witnesses))
+	require.Equal(t, 1, witnesses)
 	require.NoError(t, r.Report(ctx, []*types.PUReportedMetric{
 		report("sdk", "", "", 5),
 		report("webhook", "def-webhook", "webhook", 3),
@@ -351,6 +444,8 @@ func TestHourlyReportingDefaultOffAndGatewayTransaction(t *testing.T) {
 		report("etl2", "def-singer", "singer-protocol", 7),
 		{ReportingWorkspaceID: "workspace-a", ReportingInputMissing: true},
 	}, txn))
+	require.NoError(t, txn.QueryRowContext(ctx, `SELECT count(*) FROM reporting_hourly_gateway_pending`).Scan(&witnesses))
+	require.Zero(t, witnesses)
 	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_points`))
 	require.NoError(t, txn.Commit())
 	var eventStream, reverseETL, etl string
@@ -358,6 +453,116 @@ func TestHourlyReportingDefaultOffAndGatewayTransaction(t *testing.T) {
 		FROM reporting_hourly_points WHERE workspace_id='workspace-a'`).Scan(&eventStream, &reverseETL, &etl))
 	require.Equal(t, hourlyCounts{"8", "4", "13"}, hourlyCounts{eventStream, reverseETL, etl})
 	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_windows WHERE reason='incident'`))
+}
+
+func copyWithConstrainedTempStorage(t *testing.T, db *sql.DB, minute int64) {
+	t.Helper()
+	txn, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = txn.Rollback() }()
+	_, err = txn.ExecContext(t.Context(), `SET LOCAL work_mem = '64kB'; SET LOCAL temp_file_limit = '128kB'`)
+	require.NoError(t, err)
+	stmt, err := txn.PrepareContext(t.Context(), `COPY reports (workspace_id, namespace, instance_id,
+		destination_id, reported_at, status, sample_event) FROM STDIN`)
+	require.NoError(t, err)
+	defer func() { _ = stmt.Close() }()
+	sample := strings.Repeat("x", 768)
+	for range 2000 {
+		_, err := stmt.ExecContext(t.Context(), "outside-coverage", "region-a", "instance-a", "", minute, "succeeded", sample)
+		require.NoError(t, err)
+	}
+	_, err = stmt.ExecContext(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, stmt.Close())
+	require.NoError(t, txn.Commit())
+}
+
+func TestHourlyReportingGatewayWitnessCoversMixedWritersAndRotation(t *testing.T) {
+	db := hourlyTestDatabase(t)
+	ctx := t.Context()
+	nowMinute := time.Now().UTC().Unix() / 60
+	start := nowMinute - nowMinute%60
+	hourlyTestEnrollment(t, db, "workspace-a", start, 2)
+	hourlyTestEnrollment(t, db, "workspace-b", start, 2)
+	r := hourlyTestReporter(t, "http://127.0.0.1", "local-test-token", "", "")
+	_, err := db.ExecContext(ctx, `INSERT INTO gw_jobs_1 VALUES (1,'workspace-a'),(2,'workspace-b')`)
+	require.NoError(t, err)
+
+	covered, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = covered.Rollback() })
+	_, err = covered.ExecContext(ctx, `INSERT INTO gw_job_status_1 VALUES (1,'succeeded')`)
+	require.NoError(t, err)
+	uncovered, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = uncovered.Rollback() })
+	_, err = uncovered.ExecContext(ctx, `INSERT INTO gw_job_status_1 VALUES (2,'succeeded')`)
+	require.NoError(t, err)
+
+	// A correctly configured processor may legitimately produce no initial
+	// gateway metrics after filtering. The other writer commits without the
+	// reporter, so its workspace alone must be unavailable.
+	require.NoError(t, r.Report(ctx, nil, &utilsTx.Tx{Tx: covered}))
+	require.NoError(t, covered.Commit())
+	blocked, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	require.Error(t, r.hourly.prepare(blocked, db, true))
+	cancel()
+	require.NoError(t, uncovered.Commit())
+	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_windows WHERE workspace_id='workspace-a'`))
+	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_windows WHERE workspace_id='workspace-b' AND reason='missing_batch'`))
+
+	// The journal attaches the guard in the dataset's creation transaction,
+	// after historical status copies and before any other writer can use it.
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO gw_journal VALUES ('MIGRATE_COPY',false,'{"to":{"job":"gw_jobs_2","status":"gw_job_status_2"}}');
+		CREATE TABLE gw_jobs_2 (job_id BIGINT PRIMARY KEY, workspace_id TEXT);
+		CREATE TABLE gw_job_status_2 (job_id BIGINT, job_state TEXT);
+		INSERT INTO gw_jobs_2 VALUES (3,'workspace-a');
+		INSERT INTO gw_job_status_2 VALUES (3,'succeeded');
+		UPDATE gw_journal SET done=true`)
+	require.NoError(t, err)
+	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_windows WHERE workspace_id='workspace-a'`))
+	_, err = db.ExecContext(ctx, `INSERT INTO gw_job_status_2 VALUES (3,'succeeded')`)
+	require.NoError(t, err)
+	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_windows WHERE workspace_id='workspace-a' AND reason='missing_batch'`))
+
+	// A compatible reporter cannot clear a witness when the job row does
+	// not identify its workspace.
+	hourlyTestEnrollment(t, db, "workspace-c", start, 2)
+	unknown, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unknown.Rollback() })
+	_, err = unknown.ExecContext(ctx, `INSERT INTO gw_job_status_2 VALUES (4,'succeeded')`)
+	require.NoError(t, err)
+	require.NoError(t, r.Report(ctx, nil, &utilsTx.Tx{Tx: unknown}))
+	require.NoError(t, unknown.Commit())
+	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_windows WHERE workspace_id='workspace-c' AND reason='missing_batch'`))
+}
+
+func TestHourlyReportingWithholdsNewAndQueuedSealsWhenGuardIsMissing(t *testing.T) {
+	db := hourlyTestDatabase(t)
+	ctx := t.Context()
+	start := time.Now().UTC().Truncate(time.Hour).Add(-3*time.Hour).Unix() / 60
+	hourlyTestEnrollment(t, db, "workspace-a", start, 2)
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		t.Errorf("unexpected request after losing the gateway guard: %s", req.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(svc.Close)
+	r := hourlyTestReporter(t, svc.URL, "local-test-token", "", "")
+	require.NoError(t, r.hourly.prepare(ctx, db, true))
+	require.Equal(t, "seal", getHourlyTestSeal(t, db, "workspace-a", start).Kind)
+
+	_, err := db.ExecContext(ctx, `ALTER TABLE gw_job_status_1 DISABLE TRIGGER reporting_hourly_gateway_guard`)
+	require.NoError(t, err)
+	require.NoError(t, r.hourly.sendNext(ctx, db))
+	require.NoError(t, r.hourly.prepare(ctx, db, true))
+	_, err = db.ExecContext(ctx, `ALTER TABLE gw_job_status_1 ENABLE TRIGGER reporting_hourly_gateway_guard`)
+	require.NoError(t, err)
+	require.NoError(t, r.hourly.prepare(ctx, db, true))
+	require.NoError(t, r.hourly.sendNext(ctx, db))
+	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox WHERE attempt=0`))
+	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox WHERE start_minute=$1`, start+60))
 }
 
 func TestHourlyReportingReceiver(t *testing.T) {

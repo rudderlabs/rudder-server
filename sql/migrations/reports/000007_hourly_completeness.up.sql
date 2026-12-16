@@ -4,6 +4,8 @@ CREATE TABLE IF NOT EXISTS reporting_hourly_source (
     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
     emitter_id TEXT NOT NULL CHECK (length(emitter_id) BETWEEN 1 AND 128),
     region TEXT NOT NULL CHECK (length(region) BETWEEN 1 AND 128),
+    gateway_journal OID,
+    coverage_from BIGINT,
     closed_before BIGINT NOT NULL DEFAULT 0
 );
 
@@ -43,6 +45,7 @@ CREATE TABLE IF NOT EXISTS reporting_hourly_outbox (
     reason TEXT,
     ack_revision TEXT,
     last_error TEXT,
+    attempt BIGINT NOT NULL DEFAULT 0,
     retry_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (workspace_id, start_minute, revision)
 );
@@ -118,11 +121,6 @@ BEGIN
 END;
 $$;
 
-DROP TRIGGER IF EXISTS reporting_collect_hourly_points ON reports;
-CREATE TRIGGER reporting_collect_hourly_points
-AFTER INSERT ON reports REFERENCING NEW TABLE AS reporting_new_reports
-FOR EACH STATEMENT EXECUTE FUNCTION reporting_collect_hourly_points();
-
 -- An ordinary or administrative deletion outside the acknowledged snapshot
 -- cannot prove delivery. Updates to that input also break the proof.
 CREATE OR REPLACE FUNCTION reporting_invalidate_removed_points() RETURNS TRIGGER
@@ -146,11 +144,6 @@ BEGIN
     RETURN NULL;
 END;
 $$;
-
-DROP TRIGGER IF EXISTS reporting_invalidate_deleted_points ON reports;
-CREATE TRIGGER reporting_invalidate_deleted_points
-AFTER DELETE ON reports REFERENCING OLD TABLE AS reporting_old_reports
-FOR EACH STATEMENT EXECUTE FUNCTION reporting_invalidate_removed_points();
 
 CREATE OR REPLACE FUNCTION reporting_invalidate_updated_points() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
@@ -176,11 +169,6 @@ BEGIN
 END;
 $$;
 
-DROP TRIGGER IF EXISTS reporting_invalidate_updated_points ON reports;
-CREATE TRIGGER reporting_invalidate_updated_points
-AFTER UPDATE ON reports REFERENCING OLD TABLE AS reporting_old_reports NEW TABLE AS reporting_new_reports
-FOR EACH STATEMENT EXECUTE FUNCTION reporting_invalidate_updated_points();
-
 CREATE OR REPLACE FUNCTION reporting_guard_truncate() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -191,6 +179,188 @@ BEGIN
 END;
 $$;
 
-DROP TRIGGER IF EXISTS reporting_guard_truncate ON reports;
-CREATE TRIGGER reporting_guard_truncate
-BEFORE TRUNCATE ON reports FOR EACH STATEMENT EXECUTE FUNCTION reporting_guard_truncate();
+-- The permanent gateway journal installs guards on every new status table
+-- before a dataset becomes writable. An operator installs the journal hook
+-- and all existing guards before the first opted-in enrollment.
+CREATE TABLE IF NOT EXISTS reporting_hourly_gateway_pending (
+    transaction_id BIGINT NOT NULL,
+    workspace_id VARCHAR(64) NOT NULL,
+    start_minute BIGINT NOT NULL,
+    unattributed BOOLEAN NOT NULL,
+    PRIMARY KEY (transaction_id, workspace_id, start_minute)
+);
+
+CREATE OR REPLACE FUNCTION reporting_hourly_mark_unreported_gateway() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    -- The compatible reporter consumes these rows in the same transaction.
+    -- An older or disabled reporter leaves them for this deferred trigger.
+    DELETE FROM reporting_hourly_gateway_pending
+    WHERE transaction_id = NEW.transaction_id AND workspace_id = NEW.workspace_id
+      AND start_minute = NEW.start_minute;
+    IF FOUND THEN
+        INSERT INTO reporting_hourly_windows AS w (workspace_id, start_minute, reason)
+        VALUES (NEW.workspace_id, NEW.start_minute, 'missing_batch')
+        ON CONFLICT (workspace_id, start_minute) DO UPDATE SET reason = coalesce(w.reason, excluded.reason);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS reporting_hourly_mark_unreported_gateway ON reporting_hourly_gateway_pending;
+CREATE CONSTRAINT TRIGGER reporting_hourly_mark_unreported_gateway
+AFTER INSERT ON reporting_hourly_gateway_pending DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE PROCEDURE reporting_hourly_mark_unreported_gateway();
+
+CREATE OR REPLACE FUNCTION reporting_hourly_note_gateway() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+DECLARE
+    reporting_minute BIGINT;
+BEGIN
+    IF NOT EXISTS (SELECT FROM reporting_hourly_enrollment)
+       OR NOT EXISTS (SELECT FROM reporting_gateway_statuses WHERE job_state = 'succeeded') THEN
+        RETURN NULL;
+    END IF;
+
+    -- Share the same fence as the report COPY. A legacy transaction that
+    -- misses reporting must finish (and record the gap) before a close.
+    LOCK TABLE reports IN ROW EXCLUSIVE MODE;
+    reporting_minute := floor(extract(epoch FROM clock_timestamp()) / 60)::bigint;
+    EXECUTE format($sql$
+        INSERT INTO reporting_hourly_gateway_pending AS p (transaction_id, workspace_id, start_minute, unattributed)
+        SELECT $1, e.workspace_id, $2 - $2 %% 60, bool_or(coalesce(j.workspace_id, '') = '')
+        FROM reporting_gateway_statuses s
+        LEFT JOIN %I.%I j USING (job_id)
+        JOIN reporting_hourly_enrollment e ON (e.workspace_id = j.workspace_id OR coalesce(j.workspace_id, '') = '')
+        WHERE s.job_state = 'succeeded' AND $2 >= e.start_minute AND $2 < e.end_minute
+        GROUP BY e.workspace_id
+        ORDER BY e.workspace_id
+        ON CONFLICT (transaction_id, workspace_id, start_minute) DO UPDATE
+        SET unattributed = p.unattributed OR excluded.unattributed
+    $sql$, TG_TABLE_SCHEMA, TG_ARGV[0]) USING txid_current(), reporting_minute;
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION reporting_hourly_attach_gateway_guard(schema_name TEXT, status_table TEXT, jobs_table TEXT)
+RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+    IF status_table !~ '^gw_job_status_[0-9]+(_[0-9]+)*$'
+       OR jobs_table IS DISTINCT FROM 'gw_jobs_' || substr(status_table, 15)
+       OR to_regclass(format('%I.%I', schema_name, jobs_table)) IS NULL THEN
+        RAISE EXCEPTION 'unsupported gateway reporting dataset';
+    END IF;
+    EXECUTE format(
+        'CREATE TRIGGER reporting_hourly_gateway_guard AFTER INSERT ON %I.%I
+        REFERENCING NEW TABLE AS reporting_gateway_statuses FOR EACH STATEMENT
+        EXECUTE PROCEDURE %I.reporting_hourly_note_gateway(%L)',
+        schema_name, status_table, schema_name, jobs_table);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION reporting_hourly_guard_gateway_dataset() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    -- JobsDB records the destination after creating its tables and copying
+    -- historical status rows, in the same transaction as the dataset swap.
+    IF NEW.done AND NOT OLD.done AND NEW.operation IN ('ADD_DS', 'MIGRATE_COPY') THEN
+        BEGIN
+            PERFORM reporting_hourly_attach_gateway_guard(
+                TG_TABLE_SCHEMA, NEW.operation_payload->'to'->>'status', NEW.operation_payload->'to'->>'job');
+        EXCEPTION WHEN OTHERS THEN
+            -- An unsupported dataset is not allowed to certify coverage.
+            -- Keep ordinary gateway database operations available.
+            LOCK TABLE reports IN ROW EXCLUSIVE MODE;
+            UPDATE reporting_hourly_source SET gateway_journal = NULL;
+        END;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION reporting_hourly_install_gateway_guard() RETURNS BIGINT
+LANGUAGE plpgsql AS $$
+DECLARE
+    dataset TEXT;
+    gateway_schema TEXT := current_schema();
+    first_minute BIGINT;
+    installed INTEGER := 0;
+BEGIN
+    IF NOT EXISTS (SELECT FROM reporting_hourly_source)
+       OR EXISTS (SELECT FROM reporting_hourly_enrollment) THEN
+        RAISE EXCEPTION 'install gateway reporting coverage before enrollment';
+    END IF;
+    EXECUTE format('LOCK TABLE %I.gw_journal IN SHARE ROW EXCLUSIVE MODE', gateway_schema);
+    LOCK TABLE reports IN SHARE ROW EXCLUSIVE MODE;
+    DROP TRIGGER IF EXISTS reporting_collect_hourly_points ON reports;
+    CREATE TRIGGER reporting_collect_hourly_points
+    AFTER INSERT ON reports REFERENCING NEW TABLE AS reporting_new_reports
+    FOR EACH STATEMENT EXECUTE PROCEDURE reporting_collect_hourly_points();
+    DROP TRIGGER IF EXISTS reporting_invalidate_deleted_points ON reports;
+    CREATE TRIGGER reporting_invalidate_deleted_points
+    AFTER DELETE ON reports REFERENCING OLD TABLE AS reporting_old_reports
+    FOR EACH STATEMENT EXECUTE PROCEDURE reporting_invalidate_removed_points();
+    DROP TRIGGER IF EXISTS reporting_invalidate_updated_points ON reports;
+    CREATE TRIGGER reporting_invalidate_updated_points
+    AFTER UPDATE ON reports REFERENCING OLD TABLE AS reporting_old_reports NEW TABLE AS reporting_new_reports
+    FOR EACH STATEMENT EXECUTE PROCEDURE reporting_invalidate_updated_points();
+    DROP TRIGGER IF EXISTS reporting_guard_truncate ON reports;
+    CREATE TRIGGER reporting_guard_truncate
+    BEFORE TRUNCATE ON reports FOR EACH STATEMENT EXECUTE PROCEDURE reporting_guard_truncate();
+    EXECUTE format('DROP TRIGGER IF EXISTS reporting_hourly_gateway_dataset ON %I.gw_journal', gateway_schema);
+    FOR dataset IN SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = gateway_schema AND c.relkind = 'r' AND c.relname ~ '^gw_job_status_'
+        ORDER BY c.relname
+    LOOP
+        EXECUTE format('DROP TRIGGER IF EXISTS reporting_hourly_gateway_guard ON %I.%I', gateway_schema, dataset);
+        PERFORM reporting_hourly_attach_gateway_guard(gateway_schema, dataset, 'gw_jobs_' || substr(dataset, 15));
+        installed := installed + 1;
+    END LOOP;
+    IF installed = 0 THEN
+        RAISE EXCEPTION 'gateway job status tables are missing from the reporting database';
+    END IF;
+    EXECUTE format('CREATE TRIGGER reporting_hourly_gateway_dataset AFTER UPDATE OF done ON %I.gw_journal
+        FOR EACH ROW EXECUTE PROCEDURE %I.reporting_hourly_guard_gateway_dataset()', gateway_schema, gateway_schema);
+    first_minute := (floor(extract(epoch FROM clock_timestamp()) / 3600)::bigint + 1) * 60;
+    UPDATE reporting_hourly_source
+    SET gateway_journal = to_regclass(format('%I.gw_journal', gateway_schema)), coverage_from = first_minute;
+    RETURN first_minute;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION reporting_hourly_gateway_guard_valid() RETURNS BOOLEAN
+LANGUAGE sql STABLE AS $$
+    WITH datasets AS (
+        SELECT c.oid, c.relname, n.nspname
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema() AND c.relkind = 'r' AND c.relname ~ '^gw_job_status_'
+    )
+    SELECT EXISTS (
+        SELECT FROM reporting_hourly_source s
+        JOIN pg_trigger t ON t.tgrelid = s.gateway_journal
+        WHERE s.gateway_journal = to_regclass(format('%I.gw_journal', current_schema()))
+          AND t.tgname = 'reporting_hourly_gateway_dataset' AND t.tgenabled IN ('O', 'A')
+          AND t.tgfoid = 'reporting_hourly_guard_gateway_dataset()'::regprocedure
+    ) AND (
+        SELECT count(*) = 4 FROM pg_trigger t
+        WHERE t.tgrelid = 'reports'::regclass AND t.tgenabled IN ('O', 'A')
+          AND (t.tgname, t.tgfoid) IN (
+              ('reporting_collect_hourly_points', 'reporting_collect_hourly_points()'::regprocedure),
+              ('reporting_invalidate_deleted_points', 'reporting_invalidate_removed_points()'::regprocedure),
+              ('reporting_invalidate_updated_points', 'reporting_invalidate_updated_points()'::regprocedure),
+              ('reporting_guard_truncate', 'reporting_guard_truncate()'::regprocedure)
+          )
+    ) AND EXISTS (
+        SELECT FROM pg_trigger t WHERE t.tgrelid = 'reporting_hourly_gateway_pending'::regclass
+          AND t.tgname = 'reporting_hourly_mark_unreported_gateway' AND t.tgenabled IN ('O', 'A')
+          AND t.tgfoid = 'reporting_hourly_mark_unreported_gateway()'::regprocedure
+    ) AND EXISTS (SELECT FROM datasets) AND NOT EXISTS (
+        SELECT FROM datasets d
+        WHERE to_regclass(format('%I.%I', d.nspname, 'gw_jobs_' || substr(d.relname, 15))) IS NULL
+           OR NOT EXISTS (
+             SELECT FROM pg_trigger t
+             WHERE t.tgrelid = d.oid AND t.tgname = 'reporting_hourly_gateway_guard'
+               AND t.tgenabled IN ('O', 'A') AND t.tgfoid = 'reporting_hourly_note_gateway()'::regprocedure
+           )
+    );
+$$;

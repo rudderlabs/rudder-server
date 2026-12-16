@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lib/pq"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -17,13 +18,16 @@ import (
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	"github.com/rudderlabs/rudder-server/enterprise/reporting/client"
+	"github.com/rudderlabs/rudder-server/utils/tx"
 	"github.com/rudderlabs/rudder-server/utils/types"
 )
 
 type hourlyReporting struct {
-	emitterID string
-	region    string
-	client    *client.HourlyClient
+	emitterID      string
+	region         string
+	client         *client.HourlyClient
+	requestTimeout time.Duration
+	dbTimeout      config.ValueLoader[time.Duration]
 }
 
 func configuredHourlyReporting(conf *config.Config, log logger.Logger) *hourlyReporting {
@@ -36,16 +40,20 @@ func configuredHourlyReporting(conf *config.Config, log logger.Logger) *hourlyRe
 		log.Errorn("hourly reporting requires a configured emitter ID and region")
 		return nil
 	}
+	requestTimeout := conf.GetDurationVar(60, time.Second, "Reporting.httpClient.timeout", "HttpClient.reporting.timeout")
 	windowClient, err := client.NewHourlyClient(
 		conf.GetStringVar("", "REPORTING_URL"),
 		conf.GetStringVar("", "Reporting.hourlyCompleteness.bearerToken"),
-		conf.GetDurationVar(60, time.Second, "Reporting.httpClient.timeout", "HttpClient.reporting.timeout"),
+		requestTimeout,
 	)
 	if err != nil {
 		log.Errorn("configuring hourly reporting", obskit.Error(err))
 		return nil
 	}
-	return &hourlyReporting{emitterID: emitterID, region: region, client: windowClient}
+	return &hourlyReporting{
+		emitterID: emitterID, region: region, client: windowClient, requestTimeout: requestTimeout,
+		dbTimeout: conf.GetReloadableDurationVar(60, time.Second, "Reporting.dbQueryTimeout"),
+	}
 }
 
 func (h *hourlyReporting) enrolled(ctx context.Context, db *sql.DB) (bool, error) {
@@ -85,29 +93,44 @@ func (r *DefaultReporter) hourlyLoop(ctx context.Context, db *sql.DB) {
 	r.configSubscriber.Wait()
 
 	aggregation := config.GetReloadableDurationVar(1, time.Minute, "Reporting.aggregationIntervalMinutes")
-	for ctx.Err() == nil {
-		cycle, cancel := context.WithTimeout(ctx, r.dbQueryTimeout.Load())
-		oneMinute := aggregation.Load() == time.Minute
-		if err := r.hourly.prepare(cycle, db, oneMinute); err != nil {
-			r.logHourlyError("preparing hourly reporting", err)
-		}
-		if oneMinute {
-			if err := r.hourly.sendNext(cycle, db); err != nil {
+	var workers errgroup.Group
+	workers.Go(func() error {
+		r.runHourlyTicks(ctx, func() {
+			prepare, cancel := context.WithTimeout(ctx, r.dbQueryTimeout.Load())
+			if err := r.hourly.prepare(prepare, db, aggregation.Load() == time.Minute); err != nil {
+				r.logHourlyError("preparing hourly reporting", err)
+			}
+			cancel()
+
+			send, cancel := context.WithTimeout(ctx, r.dbQueryTimeout.Load())
+			defer cancel()
+			if err := r.deliverHourlyMetrics(send, db); err != nil {
+				r.logHourlyError("delivering reporting batch", err)
+			}
+		})
+		return nil
+	})
+	workers.Go(func() error {
+		r.runHourlyTicks(ctx, func() {
+			if aggregation.Load() != time.Minute {
+				r.log.Errorn("hourly reporting requires one-minute aggregation")
+				return
+			}
+			if err := r.hourly.sendNext(ctx, db); err != nil {
 				r.logHourlyError("delivering hourly reporting window", err)
 			}
-		} else {
-			r.log.Errorn("hourly reporting requires one-minute aggregation")
-		}
-		if err := r.deliverHourlyMetrics(cycle, db); err != nil {
-			r.logHourlyError("delivering reporting batch", err)
-		}
-		cancel()
+		})
+		return nil
+	})
+	_ = workers.Wait()
+}
 
-		timer := time.NewTimer(r.mainLoopSleepInterval.Load())
+func (r *DefaultReporter) runHourlyTicks(ctx context.Context, run func()) {
+	for ctx.Err() == nil {
+		run()
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-		case <-timer.C:
+		case <-time.After(r.mainLoopSleepInterval.Load()):
 		}
 	}
 }
@@ -133,15 +156,23 @@ func (h *hourlyReporting) prepare(ctx context.Context, db *sql.DB, stageWindows 
 	}
 
 	var currentMinute int64
-	err = txn.QueryRowContext(ctx, `UPDATE reporting_hourly_source
-		SET closed_before = greatest(closed_before, floor(extract(epoch FROM clock_timestamp()) / 60)::bigint)
-		WHERE emitter_id = $1 AND region = $2
-		RETURNING closed_before`, h.emitterID, h.region).Scan(&currentMinute)
+	var hasCoverage bool
+	// A detected break must survive restoring the trigger. The operator
+	// must establish fresh coverage before the database can seal again.
+	err = txn.QueryRowContext(ctx, `WITH coverage AS (
+		SELECT reporting_hourly_gateway_guard_valid() AS valid
+	)
+	UPDATE reporting_hourly_source s
+	SET closed_before = greatest(closed_before, floor(extract(epoch FROM clock_timestamp()) / 60)::bigint),
+	    gateway_journal = CASE WHEN coverage.valid THEN s.gateway_journal END
+	FROM coverage
+	WHERE s.emitter_id = $1 AND s.region = $2
+	RETURNING s.closed_before, coverage.valid`, h.emitterID, h.region).Scan(&currentMinute, &hasCoverage)
 	if err != nil {
 		return fmt.Errorf("advancing the reporting fence: %w", err)
 	}
 
-	if stageWindows {
+	if stageWindows && hasCoverage {
 		if err := h.stageWindow(ctx, txn, currentMinute); err != nil {
 			return fmt.Errorf("staging hourly reporting window: %w", err)
 		}
@@ -251,7 +282,8 @@ func (h *hourlyReporting) stageWindow(ctx context.Context, txn *sql.Tx, currentM
 			  AND revision > 0 AND reason IS DISTINCT FROM last_reason
 		) c
 		LEFT JOIN reporting_hourly_windows w ON w.workspace_id = e.workspace_id AND w.start_minute = c.start_minute
-		WHERE c.start_minute + 60 <= $1 AND (
+		WHERE c.start_minute >= (SELECT coverage_from FROM reporting_hourly_source)
+		  AND c.start_minute + 60 <= $1 AND (
 			w.reason IS NOT NULL OR NOT EXISTS (
 				SELECT FROM reports r WHERE r.reported_at >= c.start_minute AND r.reported_at < c.start_minute + 60
 				AND (r.workspace_id = e.workspace_id OR (r.workspace_id = '' AND r.pu = 'gateway' AND r.initial_state AND r.status = 'succeeded'))
@@ -346,15 +378,14 @@ func addHourlyCount(total *big.Int, count string) error {
 }
 
 func (h *hourlyReporting) sendNext(ctx context.Context, db *sql.DB) error {
-	txn, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = txn.Rollback() }()
 	var workspaceID, reason string
-	var startMinute, revision int64
+	var startMinute, revision, attempt int64
 	var payload []byte
-	err = txn.QueryRowContext(ctx, `SELECT o.workspace_id, o.start_minute, o.revision, coalesce(o.reason, ''), o.payload
+	claim, cancel := context.WithTimeout(ctx, h.dbTimeout.Load())
+	// Commit retry scheduling before network I/O. Another worker may retry
+	// after the lease if this process stops before recording the result.
+	err := db.QueryRowContext(claim, `WITH next AS (
+		SELECT o.workspace_id, o.start_minute, o.revision
 		FROM reporting_hourly_outbox o
 		JOIN reporting_hourly_windows w USING (workspace_id, start_minute, revision)
 		JOIN reporting_hourly_enrollment e USING (workspace_id)
@@ -362,8 +393,18 @@ func (h *hourlyReporting) sendNext(ctx context.Context, db *sql.DB) error {
 		WHERE o.ack_revision IS NULL AND o.retry_at <= clock_timestamp()
 		  AND o.start_minute >= e.start_minute AND o.start_minute < e.end_minute
 		  AND w.reason IS NOT DISTINCT FROM w.last_reason
+		  AND (o.reason IS NOT NULL OR (o.start_minute >= s.coverage_from AND reporting_hourly_gateway_guard_valid()))
 		ORDER BY (o.reason IS NOT NULL) DESC, o.retry_at, o.start_minute, o.workspace_id
-		LIMIT 1 FOR UPDATE OF o SKIP LOCKED`, h.emitterID, h.region).Scan(&workspaceID, &startMinute, &revision, &reason, &payload)
+		LIMIT 1 FOR UPDATE OF o SKIP LOCKED
+	)
+	UPDATE reporting_hourly_outbox o
+	SET attempt = o.attempt + 1,
+	    retry_at = clock_timestamp() + ($3::bigint * interval '1 millisecond') + interval '30 seconds'
+	FROM next
+	WHERE (o.workspace_id, o.start_minute, o.revision) = (next.workspace_id, next.start_minute, next.revision)
+	RETURNING o.workspace_id, o.start_minute, o.revision, o.attempt, coalesce(o.reason, ''), o.payload`,
+		h.emitterID, h.region, h.requestTimeout.Milliseconds()).Scan(&workspaceID, &startMinute, &revision, &attempt, &reason, &payload)
+	cancel()
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -371,18 +412,20 @@ func (h *hourlyReporting) sendNext(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 
-	ack, sendErr := h.client.Send(ctx, payload, reason)
+	send, cancel := context.WithTimeout(ctx, h.requestTimeout)
+	ack, sendErr := h.client.Send(send, payload, reason)
+	cancel()
 	var retryMessage any
 	if sendErr != nil {
 		retryMessage = sendErr.Error()
 	}
-	_, err = txn.ExecContext(ctx, `UPDATE reporting_hourly_outbox
-		SET ack_revision = nullif($4, ''), last_error = $5, retry_at = clock_timestamp() + interval '30 seconds'
-		WHERE workspace_id = $1 AND start_minute = $2 AND revision = $3`, workspaceID, startMinute, revision, ack, retryMessage)
-	if err != nil {
-		return errors.Join(sendErr, err)
-	}
-	return errors.Join(sendErr, txn.Commit())
+	acknowledge, cancel := context.WithTimeout(ctx, h.dbTimeout.Load())
+	defer cancel()
+	_, err = db.ExecContext(acknowledge, `UPDATE reporting_hourly_outbox
+		SET ack_revision = nullif($5, ''), last_error = $6, retry_at = clock_timestamp() + interval '30 seconds'
+		WHERE workspace_id = $1 AND start_minute = $2 AND revision = $3 AND attempt = $4`,
+		workspaceID, startMinute, revision, attempt, ack, retryMessage)
+	return errors.Join(sendErr, err)
 }
 
 // reportWriteMinute uses the database clock after taking the writer lock.
@@ -418,6 +461,23 @@ func markHourlyInputGaps(ctx context.Context, txn *sql.Tx, minute int64, metrics
 		ON CONFLICT (workspace_id, start_minute) DO UPDATE SET reason = excluded.reason`, minute, pq.Array(workspaces))
 	if err != nil {
 		return fmt.Errorf("recording missing reporting inputs: %w", err)
+	}
+	return nil
+}
+
+// acknowledgeHourlyGatewayInput consumes the gateway transaction's coverage
+// witness only when the full, compatible reporting path has completed.
+func (r *DefaultReporter) acknowledgeHourlyGatewayInput(ctx context.Context, txn *tx.Tx) error {
+	if r.hourly == nil || r.whActionsOnly {
+		return nil
+	}
+	_, err := txn.ExecContext(ctx, `DELETE FROM reporting_hourly_gateway_pending p
+		USING reporting_hourly_source s
+		WHERE p.transaction_id = txid_current_if_assigned() AND NOT p.unattributed
+		  AND s.emitter_id = $1 AND s.region = $2`,
+		r.hourly.emitterID, r.hourly.region)
+	if err != nil {
+		return fmt.Errorf("acknowledging gateway reporting input: %w", err)
 	}
 	return nil
 }

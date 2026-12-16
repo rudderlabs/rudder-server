@@ -630,7 +630,7 @@ func (r *DefaultReporter) vacuum(ctx context.Context, db *sql.DB, tags stats.Tag
 
 func (r *DefaultReporter) Report(ctx context.Context, metrics []*types.PUReportedMetric, txn *Tx) error {
 	if len(metrics) == 0 {
-		return nil
+		return r.acknowledgeHourlyGatewayInput(ctx, txn)
 	}
 
 	prefixLength := r.eventNamePrefixLength.Load()
@@ -770,8 +770,11 @@ func (r *DefaultReporter) Report(ctx context.Context, metrics []*types.PUReporte
 	if _, err = stmt.ExecContext(ctx); err != nil {
 		return fmt.Errorf("executing final statement: %v", err)
 	}
+	if err := stmt.Close(); err != nil {
+		return err
+	}
 
-	return nil
+	return r.acknowledgeHourlyGatewayInput(ctx, txn)
 }
 
 func (r *DefaultReporter) getTags(label string) stats.Tags {
