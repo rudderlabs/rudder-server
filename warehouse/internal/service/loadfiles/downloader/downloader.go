@@ -114,17 +114,26 @@ func (l *downloaderImpl) downloadSingleObject(ctx context.Context, fileManager f
 		return "", fmt.Errorf("object name for location: %s, %w", object.Location, err)
 	}
 
-	dirName := fmt.Sprintf(`/%s/`, misc.RudderWarehouseLoadUploadsTmp)
 	if tmpDirPath, err = misc.GetTmpDir(); err != nil {
 		return "", fmt.Errorf("creating tmp dir: %w", err)
 	}
 
-	ObjectPath := tmpDirPath + dirName + fmt.Sprintf(`%s_%s_%s/`, l.warehouse.Destination.DestinationDefinition.Name, l.warehouse.Destination.ID, misc.FastUUID().String()) + objectName
-	if err = os.MkdirAll(filepath.Dir(ObjectPath), os.ModePerm); err != nil {
+	downloadDir, err := warehouseutils.SafeJoin(
+		filepath.Join(tmpDirPath, misc.RudderWarehouseLoadUploadsTmp),
+		fmt.Sprintf(`%s_%s_%s`, l.warehouse.Destination.DestinationDefinition.Name, l.warehouse.Destination.ID, misc.FastUUID().String()),
+	)
+	if err != nil {
+		return "", fmt.Errorf("load file download directory: %w", err)
+	}
+	objectPath, err := warehouseutils.SafeJoin(downloadDir, objectName)
+	if err != nil {
+		return "", fmt.Errorf("load file object name: %w", err)
+	}
+	if err = os.MkdirAll(filepath.Dir(objectPath), os.ModePerm); err != nil {
 		return "", fmt.Errorf("making tmp dir: %w", err)
 	}
 
-	if objectFile, err = os.Create(ObjectPath); err != nil {
+	if objectFile, err = os.Create(objectPath); err != nil {
 		return "", fmt.Errorf("creating file in tmp dir: %w", err)
 	}
 
