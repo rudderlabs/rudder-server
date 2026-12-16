@@ -318,8 +318,15 @@ func (jr *jobRun) path(stagingFileInfo stagingFileInfo) (string, error) {
 		return "", fmt.Errorf("creating tmp dir: %w", err)
 	}
 
-	dirName := "/" + misc.RudderWarehouseJsonUploadsTmp + "/" + "_" + strconv.Itoa(jr.workerIdx) + "/"
-	filePath := tmpDirPath + dirName + fmt.Sprintf(`%s_%s/`, jr.job.DestinationType, jr.job.DestinationID) + stagingFileInfo.Location
+	workerDir := filepath.Join(tmpDirPath, misc.RudderWarehouseJsonUploadsTmp, "_"+strconv.Itoa(jr.workerIdx))
+	jobDir, err := warehouseutils.SafeJoin(workerDir, fmt.Sprintf(`%s_%s`, jr.job.DestinationType, jr.job.DestinationID))
+	if err != nil {
+		return "", fmt.Errorf("staging file job directory: %w", err)
+	}
+	filePath, err := warehouseutils.SafeJoin(jobDir, stagingFileInfo.Location)
+	if err != nil {
+		return "", fmt.Errorf("staging file location: %w", err)
+	}
 	if err = os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
 		return "", fmt.Errorf("creating staging file directory: %w", err)
 	}
