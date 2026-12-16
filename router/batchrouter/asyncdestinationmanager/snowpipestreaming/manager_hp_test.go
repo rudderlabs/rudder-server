@@ -50,8 +50,12 @@ type fakeHP struct {
 	appendErr func(ref restapi.ChannelRef, n int) error // n counts appends, from 1
 	appends   int
 	statusErr error
-	dropped   int      // appends made with a stale token
-	order     []string // pipes of the accepted appends, in order
+	// onStatus runs on every status read, before it is answered, with the number of reads so far (from 1), e.g. to
+	// commit pending appends while the manager waits for them.
+	onStatus    func(f *fakeHP, n int)
+	statusReads int
+	dropped     int      // appends made with a stale token
+	order       []string // pipes of the accepted appends, in order
 }
 
 type fakeHPChannel struct {
@@ -149,6 +153,10 @@ func (f *fakeHP) BulkChannelStatus(_ context.Context, pipe restapi.PipeRef, name
 	defer f.mu.Unlock()
 	if f.statusErr != nil {
 		return nil, f.statusErr
+	}
+	f.statusReads++
+	if f.onStatus != nil {
+		f.onStatus(f, f.statusReads)
 	}
 	out := map[string]restapi.ChannelStatus{}
 	for _, name := range names {
@@ -365,6 +373,9 @@ func newTestManagerV2(t testing.TB, api hpAPI, wh *fakeWarehouse, statsFactory s
 		conf = config.New()
 	}
 	conf.Set("INSTANCE_ID", "rudder-0")
+	if !conf.IsSet("SnowpipeStreaming.HP.pendingCommitWait") {
+		conf.Set("SnowpipeStreaming.HP.pendingCommitWait", "0s") // tests that wait for pending commits set it
+	}
 	base := New(conf, logger.NOP, statsFactory, testHPDestination)
 	defaults := []hpOpt{
 		withWarehouseSession(func(*destConfig) warehouseSession { return wh }),
@@ -1272,6 +1283,149 @@ func TestManagerV2Rejections(t *testing.T) {
 		res := poll(m, importID)
 		uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
 		require.EqualValues(t, 2, statsStore.Get("snowpipe_streaming_aborted_on_rejection", hpTestTags(nil)).LastValue())
+	})
+}
+
+// TestManagerV2AwaitsPendingCommits checks that a channel isn't reopened while rows it accepted may still commit: the
+// reopen would discard them, only for them to be resent.
+func TestManagerV2AwaitsPendingCommits(t *testing.T) {
+	waiting := func(wait string) *config.Config {
+		conf := config.New()
+		conf.Set("SnowpipeStreaming.HP.pendingCommitWait", wait)
+		conf.Set("SnowpipeStreaming.HP.pendingCommitPollInterval", "10ms")
+		return conf
+	}
+	commitAll := func(f *fakeHP) {
+		for _, ch := range f.channels {
+			f.commitN(ch, len(ch.pending))
+		}
+	}
+
+	t.Run("after a failed append, the accepted chunks commit before the reopen", func(t *testing.T) {
+		for wait, importing := range map[string][]int64{"5s": {1}, "0s": nil} {
+			t.Run("wait "+wait, func(t *testing.T) {
+				api := newFakeHP()
+				api.appendErr = func(_ restapi.ChannelRef, n int) error {
+					if n == 2 {
+						return &restapi.APIError{StatusCode: http.StatusServiceUnavailable}
+					}
+					return nil
+				}
+				api.onStatus = func(f *fakeHP, _ int) { commitAll(f) } // Snowflake commits while the manager waits
+				m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, waiting(wait), withOneRowPerChunk())
+				file, jobIDs := writeBatch(t, track(1), track(2), track(3))
+				out := upload(m, file, jobIDs)
+				require.Equal(t, importing, out.ImportingJobIDs, "without the wait, the reopen discards the accepted chunk")
+				require.ElementsMatch(t, lo.Without(jobIDs, importing...), out.FailedJobIDs)
+			})
+		}
+	})
+
+	t.Run("after a restart, rows still committing aren't discarded by recovery", func(t *testing.T) {
+		for wait, failed := range map[string]bool{"5s": false, "0s": true} {
+			t.Run("wait "+wait, func(t *testing.T) {
+				api := newFakeHP()
+				m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, waiting(wait))
+				file, jobIDs := writeBatch(t, track(1), track(2))
+				importID, _ := importIDOf(t, upload(m, file, jobIDs))
+
+				// The restarted process doesn't know it appended the rows: the first read finds them not committed, and
+				// they commit while recovery waits.
+				api.onStatus = func(f *fakeHP, n int) {
+					if n >= 2 {
+						commitAll(f)
+					}
+				}
+				restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, waiting(wait))
+				res := poll(restarted, importID)
+				require.Equal(t, failed, res.HasFailed)
+				if !failed {
+					require.Len(t, api.committedRows("TRACKS"), 2, "landed once")
+				}
+			})
+		}
+	})
+
+	t.Run("rows that commit with an error while recovery waits are aborted, unless the process restarted", func(t *testing.T) {
+		commitRejecting := func(f *fakeHP, n int) {
+			if n < 2 {
+				return // the poll's own read: nothing committed yet
+			}
+			for _, ch := range f.channels {
+				if len(ch.pending) > 0 {
+					f.commitN(ch, len(ch.pending))
+					ch.rowErrors++
+					ch.lastErrorOffset = *ch.offset
+				}
+			}
+		}
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("restart %t", restart), func(t *testing.T) {
+				api := newFakeHP()
+				now := time.Now()
+				clock := withClock(func() time.Time { return now })
+				m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, waiting("5s"), clock)
+				file, jobIDs := writeBatch(t, track(1), track(2))
+				importID, _ := importIDOf(t, upload(m, file, jobIDs))
+				if restart {
+					m = newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, waiting("5s"), clock)
+				} else {
+					require.True(t, poll(m, importID).InProgress)
+					now = now.Add(16 * time.Minute) // past the stuck threshold: the import fails, and recovery waits
+					api.statusReads = 0
+				}
+				api.onStatus = commitRejecting
+				res := poll(m, importID)
+				if restart {
+					// Without the channel's count from before the restart, the rejection isn't told apart: the jobs succeed.
+					require.False(t, res.HasFailed)
+					require.True(t, res.Complete)
+					return
+				}
+				require.True(t, res.HasFailed)
+				st := uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
+				require.ElementsMatch(t, jobIDs, st.Metadata.AbortedKeys, "the rejected row isn't reported as landed")
+				require.Empty(t, st.Metadata.SucceededKeys)
+			})
+		}
+	})
+
+	t.Run("a poll interval of 0 doesn't spin on the channel's status", func(t *testing.T) {
+		api := newFakeHP()
+		conf := waiting("300ms")
+		conf.Set("SnowpipeStreaming.HP.pendingCommitPollInterval", "0s")
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, conf)
+		file, jobIDs := writeBatch(t, track(1))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+
+		restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, conf)
+		require.True(t, poll(restarted, importID).HasFailed)
+		require.LessOrEqual(t, api.statusReads, 10, "one read for the poll, and a few while waiting")
+	})
+
+	t.Run("once recovery runs out of time, the imports left are still in progress", func(t *testing.T) {
+		api := newFakeHP()
+		conf := waiting("5s")
+		conf.Set("SnowpipeStreaming.HP.recoveryTimeout", "50ms")
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, conf)
+		file, jobIDs := writeBatch(t, track(1), tableEvent("PAGES", 2))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+
+		// After a restart, neither table's rows are committed: recovery waits for the first table's until it runs out of
+		// time, then reopens its channel, and leaves the other table for the next poll.
+		restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, conf)
+		start := time.Now()
+		res := poll(restarted, importID)
+		require.Less(t, time.Since(start), 2*time.Second)
+		require.True(t, res.InProgress)
+		require.False(t, res.HasFailed)
+
+		api.onStatus = func(f *fakeHP, _ int) { commitAll(f) }
+		res = poll(restarted, importID)
+		require.True(t, res.HasFailed)
+		st := uploadStats(t, restarted, file, jobIDs, res.FailedJobParameters)
+		require.Equal(t, []int64{1}, st.Metadata.FailedKeys, "its channel was reopened by the first poll: its rows are gone")
+		require.Equal(t, []int64{2}, st.Metadata.SucceededKeys)
 	})
 }
 

@@ -111,3 +111,9 @@ func (s *hpStats) nullOffsetRecovery(branch string) stats.Counter {
 func (s *hpStats) apiTimer(api string) func() {
 	return s.byTagValue("snowpipe_streaming_api_response_time", stats.TimerType, "api", api).RecordDuration()
 }
+
+// pendingCommitWait times the wait for a channel's pending commits before it is reopened, by outcome: committed,
+// timeout, channel_gone, unhealthy, status_error or cancelled.
+func (s *hpStats) pendingCommitWait(outcome string) stats.Timer {
+	return s.byTagValue("snowpipe_streaming_pending_commit_wait", stats.TimerType, "outcome", outcome)
+}

@@ -110,6 +110,9 @@ type (
 		config struct {
 			schemaCacheTTL    config.ValueLoader[time.Duration] // cached table schemas are read again after this long
 			compressionLevel  config.ValueLoader[string]        // zstd level of the chunks: fastest, default, better or best
+			pendingCommitWait config.ValueLoader[time.Duration] // how long to wait for pending commits before a reopen; 0 disables
+			pendingCommitPoll config.ValueLoader[time.Duration] // how often the channel's status is read while waiting
+			recoveryTimeout   config.ValueLoader[time.Duration] // how long one poll's recovery may wait for pending commits
 			maxRetries        int                               // retries of a retryable REST call
 			retryWaitMin      time.Duration                     // minimum backoff between retries
 			retryWaitMax      time.Duration                     // maximum backoff between retries
@@ -177,6 +180,15 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	// every upload instead would add about a second to each and normalize every column again.
 	m.config.schemaCacheTTL = conf.GetReloadableDurationVar(60, time.Minute, "SnowpipeStreaming.HP.schemaCacheTTL")
 	m.config.compressionLevel = conf.GetReloadableStringVar(restapi.DefaultCompressionLevel.String(), "SnowpipeStreaming.HP.compressionLevel")
+	// Reopening a channel discards its uncommitted rows, so Snowflake asks to wait for pending commits first. A commit
+	// took about 9 s in the load test. 30 s is as long as Snowflake's HP SDK example waits for a commit
+	// (https://github.com/snowflakedb/snowpipe-streaming-sdk-examples/blob/356f25406d395737e6a6cb816919ae4467689253/java-example/src/main/java/com/snowflake/example/NamedChannelQuickstart.java#L89-L91),
+	// polled every second, as Snowflake's Java ingest SDK polls (Constants.COMMIT_RETRY_INTERVAL_IN_MS,
+	// https://github.com/snowflakedb/snowflake-ingest-java/blob/d7e9488cca707a9c6f75253fc314dfe2be39596b/src/main/java/net/snowflake/ingest/utils/Constants.java#L69-L70).
+	m.config.pendingCommitWait = conf.GetReloadableDurationVar(30, time.Second, "SnowpipeStreaming.HP.pendingCommitWait")
+	m.config.pendingCommitPoll = conf.GetReloadableDurationVar(1, time.Second, "SnowpipeStreaming.HP.pendingCommitPollInterval")
+	// Recovery holds the state lock: imports whose channels it has no time left to wait for stay in progress.
+	m.config.recoveryTimeout = conf.GetReloadableDurationVar(60, time.Second, "SnowpipeStreaming.HP.recoveryTimeout")
 	// Retries are our own choice, shorter than the hour Snowflake's docs allow for: a failed upload's jobs go back to
 	// the batch router, which retries them. Each request may take as long as Snowflake's Java ingest SDK allows, a
 	// minute (HttpUtil, https://github.com/snowflakedb/snowflake-ingest-java/blob/d7e9488cca707a9c6f75253fc314dfe2be39596b/src/main/java/net/snowflake/ingest/utils/HttpUtil.java#L81-L82). The connection limit is ours.
@@ -934,6 +946,14 @@ func (m *ManagerV2) warnInvalidLevel(name string) {
 func (m *ManagerV2) settleFailedAppend(ctx context.Context, ch *hpChannel, table string, chunks []restapi.Chunk, failed int, jobIDs []int64, log logger.Logger) (importing, failedJobs []int64, reopened *hpChannel) {
 	// The append may have failed because the table was dropped or replaced: its columns are read again next time.
 	m.forgetTableSchema(ch.ref.Schema, table)
+	if failed > 0 {
+		// The chunks accepted before the failure may still commit: wait for them, so the reopen doesn't discard them
+		// only for them to be resent. The failed chunk's end is a target too: if it landed, so did they.
+		m.awaitPendingCommits(ctx, ch.ref, []string{
+			strconv.FormatInt(jobIDs[chunks[failed-1].Last], 10),
+			strconv.FormatInt(jobIDs[chunks[failed].Last], 10),
+		})
+	}
 	reopened, err := m.openChannel(ctx, ch.ref)
 	if err != nil {
 		warnAPIError(log, "Failed to reopen channel after a failed append, its rows are left for poll to settle", err)
@@ -1277,7 +1297,12 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 func (m *ManagerV2) settle(ctx context.Context, database string, infos []*importInfo) common.PollStatusResponse {
 	results := lo.Map(infos, func(info *importInfo, _ int) *importInfo { return m.state.polled[importKey(info)] })
 	isFailed := func(info *importInfo, _ int) bool { return info.Failed }
-	if !m.recoverFailedImports(ctx, database, lo.Filter(results, isFailed)) {
+	if deferred := m.recoverFailedImports(ctx, database, lo.Filter(results, isFailed)); len(deferred) > 0 {
+		// Settled by the next poll, which reads their channels again. The other imports' outcomes are kept until then.
+		for _, info := range deferred {
+			clearFailure(info)
+			delete(m.state.polled, importKey(info))
+		}
 		if m.state.pollingStartTime.IsZero() {
 			m.state.pollingStartTime = m.now()
 		}
@@ -1612,19 +1637,108 @@ type reopening struct {
 // it, as recorded on the channel before the reopen.
 //
 // Each channel is reopened once, however many of the imports were written to it, one channel after another. The pod's
-// channels are only updated afterwards, one channel at a time, in the order of the imports. It reports whether every
-// import was settled: those of a channel that couldn't be reopened are not (see [ManagerV2.recordReopening]).
-func (m *ManagerV2) recoverFailedImports(ctx context.Context, database string, failed []*importInfo) (settled bool) {
+// channels are only updated afterwards, one channel at a time, in the order of the imports.
+//
+// It returns the imports it didn't settle, for the next poll to check and reopen again: those of a channel that
+// couldn't be reopened (see [ManagerV2.recordReopening]), and those left when SnowpipeStreaming.HP.recoveryTimeout,
+// which bounds the waits for pending commits overall, passed. Reopens already started aren't cancelled, as their
+// outcome would be unknown.
+func (m *ManagerV2) recoverFailedImports(ctx context.Context, database string, failed []*importInfo) (deferred []*importInfo) {
 	reopenings := m.channelsToReopen(database, failed)
-	for _, r := range reopenings {
+	budget, cancel := context.WithTimeout(ctx, m.config.recoveryTimeout.Load())
+	defer cancel()
+	for i, r := range reopenings {
+		if budget.Err() != nil {
+			for _, left := range reopenings[i:] {
+				deferred = append(deferred, left.imports...)
+			}
+			reopenings = reopenings[:i]
+			break
+		}
+		// Rows of the imports may still commit, e.g. after a restart, when this process no longer knows what it
+		// appended: wait for them, so the reopen doesn't discard rows about to land.
+		if status := m.awaitPendingCommits(budget, r.ref, pendingOffsets(r.imports)); status != nil {
+			m.recordPendingRejections(r, status)
+		}
 		r.ch, r.err = m.openChannel(ctx, r.ref)
 	}
-	settled = true
 	for _, r := range reopenings {
-		settled = m.recordReopening(r) && settled
+		if !m.recordReopening(r) {
+			deferred = append(deferred, r.imports...)
+		}
 	}
-	return settled
+	return deferred
 }
+
+// recordPendingRejections records the rows Snowflake rejected on a channel since it was last polled, from its status
+// read before the reopen: the reopened channel counts from there, so they would otherwise be lost. Without the channel
+// in this process, e.g. after a restart, there is no count to compare with: rows rejected in that window aren't told
+// apart, and their jobs succeed.
+func (m *ManagerV2) recordPendingRejections(r *reopening, status *restapi.ChannelStatus) {
+	if previous := m.channelFor(r.imports[0]); previous != nil {
+		m.recordRowErrors(m.logger.Withn(logger.NewStringField("table", r.table), logger.NewStringField("channel", r.ref.Channel)), previous, status)
+	}
+}
+
+// pendingOffsets returns the committed offsets that would mean the imports' rows landed: each import's last offset.
+func pendingOffsets(imports []*importInfo) []string {
+	offsets := make([]string, 0, len(imports))
+	for _, info := range imports {
+		offsets = append(offsets, info.Offset)
+	}
+	return offsets
+}
+
+// awaitPendingCommits waits, before a channel is reopened, until its committed offset is one of the given offsets, or
+// SnowpipeStreaming.HP.pendingCommitWait passes: reopening discards a channel's uncommitted rows, and Snowflake asks to
+// wait for pending commits first. Without the wait, rows about to commit would be discarded and resent: nothing is
+// lost or duplicated, but the work is done twice. It returns at once when the wait is disabled or nothing is given,
+// and as soon as the channel is gone, unhealthy or its status can't be read. Its status is read at most every
+// [minPendingCommitPoll], however short SnowpipeStreaming.HP.pendingCommitPollInterval is. It returns the channel's
+// last status read, if any.
+func (m *ManagerV2) awaitPendingCommits(ctx context.Context, ref restapi.ChannelRef, offsets []string) (last *restapi.ChannelStatus) {
+	limit := m.config.pendingCommitWait.Load()
+	if limit <= 0 || len(offsets) == 0 {
+		return nil
+	}
+	start := time.Now()
+	outcome := "timeout"
+	defer func() { m.stats.pendingCommitWait(outcome).Since(start) }()
+	interval := max(m.config.pendingCommitPoll.Load(), minPendingCommitPoll)
+	for {
+		statuses, err := m.channelStatuses(ctx, ref.PipeRef, []string{ref.Channel})
+		if err != nil {
+			outcome = "status_error"
+			return last
+		}
+		status, ok := statuses[ref.Channel]
+		if ok {
+			last = &status
+		}
+		switch {
+		case !ok:
+			outcome = "channel_gone"
+			return last
+		case !status.Healthy():
+			outcome = "unhealthy"
+			return last
+		case slices.Contains(offsets, status.CommittedOffset()):
+			outcome = "committed"
+			return last
+		case time.Since(start)+interval > limit:
+			return last
+		}
+		select {
+		case <-ctx.Done():
+			outcome = "cancelled"
+			return last
+		case <-time.After(interval):
+		}
+	}
+}
+
+// minPendingCommitPoll is the shortest interval between status reads while waiting for pending commits.
+const minPendingCommitPoll = 100 * time.Millisecond
 
 // channelsToReopen returns the channels of the failed imports to reopen, each once, in the order of the imports. The
 // tables' columns are forgotten: their previous channels are invalid or gone, maybe with the tables themselves.
