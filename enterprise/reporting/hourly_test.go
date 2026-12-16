@@ -709,6 +709,75 @@ func TestHourlyReportingRenewsOnlyContinuousCoverage(t *testing.T) {
 	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox`))
 }
 
+func TestHourlyReportingFencesGatewaySuccessAcrossFirstEnrollment(t *testing.T) {
+	db := hourlyTestDatabase(t)
+	ctx := t.Context()
+	boundary := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	start := boundary.Unix() / 60
+	_, err := db.ExecContext(ctx, `CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz
+		LANGUAGE sql VOLATILE AS $$ SELECT current_setting('reporting_test.clock')::timestamptz $$;
+		INSERT INTO reporting_hourly_source (emitter_id, region) VALUES ('emitter-a', 'us');
+		INSERT INTO gw_jobs_1 VALUES (1, 'workspace-a')`)
+	require.NoError(t, err)
+	setClock := func(txn *sql.Tx, now time.Time) {
+		t.Helper()
+		_, err := txn.ExecContext(ctx, `SET LOCAL search_path = public, pg_catalog`)
+		require.NoError(t, err)
+		_, err = txn.ExecContext(ctx, `SELECT set_config('reporting_test.clock', $1, true)`, now.Format(time.RFC3339Nano))
+		require.NoError(t, err)
+	}
+
+	installer, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = installer.Rollback() })
+	setClock(installer, boundary.Add(-time.Millisecond))
+	var firstMinute int64
+	require.NoError(t, installer.QueryRowContext(ctx, `SELECT reporting_hourly_install_gateway_guard()`).Scan(&firstMinute))
+	require.Equal(t, start, firstMinute)
+	require.NoError(t, installer.Commit())
+
+	enrollment, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = enrollment.Rollback() })
+	setClock(enrollment, boundary.Add(-time.Millisecond))
+	_, err = enrollment.ExecContext(ctx, `INSERT INTO reporting_hourly_enrollment
+		(workspace_id, start_minute, end_minute, next_minute, contributors)
+		VALUES ('workspace-a', $1, $2, $1, ARRAY['region-a/instance-a'])`, start, start+60)
+	require.NoError(t, err)
+
+	writer, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Rollback() })
+	setClock(writer, boundary.Add(time.Millisecond))
+	var writerPID, enrollmentPID int
+	require.NoError(t, writer.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&writerPID))
+	require.NoError(t, enrollment.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&enrollmentPID))
+	statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	_, err = writer.ExecContext(statusCtx, `INSERT INTO gw_job_status_1 VALUES (1, 'executing')`)
+	cancel()
+	require.NoError(t, err, "nonterminal statuses should not wait for enrollment")
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := writer.ExecContext(ctx, `INSERT INTO gw_job_status_1 VALUES (1, 'succeeded')`)
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		var blocked bool
+		err := db.QueryRowContext(ctx, `SELECT $1::int = ANY(pg_blocking_pids($2::int))`, enrollmentPID, writerPID).Scan(&blocked)
+		return err == nil && blocked
+	}, 5*time.Second, 10*time.Millisecond, "success must wait for the grant to become visible")
+	require.NoError(t, enrollment.Commit())
+	require.NoError(t, <-done)
+	// The writer has no reporter, so committing the success records a gap.
+	require.NoError(t, writer.Commit())
+	r := hourlyTestReporter(t, "http://127.0.0.1", "local-test-token", "", "")
+	require.NoError(t, r.hourly.prepare(ctx, db, true))
+	window := getHourlyTestSeal(t, db, "workspace-a", start)
+	require.Equal(t, "gap", window.Kind)
+	require.Equal(t, "missing_batch", window.Reason)
+}
+
 func TestHourlyReportingReceiver(t *testing.T) {
 	endpoint := os.Getenv("HOURLY_RECEIVER_URL")
 	if endpoint == "" {

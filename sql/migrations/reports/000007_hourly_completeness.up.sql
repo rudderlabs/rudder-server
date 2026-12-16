@@ -224,14 +224,16 @@ BEGIN
         WHERE NOT partition_migration_detected;
         RETURN NULL;
     END IF;
-    IF NOT EXISTS (SELECT FROM reporting_hourly_enrollment)
-       OR NOT EXISTS (SELECT FROM reporting_gateway_statuses WHERE job_state = 'succeeded') THEN
+    IF NOT EXISTS (SELECT FROM reporting_gateway_statuses WHERE job_state = 'succeeded') THEN
         RETURN NULL;
     END IF;
 
-    -- Share the same fence as the report COPY. A legacy transaction that
-    -- misses reporting must finish (and record the gap) before a close.
+    -- Read enrollment after taking the fence. A first grant may be waiting
+    -- to commit at the hour boundary while this writer already sees success.
     LOCK TABLE reports IN ROW EXCLUSIVE MODE;
+    IF NOT EXISTS (SELECT FROM reporting_hourly_enrollment) THEN
+        RETURN NULL;
+    END IF;
     reporting_minute := floor(extract(epoch FROM clock_timestamp()) / 60)::bigint;
     EXECUTE format($sql$
         INSERT INTO reporting_hourly_gateway_pending AS p (transaction_id, workspace_id, start_minute, unattributed)
