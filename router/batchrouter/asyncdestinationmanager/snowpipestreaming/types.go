@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mitchellh/mapstructure"
+	"github.com/samber/lo"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -83,6 +84,9 @@ type (
 			JobID int64 `json:"job_id"`
 		}
 		MessageDataByteSize int64 `json:"-"` // Added to track the size of message.data field in bytes
+		// dataErr is why message.data couldn't be decoded, on the high-performance path: the event is aborted alone
+		// when its table is sent.
+		dataErr error
 	}
 
 	destConfig struct {
@@ -113,6 +117,23 @@ type (
 		// Marks a specific range of failed job IDs (partial failure).
 		// If all jobs have failed, this field may be nil.
 		FailedJobIds *failedJobIds `json:"failedJobIds,omitempty"`
+		// Aborted is set, with Failed, when the import's jobs must be aborted rather than retried: on the
+		// high-performance path, when Snowflake rejected rows of the import. Retrying would duplicate the rows that
+		// landed, and the rejected ones would be rejected again.
+		Aborted bool `json:"aborted,omitempty"`
+		// Version is the manager version that created the import: absent or 0 means classic (v1),
+		// [versionHP] means the high-performance REST path (v2). Polls always follow the version of the import.
+		Version int `json:"version,omitempty"`
+		// Schema is the namespace of the import's channel, on the high-performance path, where ChannelID is the channel
+		// name and the channel is addressed by database, schema and pipe. Not serialized: Poll takes it from the
+		// destination's config.
+		Schema string `json:"-"`
+		// Database is the database of the import's channel, on the high-performance path. Not serialized: Poll takes it
+		// from the destination's config.
+		Database string `json:"-"`
+		// settled is set once the import's channel was reopened and the import settled from it, so that a later poll of
+		// the batch doesn't reopen it again. Not serialized: it only lasts for the batch's polls.
+		settled bool
 	}
 
 	// jobImportingParameters are the parameters of an importing job; the batch router stores them under
@@ -165,6 +186,11 @@ func (d *destConfig) Decode(m map[string]any) error {
 		whutils.ToSafeNamespace(whutils.SnowpipeStreaming, d.Namespace),
 	)
 	return nil
+}
+
+// jobIDsOf returns the events' job IDs, in their order.
+func jobIDsOf(events []*event) []int64 {
+	return lo.Map(events, func(e *event, _ int) int64 { return e.Metadata.JobID })
 }
 
 func (e *event) setUUIDTimestamp(formattedTimestamp string) bool {
