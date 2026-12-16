@@ -365,6 +365,7 @@ func (gw *Handle) processBackendConfig(configData map[string]backendconfig.Confi
 		sourceIDSourceMap                 = map[string]backendconfig.SourceT{}
 		nonEventStreamSources             = map[string]bool{}
 		blockedEventsWorkspaceTypeNameMap = map[string]map[string]map[string]bool{}
+		blockedEventsSourceTypeNameMap    = map[string]map[string]map[string]bool{}
 	)
 
 	for workspaceID, wsConfig := range configData {
@@ -379,18 +380,14 @@ func (gw *Handle) processBackendConfig(configData map[string]backendconfig.Confi
 			if source.SourceDefinition.Category != "" && !strings.EqualFold(source.SourceDefinition.Category, webhookSourceCategory) {
 				nonEventStreamSources[source.ID] = true
 			}
+			// Only the workspace's own sources are read, so a rule can't reach a source in another workspace.
+			if events := wsConfig.Settings.EventBlocking.Sources[source.ID]; len(events) > 0 {
+				blockedEventsSourceTypeNameMap[source.ID] = blockedEventsByType(events)
+			}
 		}
 
 		if len(wsConfig.Settings.EventBlocking.Events) > 0 {
-			blockedEventsWorkspaceTypeNameMap[workspaceID] = make(map[string]map[string]bool, len(wsConfig.Settings.EventBlocking.Events))
-
-			for eventType, events := range wsConfig.Settings.EventBlocking.Events {
-				blockedEventsWorkspaceTypeNameMap[workspaceID][eventType] = make(map[string]bool, len(events))
-
-				for _, event := range events {
-					blockedEventsWorkspaceTypeNameMap[workspaceID][eventType][event] = true
-				}
-			}
+			blockedEventsWorkspaceTypeNameMap[workspaceID] = blockedEventsByType(wsConfig.Settings.EventBlocking.Events)
 		}
 	}
 
@@ -399,7 +396,20 @@ func (gw *Handle) processBackendConfig(configData map[string]backendconfig.Confi
 	gw.sourceIDSourceMap = sourceIDSourceMap
 	gw.nonEventStreamSources = nonEventStreamSources
 	gw.blockedEventsWorkspaceTypeNameMap = blockedEventsWorkspaceTypeNameMap
+	gw.blockedEventsSourceTypeNameMap = blockedEventsSourceTypeNameMap
 	gw.configSubscriberLock.Unlock()
+}
+
+// blockedEventsByType turns blocked event names, keyed by event type, into a lookup set per event type.
+func blockedEventsByType(events map[string][]string) map[string]map[string]bool {
+	byType := make(map[string]map[string]bool, len(events))
+	for eventType, names := range events {
+		byType[eventType] = make(map[string]bool, len(names))
+		for _, name := range names {
+			byType[eventType][name] = true
+		}
+	}
+	return byType
 }
 
 // backendConfigSubscriber gets the config from config backend and extracts source information from it.

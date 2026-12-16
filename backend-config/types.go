@@ -296,5 +296,8 @@ type TrackingPlanT struct {
 }
 
 type EventBlocking struct {
+	// Events lists the event names blocked on every source of the workspace, keyed by event type.
 	Events map[string][]string `json:"events"`
+	// Sources lists the event names blocked only on a given source, keyed by source ID and then by event type.
+	Sources map[string]map[string][]string `json:"sources,omitempty"`
 }

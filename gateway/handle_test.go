@@ -427,6 +427,124 @@ func TestIsEventBlocked(t *testing.T) {
 			expected:    true,
 			description: "Single character track event names should be blocked when they match exactly",
 		},
+		{
+			name:        "blocked on this source only",
+			workspaceID: "workspace1",
+			sourceID:    "source-id-1",
+			eventType:   "track",
+			eventName:   "Purchase",
+			eventBlockingSettings: backendconfig.EventBlocking{
+				Sources: map[string]map[string][]string{
+					"source-id-1": {"track": {"Purchase"}},
+				},
+			},
+			expected:    true,
+			description: "An event blocked on a source should be blocked on that source",
+		},
+		{
+			name:        "blocked on another source only",
+			workspaceID: "workspace1",
+			sourceID:    "source-id-2",
+			eventType:   "track",
+			eventName:   "Purchase",
+			eventBlockingSettings: backendconfig.EventBlocking{
+				Sources: map[string]map[string][]string{
+					"source-id-1": {"track": {"Purchase"}},
+				},
+			},
+			expected:    false,
+			description: "An event blocked on one source should not be blocked on another source",
+		},
+		{
+			name:        "blocked on a webhook source",
+			workspaceID: "workspace1",
+			sourceID:    "source-id-2",
+			eventType:   "track",
+			eventName:   "Purchase",
+			eventBlockingSettings: backendconfig.EventBlocking{
+				Sources: map[string]map[string][]string{
+					"source-id-2": {"track": {"Purchase"}},
+				},
+			},
+			expected:    true,
+			description: "Source rules should apply to webhook sources",
+		},
+		{
+			name:        "source rule on a non-event stream source",
+			workspaceID: "workspace1",
+			sourceID:    "warehouse-source-id-1",
+			eventType:   "track",
+			eventName:   "Purchase",
+			eventBlockingSettings: backendconfig.EventBlocking{
+				Sources: map[string]map[string][]string{
+					"warehouse-source-id-1": {"track": {"Purchase"}},
+				},
+			},
+			expected:    false,
+			description: "Source rules should not apply to non-event stream sources",
+		},
+		{
+			name:        "source rule for a non-track event type",
+			workspaceID: "workspace1",
+			sourceID:    "source-id-1",
+			eventType:   "identify",
+			eventName:   "Purchase",
+			eventBlockingSettings: backendconfig.EventBlocking{
+				Sources: map[string]map[string][]string{
+					"source-id-1": {"identify": {"Purchase"}},
+				},
+			},
+			expected:    false,
+			description: "Source rules should only block track events",
+		},
+		{
+			name:        "workspace rule still applies when source rules exist",
+			workspaceID: "workspace1",
+			sourceID:    "source-id-2",
+			eventType:   "track",
+			eventName:   "Purchase",
+			eventBlockingSettings: backendconfig.EventBlocking{
+				Events: map[string][]string{
+					"track": {"Purchase"},
+				},
+				Sources: map[string]map[string][]string{
+					"source-id-1": {"track": {"AddToCart"}},
+				},
+			},
+			expected:    true,
+			description: "A workspace rule should block on every source, whatever the source rules are",
+		},
+		{
+			name:        "source rule does not spread when workspace rules exist",
+			workspaceID: "workspace1",
+			sourceID:    "source-id-2",
+			eventType:   "track",
+			eventName:   "AddToCart",
+			eventBlockingSettings: backendconfig.EventBlocking{
+				Events: map[string][]string{
+					"track": {"Purchase"},
+				},
+				Sources: map[string]map[string][]string{
+					"source-id-1": {"track": {"AddToCart"}},
+				},
+			},
+			expected:    false,
+			description: "A source rule should only block on its source, even next to workspace rules",
+		},
+		{
+			name:        "source not in the workspace's sources",
+			workspaceID: "workspace1",
+			sourceID:    "unknown-source-id",
+			eventType:   "track",
+			eventName:   "Purchase",
+			eventBlockingSettings: backendconfig.EventBlocking{
+				Sources: map[string]map[string][]string{
+					"unknown-source-id": {"track": {"Purchase"}},
+				},
+			},
+			expected:    false,
+			description: "Source rules should only apply to sources that belong to the workspace",
+		},
 	}
 
 	for _, tt := range tests {
@@ -437,6 +555,29 @@ func TestIsEventBlocked(t *testing.T) {
 			require.Equal(t, tt.expected, result, tt.description)
 		})
 	}
+}
+
+func TestIsEventBlocked_SourceRuleFromAnotherWorkspace(t *testing.T) {
+	gw := createTestGateway(t, backendconfig.EventBlocking{})
+
+	// workspace2 names a source of workspace1 in its source rules: the rule must not reach it.
+	gw.processBackendConfig(map[string]backendconfig.ConfigT{
+		"workspace1": {
+			Sources: []backendconfig.SourceT{{ID: "source-id-1", WriteKey: "write-key-1", Enabled: true}},
+		},
+		"workspace2": {
+			Settings: backendconfig.Settings{
+				EventBlocking: backendconfig.EventBlocking{
+					Sources: map[string]map[string][]string{
+						"source-id-1": {"track": {"Purchase"}},
+					},
+				},
+			},
+			Sources: []backendconfig.SourceT{{ID: "source-id-3", WriteKey: "write-key-3", Enabled: true}},
+		},
+	})
+
+	require.False(t, gw.isEventBlocked("workspace1", "source-id-1", "track", "Purchase"))
 }
 
 func TestStartStoreJobsWatchdog(t *testing.T) {
@@ -700,6 +841,51 @@ func TestExtractJobsFromInternalBatchPayload_EventBlocking(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExtractJobsFromInternalBatchPayload_SourceScopedEventBlocking(t *testing.T) {
+	gw := createTestGateway(t, backendconfig.EventBlocking{
+		Sources: map[string]map[string][]string{
+			"source-id-1": {"track": {"Purchase"}},
+		},
+	})
+
+	newMessage := func(sourceID, messageID string) stream.Message {
+		return stream.Message{
+			Properties: stream.MessageProperties{
+				RequestType: "track",
+				RoutingKey:  "routing-key-" + messageID,
+				WorkspaceID: "workspace1",
+				SourceID:    sourceID,
+				ReceivedAt:  time.Now(),
+				RequestIP:   "1.1.1.1",
+			},
+			Payload: json.RawMessage(`{"type":"track","event":"Purchase","messageId":"` + messageID + `","userId":"user1","rudderId":"some-rudder-id","request_ip":"[::1]","receivedAt":"2024-01-01T00:00:00Z"}`),
+		}
+	}
+
+	// The same event, in one batch, from the source it is blocked on and from another source.
+	payload, err := jsonrs.Marshal([]stream.Message{
+		newMessage("source-id-1", "msg-1"),
+		newMessage("source-id-2", "msg-2"),
+	})
+	require.NoError(t, err)
+
+	jobs, err := gw.extractJobsFromInternalBatchPayload("batch", payload)
+	require.NoError(t, err)
+	require.Len(t, jobs, 2)
+
+	isEventBlocked := func(i int) bool {
+		var params map[string]any
+		require.NoError(t, jsonrs.Unmarshal(jobs[i].job.Parameters, &params))
+		blocked, _ := params["is_event_blocked"].(bool)
+		return blocked
+	}
+
+	require.True(t, isEventBlocked(0), "Purchase should be blocked on the source it is blocked on")
+	require.True(t, jobs[0].skipLiveEventRecording)
+	require.False(t, isEventBlocked(1), "Purchase should go through from another source")
+	require.False(t, jobs[1].skipLiveEventRecording)
 }
 
 // createTestGatewayWithSuppression is an option-style variant of createTestGateway: it wraps a
