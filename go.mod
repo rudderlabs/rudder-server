@@ -92,7 +92,7 @@ require (
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/rs/cors v1.11.1
 	github.com/rudderlabs/analytics-go v3.3.3+incompatible
-	github.com/rudderlabs/bing-ads-go-sdk v0.3.0
+	github.com/rudderlabs/bing-ads-go-sdk v0.3.2
 	github.com/rudderlabs/keydb v1.6.0
 	github.com/rudderlabs/rudder-cp-sdk v1.6.0
 	github.com/rudderlabs/rudder-go-kit v0.91.1
