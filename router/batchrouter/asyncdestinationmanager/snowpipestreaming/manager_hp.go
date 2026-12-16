@@ -108,17 +108,23 @@ type (
 		schemas  hpSchemas
 
 		config struct {
-			schemaCacheTTL    config.ValueLoader[time.Duration] // cached table schemas are read again after this long
-			compressionLevel  config.ValueLoader[string]        // zstd level of the chunks: fastest, default, better or best
-			pendingCommitWait config.ValueLoader[time.Duration] // how long to wait for pending commits before a reopen; 0 disables
-			pendingCommitPoll config.ValueLoader[time.Duration] // how often the channel's status is read while waiting
-			recoveryTimeout   config.ValueLoader[time.Duration] // how long one poll's recovery may wait for pending commits
-			maxRetries        int                               // retries of a retryable REST call
-			retryWaitMin      time.Duration                     // minimum backoff between retries
-			retryWaitMax      time.Duration                     // maximum backoff between retries
-			timeout           time.Duration                     // timeout of a single REST call
-			maxConnsPerHost   int                               // HTTP connections per Snowflake host
-			stuckPipelineTime config.ValueLoader[time.Duration] // polling longer than this fails the in-progress imports
+			schemaCacheTTL     config.ValueLoader[time.Duration] // cached table schemas are read again after this long
+			compressionLevel   config.ValueLoader[string]        // zstd level of the chunks: fastest, default, better or best
+			sessionIdleTimeout config.ValueLoader[time.Duration] // an SQL session unused for this long is closed; 0 closes it after every upload
+			sessionMaxAge      config.ValueLoader[time.Duration] // an SQL session opened this long ago is replaced at the next upload; 0 for no limit
+			pollConcurrency    config.ValueLoader[int]           // concurrent channel status calls, then reopens, per poll
+			pendingCommitWait  config.ValueLoader[time.Duration] // how long to wait for pending commits before a reopen; 0 disables
+			pendingCommitPoll  config.ValueLoader[time.Duration] // how often the channel's status is read while waiting
+			recoveryTimeout    config.ValueLoader[time.Duration] // how long one poll's recovery may wait for pending commits
+			uploadConcurrency  config.ValueLoader[int]           // tables whose rows are appended at the same time per upload
+			prepareConcurrency config.ValueLoader[int]           // tables prepared (schema, channel) at the same time per upload
+			maxSQLConns        config.ValueLoader[int]           // connections of a destination's SQL session, at most
+			maxRetries         int                               // retries of a retryable REST call
+			retryWaitMin       time.Duration                     // minimum backoff between retries
+			retryWaitMax       time.Duration                     // maximum backoff between retries
+			timeout            time.Duration                     // timeout of a single REST call
+			maxConnsPerHost    int                               // HTTP connections per Snowflake host
+			stuckPipelineTime  config.ValueLoader[time.Duration] // polling longer than this fails the in-progress imports
 		}
 
 		stats hpStats
@@ -180,6 +186,9 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	// every upload instead would add about a second to each and normalize every column again.
 	m.config.schemaCacheTTL = conf.GetReloadableDurationVar(60, time.Minute, "SnowpipeStreaming.HP.schemaCacheTTL")
 	m.config.compressionLevel = conf.GetReloadableStringVar(restapi.DefaultCompressionLevel.String(), "SnowpipeStreaming.HP.compressionLevel")
+	m.config.sessionIdleTimeout = conf.GetReloadableDurationVar(5, time.Minute, "SnowpipeStreaming.HP.sessionIdleTimeout")
+	m.config.sessionMaxAge = conf.GetReloadableDurationVar(60, time.Minute, "SnowpipeStreaming.HP.sessionMaxAge")
+	m.config.pollConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.pollConcurrency")
 	// Reopening a channel discards its uncommitted rows, so Snowflake asks to wait for pending commits first. A commit
 	// took about 9 s in the load test. 30 s is as long as Snowflake's HP SDK example waits for a commit
 	// (https://github.com/snowflakedb/snowpipe-streaming-sdk-examples/blob/356f25406d395737e6a6cb816919ae4467689253/java-example/src/main/java/com/snowflake/example/NamedChannelQuickstart.java#L89-L91),
@@ -189,6 +198,11 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	m.config.pendingCommitPoll = conf.GetReloadableDurationVar(1, time.Second, "SnowpipeStreaming.HP.pendingCommitPollInterval")
 	// Recovery holds the state lock: imports whose channels it has no time left to wait for stay in progress.
 	m.config.recoveryTimeout = conf.GetReloadableDurationVar(60, time.Second, "SnowpipeStreaming.HP.recoveryTimeout")
+	m.config.uploadConcurrency = conf.GetReloadableIntVar(8, 1, "SnowpipeStreaming.HP.uploadConcurrency")
+	m.config.prepareConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.prepareConcurrency")
+	// Each connection of an SQL session logs in to Snowflake: tables prepared in parallel share a few rather than each
+	// opening its own.
+	m.config.maxSQLConns = conf.GetReloadableIntVar(4, 1, "SnowpipeStreaming.HP.maxOpenConns")
 	// Retries are our own choice, shorter than the hour Snowflake's docs allow for: a failed upload's jobs go back to
 	// the batch router, which retries them. Each request may take as long as Snowflake's Java ingest SDK allows, a
 	// minute (HttpUtil, https://github.com/snowflakedb/snowflake-ingest-java/blob/d7e9488cca707a9c6f75253fc314dfe2be39596b/src/main/java/net/snowflake/ingest/utils/HttpUtil.java#L81-L82). The connection limit is ours.
@@ -282,10 +296,17 @@ func (m *ManagerV2) connectSnowflake(ctx context.Context, namespace string) (*sn
 	if err := sf.Setup(ctx, modelWarehouse, whutils.NewNoOpUploader()); err != nil {
 		return nil, fmt.Errorf("setting up snowflake: %w", err)
 	}
+	sf.DB.SetMaxOpenConns(concurrencyLimit(m.config.maxSQLConns))
 	return sf, nil
 }
 
-// State kept across managers of the destination: its channels and its batch's polling state.
+// concurrencyLimit returns a configured concurrency, at least 1: errgroup's limit of 0 would block every goroutine
+// forever, and a negative one would lift the limit.
+func concurrencyLimit(v config.ValueLoader[int]) int {
+	return max(1, v.Load())
+}
+
+// State kept across managers of the destination: its channels, its batch's polling state and its SQL session.
 
 // hpState is the per-destination state of the high-performance path that must survive the manager being rebuilt:
 // which channels are open, their continuation tokens and the offsets appended on them. Losing it while an import is in
@@ -301,6 +322,81 @@ type hpState struct {
 	polled map[channelKey]*importInfo
 	// pollingStartTime is when the batch was first found in progress, zero until then.
 	pollingStartTime time.Time
+	// session is the SQL session uploads share, nil when none is open. See [ManagerV2.acquireSession].
+	session *sharedSession
+}
+
+// sharedSession is a SQL session kept open across uploads, so that each upload with a schema to read or change doesn't
+// log in to Snowflake again. It is closed once idle for SnowpipeStreaming.HP.sessionIdleTimeout, and replaced once older
+// than SnowpipeStreaming.HP.sessionMaxAge.
+//
+// The age limit is there because steady traffic never lets it go idle, and the driver doesn't guarantee the login
+// lasts: gosnowflake renews an expired session token (390112) with the master token, but nothing renews the master
+// token itself unless client_session_keep_alive is set, which the warehouse connection doesn't set. Once it expires,
+// every query fails with an error that database/sql doesn't treat as a bad connection, so the pool would keep it.
+type sharedSession struct {
+	warehouseSession
+	// owner and conf are what the session was opened for: it connects with the owner's destination, which batchrouter
+	// replaces with a new manager whenever the destination's config changes, and in conf's database and namespace.
+	owner *ManagerV2
+	conf  destConfig
+	// openedAt is when the session was created, for SnowpipeStreaming.HP.sessionMaxAge.
+	openedAt time.Time
+	// uses counts the uploads that acquired the session, so that an idle timer set before the last of them closes nothing.
+	uses  int
+	timer *time.Timer
+}
+
+// acquireSession returns the destination's open session for the upload, or opens one. A session opened by another
+// manager, or for another config, is closed rather than reused: its credentials may be outdated. So is a session older
+// than sessionMaxAge, whose login may be about to expire. The state must be locked, and stay locked until
+// [ManagerV2.releaseSession].
+func (m *ManagerV2) acquireSession(ctx context.Context, destConf *destConfig) *sharedSession {
+	st := m.state
+	now := m.now()
+	if s := st.session; s != nil {
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+		maxAge := m.config.sessionMaxAge.Load()
+		tooOld := maxAge > 0 && now.Sub(s.openedAt) >= maxAge
+		if s.owner == m && s.conf == *destConf && !tooOld {
+			s.uses++
+			return s
+		}
+		st.session = nil
+		s.Close(ctx)
+	}
+	st.session = &sharedSession{warehouseSession: m.newSession(destConf), owner: m, conf: *destConf, openedAt: now, uses: 1}
+	return st.session
+}
+
+// releaseSession keeps the session open once the upload is done, and closes it once idle for sessionIdleTimeout, or
+// right away when that is not positive. The state must still be locked.
+func (m *ManagerV2) releaseSession(ctx context.Context, s *sharedSession) {
+	st := m.state
+	if st.session != s {
+		return // already replaced
+	}
+	idle := m.config.sessionIdleTimeout.Load()
+	if idle <= 0 {
+		st.session = nil
+		s.Close(ctx)
+		return
+	}
+	uses := s.uses
+	s.timer = time.AfterFunc(idle, func() {
+		st.mu.Lock()
+		idle := st.session == s && s.uses == uses
+		if idle {
+			st.session = nil
+		}
+		st.mu.Unlock()
+		if idle {
+			// Unlocked: closing talks to Snowflake, and nothing else uses the session anymore.
+			s.Close(context.Background())
+		}
+	})
 }
 
 // hpStates holds the state of every destination in this process.
@@ -427,11 +523,11 @@ func (u *uploadResult) output(destinationID string) (common.AsyncUploadOutput, e
 
 // Upload sends the batch to Snowflake, one channel per table, and returns the jobs to poll:
 //  1. The namespace's columns are read at once, when the cache is cold or expired.
-//  2. Tables are prepared one after another: missing tables and columns are created, discards detected, channels
-//     opened. Channels are recorded afterwards.
+//  2. Tables are prepared in parallel, prepareConcurrency at a time: missing tables and columns are created, discards
+//     detected, channels opened. The schema cache and SQL session are locked; channels are recorded afterwards.
 //  3. Channels are recorded, and every table's discards are sent together, in one stream of appends on the one
 //     discards channel, before any rows.
-//  4. Rows are appended one table after another, each table on its own channel.
+//  4. Rows are appended in parallel, uploadConcurrency tables at a time, each table on its own channel.
 func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncUploadInput) common.AsyncUploadOutput {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
@@ -463,8 +559,8 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncUploadInput
 		return m.abortJobs(asyncDest, fmt.Errorf("reading events from file: %w", err).Error())
 	}
 
-	session := m.newSession(&destConf)
-	defer session.Close(ctx)
+	session := m.acquireSession(ctx, &destConf)
+	defer m.releaseSession(ctx, session) // before the state is unlocked
 
 	infos := tablesToSend(events)
 	m.readNamespace(ctx, session, destConf.Namespace, append(lo.Map(infos, func(info *uploadInfo, _ int) string { return info.tableName }), discardsTable()))
@@ -700,33 +796,40 @@ type preparedTable struct {
 	info     *uploadInfo
 	log      func() logger.Logger // see [ManagerV2.tableLogger]
 	discards []discardInfo
-	existing *hpChannel // the table's channel before preparing
+	existing *hpChannel // the table's channel before preparing, read before the tables are prepared in parallel
 	ch       *hpChannel
 	chErr    error // opening the channel failed: it is forgotten
 	failed   *tableResult
 }
 
-// prepareTables prepares the tables one after another, and returns them in their order.
+// prepareTables prepares the tables in parallel, prepareConcurrency at a time, and returns them in their order.
 // Each only reads the pod's channels; Upload records them afterwards with [ManagerV2.recordChannel].
 func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession, destConf *destConfig, infos []*uploadInfo) []*preparedTable {
 	prepared := make([]*preparedTable, len(infos))
 	for i, info := range infos {
 		prepared[i] = &preparedTable{info: info, existing: m.state.channels[channelKey{table: info.tableName, channel: m.channelName}]}
 	}
+	var g errgroup.Group
+	g.SetLimit(concurrencyLimit(m.config.prepareConcurrency))
 	for _, prep := range prepared {
-		m.prepareTable(ctx, session, destConf, prep)
+		g.Go(func() error {
+			m.prepareTable(ctx, session, destConf, prep)
+			return nil
+		})
 	}
+	_ = g.Wait() // the goroutines never fail: every outcome is in prepared
 	return prepared
 }
 
 // tableLogger returns the table's logger, built on first use: most tables log once, when sent, and none while prepared.
 func (m *ManagerV2) tableLogger(info *uploadInfo) func() logger.Logger {
+	events, jobIDs := len(info.events), info.jobIDs // read now: the events are released while sending
 	return sync.OnceValue(func() logger.Logger {
 		return m.logger.Withn(
 			append([]logger.Field{
 				logger.NewStringField("table", info.tableName),
-				logger.NewIntField("events", int64(len(info.events))),
-			}, jobIDRangeFields(info.jobIDs)...)...,
+				logger.NewIntField("events", int64(events)),
+			}, jobIDRangeFields(jobIDs)...)...,
 		)
 	})
 }
@@ -750,7 +853,7 @@ func (m *ManagerV2) prepareTable(ctx context.Context, session warehouseSession, 
 }
 
 // sendAllDiscards sends every prepared table's discards together, before any rows: as on the classic path, if rows
-// then fail, the retry duplicates discards rather than rows. The discards were detected while preparing;
+// then fail, the retry duplicates discards rather than rows. The discards were detected in parallel while preparing;
 // they share one discards channel, whose appends go one at a time, so one stream for all tables is the fastest way to
 // send them. If it fails, the tables that had discards fail, never abort: the error is the discards table's, not their
 // events'; the others are returned, ready to send.
@@ -780,15 +883,22 @@ func (m *ManagerV2) sendAllDiscards(ctx context.Context, session warehouseSessio
 	return prepared
 }
 
-// sendRows appends each table's rows to its channel, one table after another, and returns their outcomes in the
-// tables' order.
+// sendRows appends each table's rows to its channel, up to uploadConcurrency tables at a time, and returns their
+// outcomes in the tables' order. Each table only touches its own channel, so nothing is shared between them.
 func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sentRows {
 	results := make([]sentRows, len(sends))
+	var g errgroup.Group
+	g.SetLimit(concurrencyLimit(m.config.uploadConcurrency))
 	for i, send := range sends {
-		res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, send.info.events, send.log)
-		send.log().Infon("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
-		results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
+		g.Go(func() error {
+			res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, send.info.events, send.log)
+			send.info.events = nil // each event was released as it was sent
+			send.log().Infon("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
+			results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
+			return nil
+		})
 	}
+	_ = g.Wait() // the goroutines never fail: every outcome is in results
 	return results
 }
 
@@ -831,8 +941,9 @@ func convertsColumns(e *event, schema whutils.ModelTableSchema) bool {
 }
 
 // appendRows marshals the events into rows, one JSON object each, chunks them and appends each chunk as soon as it is
-// complete, in order, its end offset being its last job ID. Only about one chunk's rows and body are held at a time.
-// Chunks are cut to fill a request at the compression ratio of the channel's last rows, then of the table's own.
+// complete, in order, its end offset being its last job ID. Only about one chunk's rows and body are held at a time,
+// and each decoded event is released once marshalled, so a table's memory goes as it is sent rather than once it all
+// is. Chunks are cut to fill a request at the compression ratio of the channel's last rows, then of the table's own.
 //
 // Events whose data couldn't be decoded, events that can't be marshalled, and rows too large for any request, are
 // aborted. If an append fails, [ManagerV2.settleFailedAppend] decides which of the chunks sent stay importing. Nothing
@@ -868,7 +979,8 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 		handled = row + 1
 		oversized = append(oversized, jobIDs[row])
 	})
-	for _, e := range events {
+	for i, e := range events {
+		events[i] = nil // the row holds everything that is sent
 		if e.dataErr != nil {
 			unmarshalable, marshalErr = append(unmarshalable, e.Metadata.JobID), e.dataErr
 			continue
@@ -942,7 +1054,7 @@ func (m *ManagerV2) warnInvalidLevel(name string) {
 // committed offset moved during this upload to its end offset, or to that of a later chunk sent before the failure.
 // Comparing offsets for equality rather than order also holds when job IDs are below the channel's earlier committed
 // offset, e.g. when they became visible late. When it can't tell, it fails the chunk: a retry may duplicate a row, but
-// never loses one. The reopened channel is returned rather than recorded: Upload records it once the table is sent.
+// never loses one. The reopened channel is returned rather than recorded, as tables are sent in parallel.
 func (m *ManagerV2) settleFailedAppend(ctx context.Context, ch *hpChannel, table string, chunks []restapi.Chunk, failed int, jobIDs []int64, log logger.Logger) (importing, failedJobs []int64, reopened *hpChannel) {
 	// The append may have failed because the table was dropped or replaced: its columns are read again next time.
 	m.forgetTableSchema(ch.ref.Schema, table)
@@ -1074,8 +1186,8 @@ func (ch *hpChannel) writesTo(database, schema string) bool {
 }
 
 // tableChannel returns the table's existing channel if it is still usable, or opens one. A new column is accepted on an
-// open channel, so unlike the classic path, adding columns never reopens it. It doesn't record the channel: Upload
-// records it once the tables are prepared, see [ManagerV2.recordChannel].
+// open channel, so unlike the classic path, adding columns never reopens it. It doesn't record the channel, so that
+// tables can be prepared in parallel: see [ManagerV2.recordChannel].
 func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, destConf *destConfig, table string, eventSchema whutils.ModelTableSchema, existing *hpChannel) (*hpChannel, error) {
 	if existing != nil && !existing.isBroken && existing.writesTo(destConf.Database, destConf.Namespace) {
 		return existing, nil
@@ -1340,8 +1452,8 @@ type pipeImports struct {
 	imports  []*importInfo
 }
 
-// fetchStatuses reads the status of every import's channel, with one call per pipe for all of its channels, one pipe
-// after another.
+// fetchStatuses reads the status of every import's channel, with one call per pipe for all of its channels, at most
+// pollConcurrency pipes at a time.
 func (m *ManagerV2) fetchStatuses(ctx context.Context, database string, infos []*importInfo) map[*importInfo]statusResult {
 	var (
 		byPipe = make(map[restapi.PipeRef]*pipeImports)
@@ -1361,17 +1473,28 @@ func (m *ManagerV2) fetchStatuses(ctx context.Context, database string, infos []
 		p.imports = append(p.imports, info)
 	}
 
-	statuses := make(map[*importInfo]statusResult, len(infos))
+	var (
+		mu       sync.Mutex
+		statuses = make(map[*importInfo]statusResult, len(infos))
+		g        errgroup.Group
+	)
+	g.SetLimit(concurrencyLimit(m.config.pollConcurrency))
 	for _, p := range pipes {
-		found, err := m.channelStatuses(ctx, p.pipe, p.channels)
-		for _, info := range p.imports {
-			res := statusResult{err: err} // a failed read leaves the pipe's imports in progress, without stopping the others
-			if st, ok := found[info.ChannelID]; ok {
-				res.status = &st
+		g.Go(func() error {
+			found, err := m.channelStatuses(ctx, p.pipe, p.channels)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, info := range p.imports {
+				res := statusResult{err: err} // a failed read leaves the pipe's imports in progress, without stopping the others
+				if st, ok := found[info.ChannelID]; ok {
+					res.status = &st
+				}
+				statuses[info] = res // no status when the channel isn't found
 			}
-			statuses[info] = res // no status when the channel isn't found
-		}
+			return nil
+		})
 	}
+	_ = g.Wait()
 	return statuses
 }
 
@@ -1629,6 +1752,10 @@ type reopening struct {
 	imports []*importInfo
 	ch      *hpChannel
 	err     error
+	// lastStatus is the channel's last status read while waiting for pending commits, if any.
+	lastStatus *restapi.ChannelStatus
+	// skipped is set when the recovery ran out of time before the channel's turn: it wasn't reopened.
+	skipped bool
 }
 
 // recoverFailedImports reopens the channels of failed imports. Reopening discards their uncommitted rows, so the failed
@@ -1636,8 +1763,9 @@ type reopening struct {
 // committed, and only the jobs above it fail. An import found committed is still aborted if Snowflake rejected rows of
 // it, as recorded on the channel before the reopen.
 //
-// Each channel is reopened once, however many of the imports were written to it, one channel after another. The pod's
-// channels are only updated afterwards, one channel at a time, in the order of the imports.
+// Each channel is reopened once, however many of the imports were written to it, and channels are reopened in
+// parallel, pollConcurrency at a time: after a stuck batch, every table's channel is. The pod's channels are only
+// updated afterwards, one channel at a time, in the order of the imports.
 //
 // It returns the imports it didn't settle, for the next poll to check and reopen again: those of a channel that
 // couldn't be reopened (see [ManagerV2.recordReopening]), and those left when SnowpipeStreaming.HP.recoveryTimeout,
@@ -1647,22 +1775,32 @@ func (m *ManagerV2) recoverFailedImports(ctx context.Context, database string, f
 	reopenings := m.channelsToReopen(database, failed)
 	budget, cancel := context.WithTimeout(ctx, m.config.recoveryTimeout.Load())
 	defer cancel()
-	for i, r := range reopenings {
-		if budget.Err() != nil {
-			for _, left := range reopenings[i:] {
-				deferred = append(deferred, left.imports...)
-			}
-			reopenings = reopenings[:i]
-			break
-		}
-		// Rows of the imports may still commit, e.g. after a restart, when this process no longer knows what it
-		// appended: wait for them, so the reopen doesn't discard rows about to land.
-		if status := m.awaitPendingCommits(budget, r.ref, pendingOffsets(r.imports)); status != nil {
-			m.recordPendingRejections(r, status)
-		}
-		r.ch, r.err = m.openChannel(ctx, r.ref)
-	}
+	var g errgroup.Group
+	g.SetLimit(concurrencyLimit(m.config.pollConcurrency))
 	for _, r := range reopenings {
+		g.Go(func() error {
+			select {
+			case <-budget.Done(): // out of time before the channel's turn
+				r.skipped = true
+				return nil
+			default:
+			}
+			// Rows of the imports may still commit, e.g. after a restart, when this process no longer knows what it
+			// appended: wait for them, so the reopen doesn't discard rows about to land.
+			r.lastStatus = m.awaitPendingCommits(budget, r.ref, pendingOffsets(r.imports))
+			r.ch, r.err = m.openChannel(ctx, r.ref)
+			return nil
+		})
+	}
+	_ = g.Wait() // the goroutines never fail: every outcome is in reopenings
+	for _, r := range reopenings {
+		if r.skipped {
+			deferred = append(deferred, r.imports...)
+			continue
+		}
+		if r.lastStatus != nil {
+			m.recordPendingRejections(r, r.lastStatus)
+		}
 		if !m.recordReopening(r) {
 			deferred = append(deferred, r.imports...)
 		}

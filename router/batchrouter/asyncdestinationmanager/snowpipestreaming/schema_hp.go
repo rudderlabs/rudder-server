@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/snowflakedb/gosnowflake/v2"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -25,7 +26,8 @@ import (
 var errTableNotFound = errors.New("table not found")
 
 // warehouseSession runs the SQL the high-performance path needs: reading columns, and creating schemas, tables and
-// columns. None of it needs a running warehouse, so the customer's warehouse is never resumed.
+// columns. None of it needs a running warehouse, so the customer's warehouse is never resumed. Its methods may be called
+// concurrently, for different tables.
 type warehouseSession interface {
 	// Columns returns the columns of a table, or [errTableNotFound].
 	Columns(ctx context.Context, table string) (whutils.ModelTableSchema, error)
@@ -48,7 +50,7 @@ type sqlWarehouseSession struct {
 	namespace string
 	connect   func(ctx context.Context) (*snowflake.Snowflake, error)
 
-	mu  sync.Mutex
+	mu  sync.Mutex // tables are prepared in parallel: the first of them connects
 	mgr *snowflake.Snowflake
 }
 
@@ -325,7 +327,7 @@ func isObjectNotFound(err error) bool {
 }
 
 // hpSchemas caches table schemas per namespace and table, and keeps them complete for the columns of each batch.
-// It is safe for concurrent use.
+// Tables are prepared in parallel, so the cache is locked.
 type hpSchemas struct {
 	mu         sync.Mutex
 	cache      map[string]cachedSchema // by namespace + "." + table; a manager serves one database, as batchrouter rebuilds it on config changes
@@ -440,8 +442,8 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 
 // readNamespace fills the cache with every table of the namespace in one read, when the namespace was never read or
 // its last read is older than schemaCacheTTL. SHOW COLUMNS needs no warehouse but returns at most 10,000 rows, with no
-// pagination; a truncated result is replaced by one SHOW COLUMNS IN TABLE per table of the batch, one after another.
-// Tables it can't read are left to [ManagerV2.ensureSchema], which reads (or creates) them on its own.
+// pagination; a truncated result is replaced by one SHOW COLUMNS IN TABLE per table of the batch, prepareConcurrency at
+// a time. Tables it can't read are left to [ManagerV2.ensureSchema], which reads (or creates) them on its own.
 func (m *ManagerV2) readNamespace(ctx context.Context, session warehouseSession, namespace string, tables []string) {
 	if read, ok := m.schemas.namespaces[namespace]; ok && m.now().Sub(read) <= m.config.schemaCacheTTL.Load() {
 		return
@@ -467,20 +469,31 @@ func (m *ManagerV2) readNamespace(ctx context.Context, session warehouseSession,
 	log.Infon("Read the namespace's columns", logger.NewIntField("tables", int64(len(read))), logger.NewStringField("source", source))
 }
 
-// readTables reads the given tables' columns, one after another. Tables that don't exist, or can't be read, are left
-// out.
+// readTables reads the given tables' columns, prepareConcurrency at a time. Tables that don't exist, or can't be read,
+// are left out.
 func (m *ManagerV2) readTables(ctx context.Context, session warehouseSession, tables []string) map[string]whutils.ModelTableSchema {
-	read := make(map[string]whutils.ModelTableSchema, len(tables))
+	var (
+		mu   sync.Mutex
+		read = make(map[string]whutils.ModelTableSchema, len(tables))
+		g    errgroup.Group
+	)
+	g.SetLimit(concurrencyLimit(m.config.prepareConcurrency))
 	for _, table := range tables {
-		schema, err := session.Columns(ctx, table)
-		if err != nil {
-			if !errors.Is(err, errTableNotFound) {
-				m.logger.Warnn("Failed to read a table's columns", logger.NewStringField("table", table), obskit.Error(err))
+		g.Go(func() error {
+			schema, err := session.Columns(ctx, table)
+			if err != nil {
+				if !errors.Is(err, errTableNotFound) {
+					m.logger.Warnn("Failed to read a table's columns", logger.NewStringField("table", table), obskit.Error(err))
+				}
+				return nil
 			}
-			continue // read again by ensureSchema
-		}
-		read[table] = schema
+			mu.Lock()
+			read[table] = schema
+			mu.Unlock()
+			return nil
+		})
 	}
+	_ = g.Wait() // the goroutines never fail: tables not read are read again by ensureSchema
 	return read
 }
 

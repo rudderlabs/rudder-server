@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -260,7 +261,7 @@ func decodeNDJSON(body []byte) []map[string]any {
 
 // fakeWarehouse is an in-memory warehouseSession.
 type fakeWarehouse struct {
-	mu          sync.Mutex
+	mu          sync.Mutex // tables are prepared in parallel
 	tables      map[string]whutils.ModelTableSchema
 	columnReads int
 	// Namespace reads: SHOW COLUMNS IN SCHEMA, reported truncated when truncateNamespace is set.
@@ -1407,6 +1408,7 @@ func TestManagerV2AwaitsPendingCommits(t *testing.T) {
 		api := newFakeHP()
 		conf := waiting("5s")
 		conf.Set("SnowpipeStreaming.HP.recoveryTimeout", "50ms")
+		conf.Set("SnowpipeStreaming.HP.pollConcurrency", 1) // one channel at a time, so the second waits its turn
 		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, conf)
 		file, jobIDs := writeBatch(t, track(1), tableEvent("PAGES", 2))
 		importID, _ := importIDOf(t, upload(m, file, jobIDs))
@@ -1429,7 +1431,7 @@ func TestManagerV2AwaitsPendingCommits(t *testing.T) {
 	})
 }
 
-// Upload: the SQL session.
+// The destination's state: the shared SQL session.
 
 // countedSessions opens sessions on a fake warehouse, recording each with the config it was opened for.
 type countedSessions struct {
@@ -1470,28 +1472,141 @@ func uploadTo(t *testing.T, m *ManagerV2, destination *backendconfig.Destination
 	require.Equal(t, jobIDs, out.ImportingJobIDs, out.FailedReason+out.AbortReason)
 }
 
-func TestUploadSession(t *testing.T) {
-	sessions := &countedSessions{wh: newFakeWarehouse()}
-	m := newTestManagerV2(t, newFakeHP(), sessions.wh, stats.NOP, nil, withWarehouseSession(sessions.open))
-	uploadTo(t, m, testHPDestination, "TRACKS", 1)
-	rotated := *testHPDestination
-	rotated.Config = maps.Clone(testHPDestination.Config)
-	rotated.Config["privateKey"] = "a rotated key"
-	uploadTo(t, m, &rotated, "PAGES", 2)
-
-	opened := sessions.opened()
-	require.Len(t, opened, 2, "each upload opens its own session")
-	require.EqualValues(t, 1, opened[0].closed.Load(), "and closes it once done")
-	require.EqualValues(t, 1, opened[1].closed.Load())
-	require.Equal(t, "a rotated key", opened[1].conf.PrivateKey, "with the upload's credentials")
+func newSessionTestManager(t *testing.T, sessions *countedSessions, state *hpState, conf *config.Config) *ManagerV2 {
+	t.Helper()
+	return newTestManagerV2(t, newFakeHP(), sessions.wh, stats.NOP, conf, withWarehouseSession(sessions.open), withState(state))
 }
 
-// Upload: tables sent one at a time, whole, with their discards.
+func TestSharedSession(t *testing.T) {
+	t.Run("is reused across uploads", func(t *testing.T) {
+		sessions := &countedSessions{wh: newFakeWarehouse()}
+		m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), nil)
+		uploadTo(t, m, testHPDestination, "TRACKS", 1)
+		uploadTo(t, m, testHPDestination, "PAGES", 2)
+		opened := sessions.opened()
+		require.Len(t, opened, 1, "one session for both uploads")
+		require.Zero(t, opened[0].closed.Load())
+	})
 
-// inflightHP counts the appends in flight.
+	t.Run("is closed once idle, and opened again by the next upload", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const idle = 5 * time.Minute
+			sessions := &countedSessions{wh: newFakeWarehouse()}
+			m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), nil)
+			uploadTo(t, m, testHPDestination, "TRACKS", 1)
+
+			time.Sleep(idle - time.Second)
+			uploadTo(t, m, testHPDestination, "PAGES", 2) // a use restarts the idle time
+			time.Sleep(idle - time.Second)
+			synctest.Wait()
+			require.Zero(t, sessions.opened()[0].closed.Load(), "not idle for long enough since its last use")
+
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			require.EqualValues(t, 1, sessions.opened()[0].closed.Load(), "closed once idle")
+			m.state.mu.Lock()
+			require.Nil(t, m.state.session)
+			m.state.mu.Unlock()
+
+			uploadTo(t, m, testHPDestination, "SCREENS", 3)
+			require.Len(t, sessions.opened(), 2, "a new session once the idle one is closed")
+		})
+	})
+
+	t.Run("is replaced once older than its max age, however busy", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sessions := &countedSessions{wh: newFakeWarehouse()}
+			m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), nil) // 1h by default
+			uploadTo(t, m, testHPDestination, "TRACKS", 1)
+
+			// Uploads every 4 minutes never let the session go idle for 5.
+			jobID := int64(2)
+			for elapsed := 4 * time.Minute; elapsed < time.Hour; elapsed += 4 * time.Minute {
+				time.Sleep(4 * time.Minute)
+				uploadTo(t, m, testHPDestination, "T"+strconv.FormatInt(jobID, 10), jobID)
+				jobID++
+			}
+			require.Len(t, sessions.opened(), 1, "reused while younger than an hour")
+
+			time.Sleep(4 * time.Minute) // an hour and 4 minutes since it was opened
+			uploadTo(t, m, testHPDestination, "PAGES", jobID)
+			opened := sessions.opened()
+			require.Len(t, opened, 2, "replaced at the first upload past its max age")
+			require.EqualValues(t, 1, opened[0].closed.Load(), "the old session is closed")
+			require.Zero(t, opened[1].closed.Load())
+		})
+	})
+
+	t.Run("has no max age when it is zero", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			conf := config.New()
+			conf.Set("SnowpipeStreaming.HP.sessionMaxAge", "0s")
+			conf.Set("SnowpipeStreaming.HP.sessionIdleTimeout", "24h")
+			sessions := &countedSessions{wh: newFakeWarehouse()}
+			m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), conf)
+			uploadTo(t, m, testHPDestination, "TRACKS", 1)
+			time.Sleep(3 * time.Hour)
+			uploadTo(t, m, testHPDestination, "PAGES", 2)
+			require.Len(t, sessions.opened(), 1)
+		})
+	})
+
+	t.Run("is closed after every upload when the idle timeout is zero", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("SnowpipeStreaming.HP.sessionIdleTimeout", "0s")
+		sessions := &countedSessions{wh: newFakeWarehouse()}
+		m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), conf)
+		uploadTo(t, m, testHPDestination, "TRACKS", 1)
+		uploadTo(t, m, testHPDestination, "PAGES", 2)
+		opened := sessions.opened()
+		require.Len(t, opened, 2)
+		require.EqualValues(t, 1, opened[0].closed.Load())
+		require.EqualValues(t, 1, opened[1].closed.Load())
+	})
+
+	t.Run("isn't reused once the credentials change", func(t *testing.T) {
+		sessions := &countedSessions{wh: newFakeWarehouse()}
+		m := newSessionTestManager(t, sessions, newHPStates().get(testHPDestination.ID), nil)
+		uploadTo(t, m, testHPDestination, "TRACKS", 1)
+
+		rotated := *testHPDestination
+		rotated.Config = maps.Clone(testHPDestination.Config)
+		rotated.Config["privateKey"] = "a rotated key"
+		uploadTo(t, m, &rotated, "PAGES", 2)
+
+		opened := sessions.opened()
+		require.Len(t, opened, 2, "a new session for the new credentials")
+		require.EqualValues(t, 1, opened[0].closed.Load(), "the session with the old credentials is closed")
+		require.Equal(t, "a rotated key", opened[1].conf.PrivateKey)
+		require.Zero(t, opened[1].closed.Load())
+	})
+
+	t.Run("isn't reused by the manager batchrouter builds for a new config", func(t *testing.T) {
+		sessions := &countedSessions{wh: newFakeWarehouse()}
+		state := newHPStates().get(testHPDestination.ID)
+		old := newSessionTestManager(t, sessions, state, nil)
+		uploadTo(t, old, testHPDestination, "TRACKS", 1)
+
+		rebuilt := newSessionTestManager(t, sessions, state, nil)
+		uploadTo(t, rebuilt, testHPDestination, "PAGES", 2)
+
+		opened := sessions.opened()
+		require.Len(t, opened, 2, "the new manager opens its own session")
+		require.EqualValues(t, 1, opened[0].closed.Load(), "the old manager's session is closed")
+		require.Zero(t, opened[1].closed.Load())
+	})
+}
+
+// Upload: tables sent in parallel, whole, with their discards.
+
+// inflightHP counts the appends in flight. With a gate, each append waits until want appends are in flight at once,
+// which only happens if tables are sent in parallel.
 type inflightHP struct {
 	*fakeHP
 	inflight, max atomic.Int64
+	want          int64
+	gate          chan struct{}
+	open          sync.Once
 }
 
 func (f *inflightHP) AppendRows(ctx context.Context, ref restapi.ChannelRef, req restapi.AppendRowsRequest) (*restapi.AppendRowsResponse, error) {
@@ -1499,10 +1614,51 @@ func (f *inflightHP) AppendRows(ctx context.Context, ref restapi.ChannelRef, req
 	defer f.inflight.Add(-1)
 	for m := f.max.Load(); n > m && !f.max.CompareAndSwap(m, n); m = f.max.Load() {
 	}
+	if f.gate != nil {
+		if n >= f.want {
+			f.open.Do(func() { close(f.gate) })
+		}
+		select {
+		case <-f.gate:
+		case <-time.After(5 * time.Second): // not parallel: let the test fail on max rather than hang
+		}
+	}
 	return f.fakeHP.AppendRows(ctx, ref, req)
 }
 
-func TestUploadSendsTablesOneAtATime(t *testing.T) {
+func newParallelManager(t *testing.T, api hpAPI, wh *fakeWarehouse, concurrency int) *ManagerV2 {
+	conf := config.New()
+	conf.Set("SnowpipeStreaming.HP.uploadConcurrency", concurrency)
+	return newTestManagerV2(t, api, wh, stats.NOP, conf)
+}
+
+func TestConcurrencyOfZero(t *testing.T) {
+	conf := config.New()
+	for _, key := range []string{"uploadConcurrency", "prepareConcurrency", "pollConcurrency"} {
+		conf.Set("SnowpipeStreaming.HP."+key, 0)
+	}
+	m := newTestManagerV2(t, newFakeHP(), newFakeWarehouse(), stats.NOP, conf)
+	file, jobIDs := writeBatch(t, tableEvent("TRACKS", 1), tableEvent("PAGES", 2))
+
+	done := make(chan struct{})
+	var out common.AsyncUploadOutput
+	var res common.PollStatusResponse
+	go func() {
+		defer close(done)
+		out = upload(m, file, jobIDs)
+		importID, _ := importIDOf(t, out)
+		res = poll(m, importID)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("an upload or poll with a concurrency of 0 never completes")
+	}
+	require.ElementsMatch(t, jobIDs, out.ImportingJobIDs, "a concurrency of 0 is taken as 1")
+	require.False(t, res.HasFailed)
+}
+
+func TestUploadSendsTablesInParallel(t *testing.T) {
 	tables := []string{"TRACKS", "PAGES", "SCREENS", "IDENTIFIES"}
 	batch := func() []testEvent {
 		var events []testEvent
@@ -1512,14 +1668,15 @@ func TestUploadSendsTablesOneAtATime(t *testing.T) {
 		return events
 	}
 
-	t.Run("tables are sent one at a time, each on its own channel, in the tables' order", func(t *testing.T) {
-		api := &inflightHP{fakeHP: newFakeHP()}
-		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil)
+	t.Run("up to uploadConcurrency tables append at the same time, each on its own channel", func(t *testing.T) {
+		api := &inflightHP{fakeHP: newFakeHP(), want: int64(len(tables)), gate: make(chan struct{})}
+		m := newParallelManager(t, api, newFakeWarehouse(), len(tables))
 
 		file, jobIDs := writeBatch(t, batch()...)
 		out := upload(m, file, jobIDs)
+		require.Empty(t, out.FailedJobIDs, out.FailedReason)
 		require.ElementsMatch(t, jobIDs, out.ImportingJobIDs)
-		require.EqualValues(t, 1, api.max.Load())
+		require.EqualValues(t, len(tables), api.max.Load(), "every table's first append was in flight at once")
 
 		_, infos := importIDOf(t, out)
 		require.Len(t, infos, len(tables))
@@ -1527,14 +1684,25 @@ func TestUploadSendsTablesOneAtATime(t *testing.T) {
 			appends := api.appendsOf(table)
 			require.Len(t, appends, 1, table)
 			require.Len(t, appends[0].rows, 2, table)
-			require.Equal(t, table, infos[i].Table, "imports keep the tables' order")
-			require.Equal(t, appends[0].end, infos[i].Offset, table)
+			info := infos[i]
+			require.Equal(t, table, info.Table, "imports keep the tables' order")
+			require.Equal(t, appends[0].end, info.Offset, table)
 		}
+	})
+
+	t.Run("with uploadConcurrency 1, tables are sent one at a time, as before", func(t *testing.T) {
+		api := &inflightHP{fakeHP: newFakeHP()}
+		m := newParallelManager(t, api, newFakeWarehouse(), 1)
+
+		file, jobIDs := writeBatch(t, batch()...)
+		out := upload(m, file, jobIDs)
+		require.ElementsMatch(t, jobIDs, out.ImportingJobIDs)
+		require.EqualValues(t, 1, api.max.Load())
 	})
 
 	t.Run("a failed append fails only its table, and the reopened channel is kept for the next upload", func(t *testing.T) {
 		api := newFakeHP()
-		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil)
+		m := newParallelManager(t, api, newFakeWarehouse(), len(tables))
 
 		file, jobIDs := writeBatch(t, batch()...)
 		require.ElementsMatch(t, jobIDs, upload(m, file, jobIDs).ImportingJobIDs)
@@ -1558,7 +1726,7 @@ func TestUploadSendsTablesOneAtATime(t *testing.T) {
 
 		after := m.state.channels[tableKey("PAGES")]
 		require.NotNil(t, after)
-		require.NotSame(t, before, after, "the channel reopened while sending is recorded afterwards")
+		require.NotSame(t, before, after, "the channel reopened during the parallel step is recorded afterwards")
 	})
 }
 
@@ -1578,6 +1746,49 @@ func TestUploadSendsWholeTables(t *testing.T) {
 	require.Empty(t, out.AbortJobIDs, out.AbortReason)
 	require.ElementsMatch(t, jobIDs, out.ImportingJobIDs)
 	require.Greater(t, len(api.appendsOf("TRACKS")), 1, "split across appends")
+}
+
+// gatedWarehouse holds each CREATE TABLE until want of them are running at once.
+type gatedWarehouse struct {
+	*fakeWarehouse
+	inflight, max atomic.Int64
+	want          int64
+	gate          chan struct{}
+	open          sync.Once
+}
+
+func (w *gatedWarehouse) CreateTable(ctx context.Context, table string, schema whutils.ModelTableSchema) error {
+	n := w.inflight.Add(1)
+	defer w.inflight.Add(-1)
+	for m := w.max.Load(); n > m && !w.max.CompareAndSwap(m, n); m = w.max.Load() {
+	}
+	if n >= w.want {
+		w.open.Do(func() { close(w.gate) })
+	}
+	select {
+	case <-w.gate:
+	case <-time.After(5 * time.Second): // not parallel: let the test fail on max rather than hang
+	}
+	return w.fakeWarehouse.CreateTable(ctx, table, schema)
+}
+
+func TestUploadPreparesTablesInParallel(t *testing.T) {
+	tables := []string{"TRACKS", "PAGES", "SCREENS", "IDENTIFIES"}
+	wh := &gatedWarehouse{fakeWarehouse: newFakeWarehouse(), want: int64(len(tables)), gate: make(chan struct{})}
+	api := newFakeHP()
+	m := newTestManagerV2(t, api, wh.fakeWarehouse, stats.NOP, nil, withWarehouseSession(func(*destConfig) warehouseSession { return wh }))
+
+	var events []testEvent
+	for i, table := range tables {
+		events = append(events, tableEvent(table, int64(i+1)))
+	}
+	file, jobIDs := writeBatch(t, events...)
+	out := upload(m, file, jobIDs)
+	require.ElementsMatch(t, jobIDs, out.ImportingJobIDs, out.FailedReason)
+	require.EqualValues(t, len(tables), wh.max.Load(), "every new table was created at the same time")
+	for _, table := range tables {
+		require.NotNil(t, m.state.channels[tableKey(table)], "channels opened in parallel are recorded")
+	}
 }
 
 func TestUploadSendsAllDiscardsTogether(t *testing.T) {
@@ -1767,11 +1978,53 @@ func TestCommittedRejectedRange(t *testing.T) {
 	require.False(t, rejected, "nothing committed")
 }
 
-// After a restart with nothing committed, every import fails and its channel is reopened, once. Of the six tables,
-// T0-T1 can't be reopened, T2-T3 commit just before their reopen, and T4-T5 have nothing committed.
+// reopenRecordingAPI wraps fakeHP to hold each channel open until limit of them are in flight at once, or until a
+// timeout: opened one at a time, each open would wait for the timeout.
+type reopenRecordingAPI struct {
+	*fakeHP
+	limit int
+
+	mu          sync.Mutex
+	inFlight    int
+	maxInFlight int
+	full        chan struct{} // closed once limit opens are in flight
+	isFull      bool
+}
+
+func newReopenRecordingAPI(api *fakeHP, limit int) *reopenRecordingAPI {
+	return &reopenRecordingAPI{fakeHP: api, limit: limit, full: make(chan struct{})}
+}
+
+func (a *reopenRecordingAPI) OpenChannel(ctx context.Context, ref restapi.ChannelRef) (*restapi.OpenChannelResponse, error) {
+	a.mu.Lock()
+	a.inFlight++
+	a.maxInFlight = max(a.maxInFlight, a.inFlight)
+	if a.inFlight == a.limit && !a.isFull {
+		a.isFull = true
+		close(a.full)
+	}
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.inFlight--
+		a.mu.Unlock()
+	}()
+
+	select {
+	case <-a.full:
+	case <-time.After(5 * time.Second):
+	}
+	return a.fakeHP.OpenChannel(ctx, ref)
+}
+
+// After a restart with nothing committed, every import fails and its channel is reopened, once, up to pollConcurrency
+// at a time. Of the six tables, T0-T1 can't be reopened, T2-T3 commit just before their reopen, and T4-T5 have nothing
+// committed.
 func TestManagerV2_recoverFailedImports(t *testing.T) {
+	const concurrency = 4
 	api, wh := newFakeHP(), newFakeWarehouse()
 	conf := config.New()
+	conf.Set("SnowpipeStreaming.HP.pollConcurrency", concurrency)
 	var events []testEvent
 	for i := range 6 {
 		events = append(events, tableEvent(fmt.Sprintf("T%d", i), int64(i+1)))
@@ -1792,8 +2045,10 @@ func TestManagerV2_recoverFailedImports(t *testing.T) {
 		}
 		return nil
 	}
-	restarted := newTestManagerV2(t, api, wh, stats.NOP, conf)
+	rec := newReopenRecordingAPI(api, concurrency)
+	restarted := newTestManagerV2(t, rec, wh, stats.NOP, conf)
 	require.True(t, poll(restarted, importID).InProgress, "the imports of the channels that couldn't be reopened may still commit")
+	require.Equal(t, concurrency, rec.maxInFlight, "up to pollConcurrency reopens at a time")
 	kept := lo.Map(lo.Keys(restarted.state.channels), func(key channelKey, _ int) string { return key.table })
 	require.ElementsMatch(t, []string{"T2", "T3", "T4", "T5"}, kept, "channels reopened are kept; those that couldn't be are forgotten")
 

@@ -71,7 +71,7 @@ type statKey struct {
 
 // statCache keeps the metrics that vary by one tag. Creating a metric copies and canonicalises its tags, which an
 // upload would otherwise do thousands of times: per table and per append. Every tag value is a constant of
-// this package, so the cache is bounded. It is safe for concurrent use.
+// this package, so the cache is bounded. It is safe for concurrent use: tables are sent in parallel.
 type statCache struct {
 	mu    sync.RWMutex
 	byKey map[statKey]stats.Measurement
