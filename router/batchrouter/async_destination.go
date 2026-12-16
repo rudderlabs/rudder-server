@@ -26,7 +26,7 @@ func (brt *Handle) asyncDestination(destinationID string) (*asyncDestination, bo
 }
 
 // newAsyncDestinations returns the async destinations of a config. A destination keeps its manager while its revision
-// doesn't change, unless it is an invalid manager due for a retry or its Salesforce delivery account options change.
+// and delivery account options don't change, unless it is an invalid manager due for a retry.
 func (brt *Handle) newAsyncDestinations(destinationsMap map[string]*routerutils.DestinationWithSources, uploadIntervals map[string]time.Duration) map[string]*asyncDestination {
 	destinations := make(map[string]*asyncDestination, len(destinationsMap))
 	for id, dest := range destinationsMap {
@@ -41,7 +41,7 @@ func (brt *Handle) newAsyncDestinations(destinationsMap map[string]*routerutils.
 
 func (brt *Handle) refreshAsyncManager(destinationID string, dest *routerutils.DestinationWithSources) asynccommon.AsyncDestinationManager {
 	if previous, ok := brt.asyncDestination(destinationID); ok && previous.Destination.RevisionID == dest.Destination.RevisionID &&
-		(brt.destType != "SALESFORCE_BULK_UPLOAD" || sameDeliveryAccountOptions(previous.Destination.DeliveryAccount, dest.Destination.DeliveryAccount)) {
+		sameDeliveryAccountOptions(previous.Destination.DeliveryAccount, dest.Destination.DeliveryAccount) {
 		invalidManager, isInvalid := previous.manager.(*asynccommon.InvalidManager)
 		if !isInvalid || !brt.shouldRetryInvalidManager(invalidManager) {
 			return previous.manager

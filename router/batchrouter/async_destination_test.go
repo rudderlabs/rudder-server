@@ -17,7 +17,7 @@ import (
 	oauthv2 "github.com/rudderlabs/rudder-server/services/oauth/v2"
 )
 
-func TestSalesforceManagerRefreshesOnAccountOptionsChange(t *testing.T) {
+func TestAsyncManagerRefreshesOnAccountOptionsChange(t *testing.T) {
 	previousDestination := backendconfig.DestinationT{
 		ID:         "destination-1",
 		RevisionID: "rev-1",
@@ -27,7 +27,7 @@ func TestSalesforceManagerRefreshesOnAccountOptionsChange(t *testing.T) {
 		},
 	}
 	previousManager := &fakeAsyncManager{}
-	brt := defaultHandle("SALESFORCE_BULK_UPLOAD")
+	brt := defaultHandle("ELOQUA")
 	brt.asyncDestinations = map[string]*asyncDestination{
 		"destination-1": {
 			DestinationWithSources: routerutils.DestinationWithSources{Destination: previousDestination},
@@ -43,7 +43,7 @@ func TestSalesforceManagerRefreshesOnAccountOptionsChange(t *testing.T) {
 	updatedDestination := previousDestination
 	updatedDestination.DeliveryAccount = &backendconfig.Account{
 		ID:      "account-1",
-		Options: map[string]any{"instance_url": "https://new.salesforce.com"},
+		Options: map[string]any{"endpoint": "https://new.example.com"},
 	}
 	newDestinations := brt.newAsyncDestinations(
 		map[string]*routerutils.DestinationWithSources{"destination-1": {Destination: updatedDestination}}, nil,
@@ -56,7 +56,7 @@ func TestSalesforceManagerRefreshesOnAccountOptionsChange(t *testing.T) {
 	unchangedDestination := updatedDestination
 	unchangedDestination.DeliveryAccount = &backendconfig.Account{
 		ID:      "account-1",
-		Options: map[string]any{"instance_url": "https://new.salesforce.com"},
+		Options: map[string]any{"endpoint": "https://new.example.com"},
 	}
 	sameDestinations := brt.newAsyncDestinations(
 		map[string]*routerutils.DestinationWithSources{"destination-1": {Destination: unchangedDestination}}, nil,
