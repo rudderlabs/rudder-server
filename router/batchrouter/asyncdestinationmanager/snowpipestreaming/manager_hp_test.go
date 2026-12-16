@@ -1942,7 +1942,10 @@ type recordingManager struct {
 
 func (r recordingManager) record(call string) { *r.calls = append(*r.calls, r.name+"."+call) }
 
-func (r recordingManager) Transform(*jobsdb.JobT) (string, error) { return "", nil }
+func (r recordingManager) Transform(*jobsdb.JobT) (string, error) {
+	r.record("Transform")
+	return "", nil
+}
 
 func (r recordingManager) Upload(context.Context, *common.AsyncUploadInput) common.AsyncUploadOutput {
 	r.record("Upload")
@@ -1966,6 +1969,7 @@ func TestDispatcher(t *testing.T) {
 		ws     = "SnowpipeStreaming.ws-1.highPerformance.enabled"
 		global = "SnowpipeStreaming.highPerformance.enabled"
 	)
+	transform := func(d *Dispatcher) { _, _ = d.Transform(&jobsdb.JobT{}) }
 	upload := func(d *Dispatcher) { d.Upload(ctx, &common.AsyncUploadInput{}) }
 	for _, tc := range []struct {
 		name     string
@@ -1973,6 +1977,8 @@ func TestDispatcher(t *testing.T) {
 		call     func(d *Dispatcher)
 		want     string
 	}{
+		{name: "batch file lines are written for the classic path by default", call: transform, want: "v1.Transform"},
+		{name: "batch file lines follow the flag, as uploads do", settings: map[string]any{dest: true}, call: transform, want: "v2.Transform"},
 		{name: "uploads take the classic path by default", call: upload, want: "v1.Upload"},
 		{name: "the destination setting selects the high-performance path", settings: map[string]any{dest: true}, call: upload, want: "v2.Upload"},
 		{name: "the workspace setting wins over the global one", settings: map[string]any{global: true, ws: false}, call: upload, want: "v1.Upload"},
@@ -2273,6 +2279,68 @@ func TestIsConnectionRejected(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, 1, connects)
 	})
+}
+
+func TestManagerV2Transform(t *testing.T) {
+	m := newReadManager()
+
+	t.Run("copies the payload as stored", func(t *testing.T) {
+		payload := transformPayload(5)
+		line, err := m.Transform(&jobsdb.JobT{JobID: 42, EventPayload: payload})
+		require.NoError(t, err)
+		require.Equal(t, `{"message":`+string(payload)+`,"metadata":{"job_id":42}}`, line)
+
+		old, err := common.GetMarshalledData(string(payload), 42)
+		require.NoError(t, err)
+		require.JSONEq(t, strings.Replace(old, "12345678901234567000", "12345678901234567890", 1), line,
+			"the same line as before, but for the rounding of the large number the old decoding did")
+		require.NotContains(t, line, "\n")
+
+		var decoded hpEventLine
+		require.NoError(t, jsonrs.Unmarshal([]byte(line), &decoded))
+		require.Equal(t, "TRACKS", decoded.Message.Metadata.Table)
+		require.EqualValues(t, 42, decoded.Metadata.JobID)
+		require.Contains(t, string(decoded.Message.Data), `"ID":12345678901234567890`, "large integers are kept exactly")
+	})
+
+	t.Run("trims surrounding whitespace", func(t *testing.T) {
+		line, err := m.Transform(&jobsdb.JobT{JobID: 7, EventPayload: []byte(" \t{\"data\":{\"A\":1}} ")})
+		require.NoError(t, err)
+		require.Equal(t, `{"message":{"data":{"A":1}},"metadata":{"job_id":7}}`, line)
+	})
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "payload over several lines", payload: "{\n  \"data\": {\"A\": 1}\n}"},
+		{name: "null payload", payload: "null"},
+		{name: "invalid payload", payload: `{"data":`},
+		{name: "array payload", payload: `[1,2]`},
+		{name: "empty payload", payload: ``},
+	} {
+		t.Run("takes the classic path: "+tc.name, func(t *testing.T) {
+			line, err := m.Transform(&jobsdb.JobT{JobID: 9, EventPayload: []byte(tc.payload)})
+			old, oldErr := common.GetMarshalledData(tc.payload, 9)
+			require.Equal(t, old, line)
+			require.Equal(t, oldErr != nil, err != nil)
+		})
+	}
+}
+
+// A job's payload as the transformer produces it for Snowpipe Streaming.
+func transformPayload(columns int) []byte {
+	var cols, data strings.Builder
+	for i := range columns {
+		if i > 0 {
+			cols.WriteByte(',')
+			data.WriteByte(',')
+		}
+		fmt.Fprintf(&cols, `"COL_%d":"string"`, i)
+		fmt.Fprintf(&data, `"COL_%d":"value <%d> & \"quoted\" é"`, i, i)
+	}
+	return fmt.Appendf(nil, `{"metadata":{"table":"TRACKS","columns":{%s,"ID":"int"}},"data":{%s,"ID":12345678901234567890}}`,
+		cols.String(), data.String())
 }
 
 func TestHPRows(t *testing.T) {
