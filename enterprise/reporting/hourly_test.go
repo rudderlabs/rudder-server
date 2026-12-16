@@ -63,12 +63,22 @@ func hourlyTestEnrollment(t *testing.T, db *sql.DB, workspace string, start, hou
 			UPDATE reporting_hourly_source SET coverage_from=0`)
 		require.NoError(t, err)
 	}
-	// The synthetic stream has been enrolled for fixture history. Normal
-	// provisioning uses the database creation timestamp and a future start.
-	_, err = db.ExecContext(t.Context(), `INSERT INTO reporting_hourly_enrollment
+	// Backdate the synthetic grant to exercise completed hours without
+	// waiting for wall-clock rollover. Production grants use the row guard.
+	txn, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = txn.Rollback() }()
+	_, err = txn.ExecContext(t.Context(), `ALTER TABLE reporting_hourly_enrollment
+		DISABLE TRIGGER reporting_hourly_validate_enrollment`)
+	require.NoError(t, err)
+	_, err = txn.ExecContext(t.Context(), `INSERT INTO reporting_hourly_enrollment
 		(workspace_id, start_minute, end_minute, next_minute, contributors, created_at)
 		VALUES ($1,$2,$3,$2,ARRAY['region-a/instance-a'],to_timestamp($2::bigint*60))`, workspace, start, start+hours*60)
 	require.NoError(t, err)
+	_, err = txn.ExecContext(t.Context(), `ALTER TABLE reporting_hourly_enrollment
+		ENABLE TRIGGER reporting_hourly_validate_enrollment`)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit())
 }
 
 type reportExecer interface {
@@ -563,6 +573,140 @@ func TestHourlyReportingWithholdsNewAndQueuedSealsWhenGuardIsMissing(t *testing.
 	require.NoError(t, r.hourly.sendNext(ctx, db))
 	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox WHERE attempt=0`))
 	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox WHERE start_minute=$1`, start+60))
+}
+
+func TestHourlyReportingWithholdsSealsAfterPartitionMigration(t *testing.T) {
+	db := hourlyTestDatabase(t)
+	ctx := t.Context()
+	_, err := db.ExecContext(ctx, `INSERT INTO reporting_hourly_source (emitter_id,region) VALUES ('emitter-a','us');
+		CREATE TABLE gw_buffered_partitions (partition_id TEXT);
+		CREATE TABLE gw_buf_journal (done BOOLEAN)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `SELECT reporting_hourly_install_gateway_guard()`)
+	require.ErrorContains(t, err, "partition migration")
+	_, err = db.ExecContext(ctx, `DROP TABLE gw_buf_journal;
+		INSERT INTO gw_job_status_1 VALUES (1,'migrated')`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `SELECT reporting_hourly_install_gateway_guard()`)
+	require.ErrorContains(t, err, "partition migration")
+	_, err = db.ExecContext(ctx, `DELETE FROM gw_job_status_1`)
+	require.NoError(t, err)
+
+	start := time.Now().UTC().Truncate(time.Hour).Add(-4*time.Hour).Unix() / 60
+	hourlyTestEnrollment(t, db, "workspace-a", start, 3)
+	r := hourlyTestReporter(t, "http://127.0.0.1", "local-test-token", "", "")
+	require.NoError(t, r.hourly.prepare(ctx, db, true))
+	require.NoError(t, r.hourly.prepare(ctx, db, true))
+	require.Equal(t, "seal", getHourlyTestSeal(t, db, "workspace-a", start+60).Kind)
+
+	aborted, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = aborted.Rollback() }()
+	_, err = aborted.ExecContext(ctx, `INSERT INTO gw_job_status_1 VALUES (2,'migrated')`)
+	require.NoError(t, err)
+	require.NoError(t, aborted.Rollback())
+	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_source WHERE partition_migration_detected`))
+
+	// Older writers append a migrated status without calling the reporter.
+	// Its committed witness stays authoritative after JobsDB drops those rows.
+	_, err = db.ExecContext(ctx, `INSERT INTO gw_job_status_1 VALUES (3,'migrated');
+		DELETE FROM gw_job_status_1`)
+	require.NoError(t, err)
+	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_source WHERE partition_migration_detected`))
+	require.NoError(t, r.hourly.sendNext(ctx, db))
+	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox WHERE attempt > 0`))
+
+	// An independently detected late correction can still revise an
+	// existing assertion to a gap. Ordinary metrics also keep moving.
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/metrics" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = io.WriteString(w, `{"revision":"region:a:2","reason":"backfill_pending"}`)
+	}))
+	t.Cleanup(svc.Close)
+	r = hourlyTestReporter(t, svc.URL, "local-test-token", "", "")
+	insertHourlyTestMetric(t, db, "workspace-a", start+14, 2, "source-a", "")
+	flushTestHourlyMetrics(t, r, db)
+	require.NoError(t, r.hourly.sendNext(ctx, db))
+	gap := getHourlyTestSeal(t, db, "workspace-a", start)
+	require.Equal(t, "gap", gap.Kind)
+	require.Equal(t, "2", gap.SourceRevision)
+	require.Equal(t, "backfill_pending", gap.Reason)
+	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reports`))
+	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox WHERE ack_revision IS NOT NULL`))
+	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox WHERE reason IS NULL AND attempt > 0`))
+	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox WHERE start_minute=$1`, start+120))
+
+	_, err = db.ExecContext(ctx, `DELETE FROM reporting_hourly_enrollment`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `SELECT reporting_hourly_install_gateway_guard()`)
+	require.ErrorContains(t, err, "partition migration")
+}
+
+func TestHourlyReportingDisablesEnrollmentWhenPartitionMigrationConfigured(t *testing.T) {
+	db := hourlyTestDatabase(t)
+	ctx := t.Context()
+	_, err := db.ExecContext(ctx, `INSERT INTO reporting_hourly_source (emitter_id,region) VALUES ('emitter-a','us')`)
+	require.NoError(t, err)
+	conf := config.New()
+	conf.Set(types.HourlyReportingEnabledKey, true)
+	conf.Set("Reporting.hourlyCompleteness.emitterId", "emitter-a")
+	conf.Set("Reporting.hourlyCompleteness.region", "us")
+	conf.Set("Reporting.hourlyCompleteness.bearerToken", "local-test-token")
+	conf.Set("REPORTING_URL", "http://127.0.0.1")
+	conf.Set("PartitionMigration.enabled", true)
+	emitter := configuredHourlyReporting(conf, logger.NOP)
+	require.NotNil(t, emitter)
+	enrolled, err := emitter.enrolled(ctx, db)
+	require.NoError(t, err)
+	require.False(t, enrolled)
+	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_source WHERE partition_migration_detected`))
+	_, err = db.ExecContext(ctx, `SELECT reporting_hourly_install_gateway_guard()`)
+	require.ErrorContains(t, err, "partition migration")
+}
+
+func TestHourlyReportingRenewsOnlyContinuousCoverage(t *testing.T) {
+	db := hourlyTestDatabase(t)
+	ctx := t.Context()
+	past := time.Now().UTC().Truncate(time.Hour).Add(-3*time.Hour).Unix() / 60
+	hourlyTestEnrollment(t, db, "workspace-a", past, 1)
+	r := hourlyTestReporter(t, "http://127.0.0.1", "local-test-token", "", "")
+	require.NoError(t, r.hourly.prepare(ctx, db, true))
+	require.Equal(t, hourlyCounts{"0", "0", "0"}, getHourlyTestSeal(t, db, "workspace-a", past).ByCategory)
+
+	// A writer with no reporter successfully commits after the grant.
+	_, err := db.ExecContext(ctx, `INSERT INTO gw_jobs_1 VALUES (1,'workspace-a');
+		INSERT INTO gw_job_status_1 VALUES (1,'succeeded')`)
+	require.NoError(t, err)
+	require.Zero(t, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_windows WHERE reason IS NOT NULL`))
+	future := past + 5*60
+	_, err = db.ExecContext(ctx, `UPDATE reporting_hourly_enrollment SET end_minute=$1`, future)
+	require.ErrorContains(t, err, "renewed before coverage ends")
+	require.NoError(t, r.hourly.prepare(ctx, db, true))
+	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox`))
+
+	_, err = db.ExecContext(ctx, `DELETE FROM reporting_hourly_enrollment`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO reporting_hourly_enrollment
+		(workspace_id,start_minute,end_minute,next_minute,contributors,created_at)
+		VALUES ('workspace-a',$1,$2,$1,ARRAY['region-a/instance-a'],to_timestamp($1::bigint*60))`, past+60, future)
+	require.Error(t, err, "a backdated created_at must not make old coverage eligible")
+	_, err = db.ExecContext(ctx, `INSERT INTO reporting_hourly_enrollment
+		(workspace_id,start_minute,end_minute,next_minute,contributors)
+		VALUES ('workspace-a',$1::bigint,$1::bigint+60,$1::bigint,ARRAY['region-a/instance-a'])`, future)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `UPDATE reporting_hourly_enrollment SET start_minute=$1`, past)
+	require.ErrorContains(t, err, "scope is immutable")
+	_, err = db.ExecContext(ctx, `UPDATE reporting_hourly_enrollment SET contributors=ARRAY['region-a/another-instance']`)
+	require.ErrorContains(t, err, "scope is immutable")
+	_, err = db.ExecContext(ctx, `UPDATE reporting_hourly_enrollment SET end_minute=end_minute+60`)
+	require.NoError(t, err)
+	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_enrollment
+		WHERE start_minute=$1::bigint AND next_minute=$1::bigint AND end_minute=$1::bigint+120`, future))
+	require.NoError(t, r.hourly.prepare(ctx, db, true))
+	require.Equal(t, 1, countHourlyTestRows(t, db, `SELECT count(*) FROM reporting_hourly_outbox`))
 }
 
 func TestHourlyReportingReceiver(t *testing.T) {

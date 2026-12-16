@@ -23,11 +23,12 @@ import (
 )
 
 type hourlyReporting struct {
-	emitterID      string
-	region         string
-	client         *client.HourlyClient
-	requestTimeout time.Duration
-	dbTimeout      config.ValueLoader[time.Duration]
+	emitterID                 string
+	region                    string
+	client                    *client.HourlyClient
+	requestTimeout            time.Duration
+	dbTimeout                 config.ValueLoader[time.Duration]
+	partitionMigrationEnabled bool
 }
 
 func configuredHourlyReporting(conf *config.Config, log logger.Logger) *hourlyReporting {
@@ -52,11 +53,18 @@ func configuredHourlyReporting(conf *config.Config, log logger.Logger) *hourlyRe
 	}
 	return &hourlyReporting{
 		emitterID: emitterID, region: region, client: windowClient, requestTimeout: requestTimeout,
-		dbTimeout: conf.GetReloadableDurationVar(60, time.Second, "Reporting.dbQueryTimeout"),
+		dbTimeout:                 conf.GetReloadableDurationVar(60, time.Second, "Reporting.dbQueryTimeout"),
+		partitionMigrationEnabled: conf.GetBoolVar(false, "PartitionMigration.enabled"),
 	}
 }
 
 func (h *hourlyReporting) enrolled(ctx context.Context, db *sql.DB) (bool, error) {
+	if h.partitionMigrationEnabled {
+		if _, err := db.ExecContext(ctx, `UPDATE reporting_hourly_source SET partition_migration_detected = TRUE
+			WHERE emitter_id = $1 AND region = $2 AND NOT partition_migration_detected`, h.emitterID, h.region); err != nil {
+			return false, fmt.Errorf("disabling hourly reporting for partition migration: %w", err)
+		}
+	}
 	var enrolled bool
 	err := db.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT FROM reporting_hourly_source
@@ -160,20 +168,22 @@ func (h *hourlyReporting) prepare(ctx context.Context, db *sql.DB, stageWindows 
 	// A detected break must survive restoring the trigger. The operator
 	// must establish fresh coverage before the database can seal again.
 	err = txn.QueryRowContext(ctx, `WITH coverage AS (
-		SELECT reporting_hourly_gateway_guard_valid() AS valid
+		SELECT NOT $3 AND reporting_hourly_gateway_guard_valid() AS valid,
+		       reporting_hourly_gateway_partition_buffer_present() AS partition_buffer
 	)
 	UPDATE reporting_hourly_source s
 	SET closed_before = greatest(closed_before, floor(extract(epoch FROM clock_timestamp()) / 60)::bigint),
-	    gateway_journal = CASE WHEN coverage.valid THEN s.gateway_journal END
+	    gateway_journal = CASE WHEN coverage.valid THEN s.gateway_journal END,
+	    partition_migration_detected = s.partition_migration_detected OR $3 OR coverage.partition_buffer
 	FROM coverage
 	WHERE s.emitter_id = $1 AND s.region = $2
-	RETURNING s.closed_before, coverage.valid`, h.emitterID, h.region).Scan(&currentMinute, &hasCoverage)
+	RETURNING s.closed_before, coverage.valid`, h.emitterID, h.region, h.partitionMigrationEnabled).Scan(&currentMinute, &hasCoverage)
 	if err != nil {
 		return fmt.Errorf("advancing the reporting fence: %w", err)
 	}
 
-	if stageWindows && hasCoverage {
-		if err := h.stageWindow(ctx, txn, currentMinute); err != nil {
+	if stageWindows {
+		if err := h.stageWindow(ctx, txn, currentMinute, hasCoverage); err != nil {
 			return fmt.Errorf("staging hourly reporting window: %w", err)
 		}
 	}
@@ -269,7 +279,7 @@ func reportMinute(minute int64) string {
 	return time.Unix(minute*60, 0).UTC().Format(hourlyTimeLayout)
 }
 
-func (h *hourlyReporting) stageWindow(ctx context.Context, txn *sql.Tx, currentMinute int64) error {
+func (h *hourlyReporting) stageWindow(ctx context.Context, txn *sql.Tx, currentMinute int64, hasCoverage bool) error {
 	var workspaceID, reason string
 	var startMinute, revision int64
 	err := txn.QueryRowContext(ctx, `SELECT e.workspace_id, c.start_minute, coalesce(w.reason, ''), coalesce(w.revision, 0)
@@ -282,15 +292,14 @@ func (h *hourlyReporting) stageWindow(ctx context.Context, txn *sql.Tx, currentM
 			  AND revision > 0 AND reason IS DISTINCT FROM last_reason
 		) c
 		LEFT JOIN reporting_hourly_windows w ON w.workspace_id = e.workspace_id AND w.start_minute = c.start_minute
-		WHERE c.start_minute >= (SELECT coverage_from FROM reporting_hourly_source)
-		  AND c.start_minute + 60 <= $1 AND (
-			w.reason IS NOT NULL OR NOT EXISTS (
+		WHERE c.start_minute + 60 <= $1 AND (
+			w.reason IS NOT NULL OR ($2 AND c.start_minute >= (SELECT coverage_from FROM reporting_hourly_source) AND NOT EXISTS (
 				SELECT FROM reports r WHERE r.reported_at >= c.start_minute AND r.reported_at < c.start_minute + 60
 				AND (r.workspace_id = e.workspace_id OR (r.workspace_id = '' AND r.pu = 'gateway' AND r.initial_state AND r.status = 'succeeded'))
-			)
+			))
 		)
 		ORDER BY (w.reason IS NOT NULL) DESC, c.start_minute, e.workspace_id
-		LIMIT 1`, currentMinute).Scan(&workspaceID, &startMinute, &reason, &revision)
+		LIMIT 1`, currentMinute, hasCoverage).Scan(&workspaceID, &startMinute, &reason, &revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -393,7 +402,7 @@ func (h *hourlyReporting) sendNext(ctx context.Context, db *sql.DB) error {
 		WHERE o.ack_revision IS NULL AND o.retry_at <= clock_timestamp()
 		  AND o.start_minute >= e.start_minute AND o.start_minute < e.end_minute
 		  AND w.reason IS NOT DISTINCT FROM w.last_reason
-		  AND (o.reason IS NOT NULL OR (o.start_minute >= s.coverage_from AND reporting_hourly_gateway_guard_valid()))
+		  AND (o.reason IS NOT NULL OR (NOT $4 AND o.start_minute >= s.coverage_from AND reporting_hourly_gateway_guard_valid()))
 		ORDER BY (o.reason IS NOT NULL) DESC, o.retry_at, o.start_minute, o.workspace_id
 		LIMIT 1 FOR UPDATE OF o SKIP LOCKED
 	)
@@ -403,7 +412,7 @@ func (h *hourlyReporting) sendNext(ctx context.Context, db *sql.DB) error {
 	FROM next
 	WHERE (o.workspace_id, o.start_minute, o.revision) = (next.workspace_id, next.start_minute, next.revision)
 	RETURNING o.workspace_id, o.start_minute, o.revision, o.attempt, coalesce(o.reason, ''), o.payload`,
-		h.emitterID, h.region, h.requestTimeout.Milliseconds()).Scan(&workspaceID, &startMinute, &revision, &attempt, &reason, &payload)
+		h.emitterID, h.region, h.requestTimeout.Milliseconds(), h.partitionMigrationEnabled).Scan(&workspaceID, &startMinute, &revision, &attempt, &reason, &payload)
 	cancel()
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil

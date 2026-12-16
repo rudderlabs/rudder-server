@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS reporting_hourly_source (
     region TEXT NOT NULL CHECK (length(region) BETWEEN 1 AND 128),
     gateway_journal OID,
     coverage_from BIGINT,
+    partition_migration_detected BOOLEAN NOT NULL DEFAULT FALSE,
     closed_before BIGINT NOT NULL DEFAULT 0
 );
 
@@ -217,6 +218,12 @@ LANGUAGE plpgsql AS $$
 DECLARE
     reporting_minute BIGINT;
 BEGIN
+    IF EXISTS (SELECT FROM reporting_gateway_statuses WHERE job_state = 'migrated') THEN
+        LOCK TABLE reports IN ROW EXCLUSIVE MODE;
+        UPDATE reporting_hourly_source SET partition_migration_detected = TRUE
+        WHERE NOT partition_migration_detected;
+        RETURN NULL;
+    END IF;
     IF NOT EXISTS (SELECT FROM reporting_hourly_enrollment)
        OR NOT EXISTS (SELECT FROM reporting_gateway_statuses WHERE job_state = 'succeeded') THEN
         RETURN NULL;
@@ -278,6 +285,11 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION reporting_hourly_gateway_partition_buffer_present() RETURNS BOOLEAN
+LANGUAGE sql STABLE AS $$
+    SELECT to_regclass(format('%I.gw_buf_journal', current_schema())) IS NOT NULL;
+$$;
+
 CREATE OR REPLACE FUNCTION reporting_hourly_install_gateway_guard() RETURNS BIGINT
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -285,10 +297,15 @@ DECLARE
     gateway_schema TEXT := current_schema();
     first_minute BIGINT;
     installed INTEGER := 0;
+    has_migrated_jobs BOOLEAN;
 BEGIN
     IF NOT EXISTS (SELECT FROM reporting_hourly_source)
        OR EXISTS (SELECT FROM reporting_hourly_enrollment) THEN
         RAISE EXCEPTION 'install gateway reporting coverage before enrollment';
+    END IF;
+    IF reporting_hourly_gateway_partition_buffer_present()
+       OR EXISTS (SELECT FROM reporting_hourly_source WHERE partition_migration_detected) THEN
+        RAISE EXCEPTION 'partition migration prevents gateway reporting coverage';
     END IF;
     EXECUTE format('LOCK TABLE %I.gw_journal IN SHARE ROW EXCLUSIVE MODE', gateway_schema);
     LOCK TABLE reports IN SHARE ROW EXCLUSIVE MODE;
@@ -312,6 +329,11 @@ BEGIN
         WHERE n.nspname = gateway_schema AND c.relkind = 'r' AND c.relname ~ '^gw_job_status_'
         ORDER BY c.relname
     LOOP
+        EXECUTE format('SELECT EXISTS (SELECT FROM %I.%I WHERE job_state = ''migrated'')',
+            gateway_schema, dataset) INTO has_migrated_jobs;
+        IF has_migrated_jobs THEN
+            RAISE EXCEPTION 'partition migration prevents gateway reporting coverage';
+        END IF;
         EXECUTE format('DROP TRIGGER IF EXISTS reporting_hourly_gateway_guard ON %I.%I', gateway_schema, dataset);
         PERFORM reporting_hourly_attach_gateway_guard(gateway_schema, dataset, 'gw_jobs_' || substr(dataset, 15));
         installed := installed + 1;
@@ -335,10 +357,11 @@ LANGUAGE sql STABLE AS $$
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = current_schema() AND c.relkind = 'r' AND c.relname ~ '^gw_job_status_'
     )
-    SELECT EXISTS (
+    SELECT NOT reporting_hourly_gateway_partition_buffer_present() AND EXISTS (
         SELECT FROM reporting_hourly_source s
         JOIN pg_trigger t ON t.tgrelid = s.gateway_journal
         WHERE s.gateway_journal = to_regclass(format('%I.gw_journal', current_schema()))
+          AND NOT s.partition_migration_detected
           AND t.tgname = 'reporting_hourly_gateway_dataset' AND t.tgenabled IN ('O', 'A')
           AND t.tgfoid = 'reporting_hourly_guard_gateway_dataset()'::regprocedure
     ) AND (
@@ -364,3 +387,46 @@ LANGUAGE sql STABLE AS $$
            )
     );
 $$;
+
+-- Take the fence before the UPDATE can lock enrollment rows. A renewal that
+-- commits just after the old end cannot leave writes outside both intervals.
+CREATE OR REPLACE FUNCTION reporting_hourly_fence_enrollment() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    LOCK TABLE reports IN SHARE ROW EXCLUSIVE MODE;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER reporting_hourly_fence_enrollment
+BEFORE INSERT OR UPDATE OF end_minute ON reporting_hourly_enrollment
+FOR EACH STATEMENT EXECUTE PROCEDURE reporting_hourly_fence_enrollment();
+
+CREATE OR REPLACE FUNCTION reporting_hourly_validate_enrollment() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        NEW.created_at := clock_timestamp();
+        IF NEW.next_minute IS DISTINCT FROM NEW.start_minute
+           OR NOT reporting_hourly_gateway_guard_valid()
+           OR NEW.start_minute < (SELECT coverage_from FROM reporting_hourly_source) THEN
+            RAISE EXCEPTION 'hourly reporting enrollment must begin at an approved future boundary';
+        END IF;
+    ELSE
+        IF (NEW.workspace_id, NEW.start_minute, NEW.contributors, NEW.created_at)
+            IS DISTINCT FROM (OLD.workspace_id, OLD.start_minute, OLD.contributors, OLD.created_at) THEN
+            RAISE EXCEPTION 'hourly reporting enrollment scope is immutable';
+        END IF;
+        IF NEW.end_minute > OLD.end_minute
+           AND (OLD.end_minute * 60 <= extract(epoch FROM clock_timestamp())
+                OR NOT reporting_hourly_gateway_guard_valid()) THEN
+            RAISE EXCEPTION 'hourly reporting enrollment must be renewed before coverage ends';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER reporting_hourly_validate_enrollment
+BEFORE INSERT OR UPDATE ON reporting_hourly_enrollment
+FOR EACH ROW EXECUTE PROCEDURE reporting_hourly_validate_enrollment();
