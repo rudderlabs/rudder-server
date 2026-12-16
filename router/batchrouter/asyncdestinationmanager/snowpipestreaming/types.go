@@ -117,10 +117,13 @@ type (
 		// Marks a specific range of failed job IDs (partial failure).
 		// If all jobs have failed, this field may be nil.
 		FailedJobIds *failedJobIds `json:"failedJobIds,omitempty"`
-		// Aborted is set, with Failed, when the import's jobs must be aborted rather than retried: on the
+		// Aborted is set, with Failed, when some of the import's jobs must be aborted rather than retried: on the
 		// high-performance path, when Snowflake rejected rows of the import. Retrying would duplicate the rows that
-		// landed, and the rejected ones would be rejected again.
+		// landed, and the rejected ones would be rejected again. The aborted jobs are those in AbortedJobIds; on an
+		// aborted import, FailedJobIds is the range of the jobs that weren't committed, which fail, if any.
 		Aborted bool `json:"aborted,omitempty"`
+		// AbortedJobIds is the range of the aborted jobs of an aborted import, nil for all of them.
+		AbortedJobIds *failedJobIds `json:"abortedJobIds,omitempty"`
 		// Version is the manager version that created the import: absent or 0 means classic (v1),
 		// [versionHP] means the high-performance REST path (v2). Polls always follow the version of the import.
 		Version int `json:"version,omitempty"`

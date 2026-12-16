@@ -1075,6 +1075,106 @@ func TestManagerV2RejectionsUntilTheBatchSettles(t *testing.T) {
 	})
 }
 
+// TestManagerV2Rejections checks which jobs of an import are aborted when Snowflake rejects rows of it.
+func TestManagerV2Rejections(t *testing.T) {
+	onePerChunk := withOneRowPerChunk() // one row per chunk, so each job ends its own append
+
+	t.Run("the jobs up to the last append with rejected rows are aborted, the later ones succeed", func(t *testing.T) {
+		api := newFakeHP()
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		file, jobIDs := writeBatch(t, track(1), track(2), track(3))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commit()
+		rejectRows(api, "2")
+		res := poll(m, importID)
+		require.True(t, res.HasFailed)
+		st := uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
+		require.ElementsMatch(t, []int64{1, 2}, st.Metadata.AbortedKeys)
+		require.Equal(t, []int64{3}, st.Metadata.SucceededKeys, "appended after the last append with rejected rows")
+		require.Empty(t, st.Metadata.FailedKeys, "nothing retried: that would duplicate the rows that landed")
+	})
+
+	t.Run("after a restart, rows rejected before it aren't told apart: the committed import succeeds", func(t *testing.T) {
+		api := newFakeHP()
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		file, jobIDs := writeBatch(t, track(1), track(2), track(3))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commit()
+		rejectRows(api, "3")
+
+		restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		res := poll(restarted, importID)
+		require.False(t, res.HasFailed)
+		require.True(t, res.Complete)
+	})
+
+	t.Run("a partial commit aborts the committed jobs up to the rejected append: the rest of the committed ones succeed, the others fail", func(t *testing.T) {
+		api := newFakeHP()
+		now := time.Now()
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk, withClock(func() time.Time { return now }))
+		file, jobIDs := writeBatch(t, track(1), track(2), track(3), track(4))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commitTable("TRACKS", 2) // up to 2; the other appends are then lost
+		api.mu.Lock()
+		for _, ch := range api.channels {
+			ch.pending = nil
+		}
+		api.mu.Unlock()
+		rejectRows(api, "1")
+		require.True(t, poll(m, importID).InProgress, "the rest of the import may still commit")
+
+		// Past the stuck threshold, the import fails and its channel is reopened.
+		now = now.Add(16 * time.Minute)
+		res := poll(m, importID)
+		require.True(t, res.HasFailed)
+		st := uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
+		require.Equal(t, []int64{1}, st.Metadata.AbortedKeys)
+		require.Equal(t, []int64{2}, st.Metadata.SucceededKeys)
+		require.ElementsMatch(t, []int64{3, 4}, st.Metadata.FailedKeys)
+
+		// A poll repeated on the reopened channel settles the import the same way.
+		res = poll(m, importID)
+		st = uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
+		require.Equal(t, []int64{1}, st.Metadata.AbortedKeys)
+		require.Equal(t, []int64{2}, st.Metadata.SucceededKeys)
+		require.ElementsMatch(t, []int64{3, 4}, st.Metadata.FailedKeys)
+	})
+
+	t.Run("a partial commit marks only the committed jobs succeeded", func(t *testing.T) {
+		api := newFakeHP()
+		m := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		file, jobIDs := writeBatch(t, track(1001), track(1042), track(2500), track(3000))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commitTable("TRACKS", 2) // up to 1042; the other appends are then lost
+		api.mu.Lock()
+		for _, ch := range api.channels {
+			ch.pending = nil
+		}
+		api.mu.Unlock()
+
+		restarted := newTestManagerV2(t, api, newFakeWarehouse(), stats.NOP, nil, onePerChunk)
+		res := poll(restarted, importID)
+		require.True(t, res.HasFailed)
+		st := uploadStats(t, restarted, file, jobIDs, res.FailedJobParameters)
+		require.ElementsMatch(t, []int64{1001, 1042}, st.Metadata.SucceededKeys)
+		require.ElementsMatch(t, []int64{2500, 3000}, st.Metadata.FailedKeys)
+	})
+
+	t.Run("the aborted, landed and failed jobs are counted when GetUploadStats reports them", func(t *testing.T) {
+		api := newFakeHP()
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		m := newTestManagerV2(t, api, newFakeWarehouse(), statsStore, nil, onePerChunk)
+		file, jobIDs := writeBatch(t, track(1), track(2), track(3))
+		importID, _ := importIDOf(t, upload(m, file, jobIDs))
+		api.commit()
+		rejectRows(api, "2")
+		res := poll(m, importID)
+		uploadStats(t, m, file, jobIDs, res.FailedJobParameters)
+		require.EqualValues(t, 2, statsStore.Get("snowpipe_streaming_aborted_on_rejection", hpTestTags(nil)).LastValue())
+	})
+}
+
 // Upload: the SQL session.
 
 // countedSessions opens sessions on a fake warehouse, recording each with the config it was opened for.
@@ -1360,6 +1460,57 @@ func TestResolveImport(t *testing.T) {
 	}
 	_, _, err := resolveImport("", "", "not a number")
 	require.Error(t, err)
+}
+
+func TestRejectedRange(t *testing.T) {
+	info := func() *importInfo { return &importInfo{Table: "TRACKS", Offset: "300", Count: 60} }
+	for _, tc := range []struct {
+		name     string
+		info     *importInfo
+		rej      rejection
+		rejected bool
+		aborted  *failedJobIds
+	}{
+		{name: "nothing rejected", info: info(), rej: rejection{}, rejected: false},
+		{name: "rejected after the import", info: info(), rej: rejection{rows: 1, lastOffset: "500"}, rejected: false},
+		{name: "rejected in the last append: every job", info: info(), rej: rejection{rows: 1, lastOffset: "300"}, rejected: true},
+		{name: "rejected in an earlier append: the jobs up to it", info: info(), rej: rejection{rows: 5, lastOffset: "200"}, rejected: true, aborted: &failedJobIds{Start: fromFirstJob, End: 200}},
+		{name: "rejected before the import's first job: none of its jobs", info: info(), rej: rejection{rows: 1, lastOffset: "-5"}, rejected: true, aborted: &failedJobIds{Start: fromFirstJob, End: -5}},
+		{name: "unparsable offset", info: info(), rej: rejection{rows: 1, lastOffset: "x"}, rejected: false},
+		{name: "discards are never aborted", info: &importInfo{Table: discardsTable(), Offset: "3"}, rej: rejection{rows: 1, lastOffset: "2"}, rejected: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rejected, aborted := rejectedRange(tc.rej, tc.info)
+			require.Equal(t, tc.rejected, rejected)
+			require.Equal(t, tc.aborted, aborted)
+		})
+	}
+}
+
+func TestCommittedRejectedRange(t *testing.T) {
+	// Jobs up to 300; those from 201 were lost.
+	info := &importInfo{Table: "TRACKS", Offset: "300", Count: 60}
+	lost := &failedJobIds{Start: 201, End: 300}
+	for _, tc := range []struct {
+		name     string
+		rej      rejection
+		rejected bool
+		aborted  *failedJobIds
+	}{
+		{name: "nothing rejected", rej: rejection{}},
+		{name: "rows up to a committed append", rej: rejection{rows: 3, lastOffset: "150"}, rejected: true, aborted: &failedJobIds{Start: fromFirstJob, End: 150}},
+		{name: "one row in a lost append", rej: rejection{rows: 1, lastOffset: "300"}},
+		{name: "rows up to a lost append: the committed ones may hold some", rej: rejection{rows: 2, lastOffset: "300"}, rejected: true, aborted: &failedJobIds{Start: fromFirstJob, End: 200}},
+		{name: "rows after the import", rej: rejection{rows: 2, lastOffset: "400"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rejected, aborted := committedRejectedRange(tc.rej, info, lost)
+			require.Equal(t, tc.rejected, rejected)
+			require.Equal(t, tc.aborted, aborted)
+		})
+	}
+	rejected, _ := committedRejectedRange(rejection{rows: 1, lastOffset: "100"}, info, nil)
+	require.False(t, rejected, "nothing committed")
 }
 
 // After a restart with nothing committed, every import fails and its channel is reopened, once. Of the six tables,
