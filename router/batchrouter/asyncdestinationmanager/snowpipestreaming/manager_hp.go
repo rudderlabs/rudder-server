@@ -1072,7 +1072,7 @@ func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, 
 		ch, err = m.openChannel(ctx, ref)
 	}
 	if err != nil {
-		if isAuthError(err) {
+		if isChannelOpenRefused(err) {
 			return nil, fmt.Errorf("%w: %w", errAbort, err)
 		}
 		return nil, err
@@ -1866,15 +1866,18 @@ func warnAPIError(log logger.Logger, msg string, err error, fields ...logger.Fie
 	)
 }
 
-// isAuthError reports whether Snowflake refused the credentials, the role or the request itself. Retrying can't help,
-// so, as on the classic path, the jobs are aborted.
-func isAuthError(err error) bool {
+// isChannelOpenRefused reports whether Snowflake refused to open a channel for a reason a retry can't fix, so that, as
+// on the classic path, the jobs are aborted: the credentials or role (a 401 that persisted after the client refreshed
+// its token, or a 403). Other errors, including other 400s and a table, schema or pipe still missing right after the
+// table was recreated (it may take a moment to become visible), fail the jobs for a retry; the batch router's retry
+// limit still aborts them if the error never clears.
+func isChannelOpenRefused(err error) bool {
 	apiErr, ok := errors.AsType[*restapi.APIError](err)
 	if !ok {
 		return false
 	}
 	switch apiErr.StatusCode {
-	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusUnauthorized, http.StatusForbidden:
 		return true
 	}
 	return false
