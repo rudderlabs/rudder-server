@@ -10,17 +10,106 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/oauth/v2/common"
+	cntx "github.com/rudderlabs/rudder-server/services/oauth/v2/context"
 )
 
 func TestRequestAugmenter_Augment(t *testing.T) {
 	tests := []struct {
-		name          string
-		secret        json.RawMessage
-		body          []byte
-		expectedError string
-		validateFunc  func(t *testing.T, r *http.Request)
+		name            string
+		secret          json.RawMessage
+		destination     *backendconfig.DestinationT
+		withDestination bool
+		body            []byte
+		expectedHost    string
+		expectedToken   string
+		expectedError   string
+		validateFunc    func(t *testing.T, r *http.Request)
 	}{
+		{
+			name:            "options-only instance_url",
+			secret:          json.RawMessage(`{"access_token":"options_token"}`),
+			destination:     &backendconfig.DestinationT{DeliveryAccount: &backendconfig.Account{Options: map[string]any{"instance_url": "https://options.salesforce.com"}}},
+			withDestination: true,
+			body:            []byte(`{"test":"options"}`),
+			expectedHost:    "options.salesforce.com",
+			expectedToken:   "options_token",
+		},
+		{
+			name:            "options instance_url takes precedence over secret",
+			secret:          json.RawMessage(`{"access_token":"precedence_token","instance_url":"https://secret.salesforce.com"}`),
+			destination:     &backendconfig.DestinationT{DeliveryAccount: &backendconfig.Account{Options: map[string]any{"instance_url": "https://options.salesforce.com"}}},
+			withDestination: true,
+			body:            []byte(`{"test":"precedence"}`),
+			expectedHost:    "options.salesforce.com",
+			expectedToken:   "precedence_token",
+		},
+		{
+			name:            "secret-only instance_url with destination",
+			secret:          json.RawMessage(`{"access_token":"fallback_token","instance_url":"https://secret.salesforce.com"}`),
+			destination:     &backendconfig.DestinationT{DeliveryAccount: &backendconfig.Account{}},
+			withDestination: true,
+			expectedHost:    "secret.salesforce.com",
+			expectedToken:   "fallback_token",
+		},
+		{
+			name:            "empty option falls back to secret",
+			secret:          json.RawMessage(`{"access_token":"fallback_token","instance_url":"https://secret.salesforce.com"}`),
+			destination:     &backendconfig.DestinationT{DeliveryAccount: &backendconfig.Account{Options: map[string]any{"instance_url": ""}}},
+			withDestination: true,
+			expectedHost:    "secret.salesforce.com",
+			expectedToken:   "fallback_token",
+		},
+		{
+			name:            "non-string option falls back to secret",
+			secret:          json.RawMessage(`{"access_token":"fallback_token","instance_url":"https://secret.salesforce.com"}`),
+			destination:     &backendconfig.DestinationT{DeliveryAccount: &backendconfig.Account{Options: map[string]any{"instance_url": 123}}},
+			withDestination: true,
+			expectedHost:    "secret.salesforce.com",
+			expectedToken:   "fallback_token",
+		},
+		{
+			name:            "nil DeliveryAccount falls back to secret",
+			secret:          json.RawMessage(`{"access_token":"fallback_token","instance_url":"https://secret.salesforce.com"}`),
+			destination:     &backendconfig.DestinationT{},
+			withDestination: true,
+			expectedHost:    "secret.salesforce.com",
+			expectedToken:   "fallback_token",
+		},
+		{
+			name:            "nil destination falls back to secret",
+			secret:          json.RawMessage(`{"access_token":"fallback_token","instance_url":"https://secret.salesforce.com"}`),
+			withDestination: true,
+			expectedHost:    "secret.salesforce.com",
+			expectedToken:   "fallback_token",
+		},
+		{
+			name:          "missing destination context falls back to secret",
+			secret:        json.RawMessage(`{"access_token":"fallback_token","instance_url":"https://secret.salesforce.com"}`),
+			expectedHost:  "secret.salesforce.com",
+			expectedToken: "fallback_token",
+		},
+		{
+			name:            "missing instance_url in both options and secret",
+			secret:          json.RawMessage(`{"access_token":"test_token"}`),
+			destination:     &backendconfig.DestinationT{DeliveryAccount: &backendconfig.Account{Options: map[string]any{}}},
+			withDestination: true,
+			expectedError:   ErrInstanceURLEmpty.Error(),
+		},
+		{
+			name:            "missing access_token even with options instance_url",
+			secret:          json.RawMessage(`{"instance_url":"https://secret.salesforce.com"}`),
+			destination:     &backendconfig.DestinationT{DeliveryAccount: &backendconfig.Account{Options: map[string]any{"instance_url": "https://options.salesforce.com"}}},
+			withDestination: true,
+			expectedError:   ErrAccessTokenEmpty.Error(),
+		},
+		{
+			name:            "nil secret even with options instance_url",
+			destination:     &backendconfig.DestinationT{DeliveryAccount: &backendconfig.Account{Options: map[string]any{"instance_url": "https://options.salesforce.com"}}},
+			withDestination: true,
+			expectedError:   ErrSecretNil.Error(),
+		},
 		{
 			name:   "valid secret with access_token and instance_url",
 			secret: json.RawMessage(`{"access_token":"test_token_123","instance_url":"https://test.salesforce.com"}`),
@@ -109,6 +198,9 @@ func TestRequestAugmenter_Augment(t *testing.T) {
 
 			req, err := http.NewRequest("POST", "https://example.com/api", bytes.NewReader(tt.body))
 			require.NoError(t, err)
+			if tt.withDestination {
+				req = req.WithContext(cntx.CtxWithDestination(req.Context(), tt.destination))
+			}
 
 			err = NewRequestAugmenter().Augment(req, tt.body, tt.secret)
 
@@ -119,6 +211,14 @@ func TestRequestAugmenter_Augment(t *testing.T) {
 			}
 
 			require.NoError(t, err)
+			if tt.expectedHost != "" {
+				require.Equal(t, tt.expectedHost, req.URL.Host)
+				require.Equal(t, tt.expectedHost, req.Host)
+				require.Equal(t, "Bearer "+tt.expectedToken, req.Header.Get("Authorization"))
+				bodyBytes, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				require.Equal(t, string(tt.body), string(bodyBytes))
+			}
 			if tt.validateFunc != nil {
 				tt.validateFunc(t, req)
 			}
