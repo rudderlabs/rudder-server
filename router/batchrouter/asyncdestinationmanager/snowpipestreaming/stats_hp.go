@@ -23,6 +23,8 @@ type hpStats struct {
 	requestBodySize    stats.Histogram
 	rowErrors          stats.Counter // the only signal that Snowflake rejected rows
 	abortedOnRejection stats.Counter
+
+	tableLanes stats.Histogram // lanes per table per upload
 }
 
 func newHPStats(factory stats.Stats, destination *backendconfig.DestinationT) hpStats {
@@ -48,6 +50,7 @@ func newHPStats(factory stats.Stats, destination *backendconfig.DestinationT) hp
 	s.requestBodySize = factory.NewTaggedStat("snowpipe_streaming_request_body_size", stats.HistogramType, s.with(stats.Tags{"api": "append_rows"}))
 	s.rowErrors = factory.NewTaggedStat("snowpipe_streaming_row_errors", stats.CountType, s.tags)
 	s.abortedOnRejection = factory.NewTaggedStat("snowpipe_streaming_aborted_on_rejection", stats.CountType, s.tags)
+	s.tableLanes = factory.NewTaggedStat("snowpipe_streaming_table_lanes", stats.HistogramType, s.tags)
 	return s
 }
 

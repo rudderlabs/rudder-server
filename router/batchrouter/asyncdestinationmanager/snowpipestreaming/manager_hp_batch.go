@@ -24,10 +24,11 @@ import (
 
 // Data stays raw until its row is built: decoded, it would take several times the memory.
 type hpEvent struct {
-	data    json.RawMessage // nil when absent or null
-	columns *hpColumns      // nil when absent or null
-	table   string
-	jobID   int64
+	data      json.RawMessage // nil when absent or null
+	columns   *hpColumns      // nil when absent or null
+	table     string
+	jobID     int64
+	lineBytes int // see [uploadInfo.rawBytes]
 }
 
 // Shared by events with the same columns, as a list with interned names: a batch can have hundreds of thousands.
@@ -160,7 +161,7 @@ func (d *lineDecoder) decode(line []byte) (*hpEvent, error) {
 	if err := jsonrs.Unmarshal(line, &d.line); err != nil {
 		return nil, fmt.Errorf("decoding event: %w", err)
 	}
-	e := &hpEvent{table: d.line.Message.Metadata.Table, jobID: d.line.Metadata.JobID}
+	e := &hpEvent{table: d.line.Message.Metadata.Table, jobID: d.line.Metadata.JobID, lineBytes: len(line)}
 	if data := bytes.TrimSpace(d.line.Message.Data); len(data) > 0 && string(data) != "null" {
 		if data[0] != '{' {
 			return nil, fmt.Errorf("decoding event: %w", errDataNotObject)
@@ -250,6 +251,7 @@ func tablesToSend(events []*hpEvent, uuidTS string) []*uploadInfo {
 			jobIDs:       lo.Map(tableEvents, func(e *hpEvent, _ int) int64 { return e.jobID }),
 			eventsSchema: schemaOfColumns(tableEvents),
 			latestJobID:  tableEvents[len(tableEvents)-1].jobID,
+			rawBytes:     lo.SumBy(tableEvents, func(e *hpEvent) int { return e.lineBytes }),
 			uuidTS:       uuidTS,
 		}
 	})
