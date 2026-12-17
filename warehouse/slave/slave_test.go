@@ -62,6 +62,7 @@ func (m *mockSlaveNotifier) RefreshClaim(ctx context.Context, jobId int64) error
 
 func TestSlave(t *testing.T) {
 	misc.Init()
+	t.Setenv("RUDDER_TMPDIR", t.TempDir()) // the slave deletes leftover files in the tmp dir at startup
 
 	pool, err := dockertest.NewPool("")
 	require.NoError(t, err)
@@ -254,9 +255,7 @@ func TestSlaveStartupCleanup(t *testing.T) {
 		}
 
 		setupSlave(t, func() {
-			entries, err := os.ReadDir(uploadsDir)
-			require.NoError(t, err)
-			require.Empty(t, entries)
+			require.NoDirExists(t, uploadsDir)
 		})
 		for _, sibling := range siblings {
 			require.FileExists(t, sibling)
@@ -269,10 +268,11 @@ func TestSlaveStartupCleanup(t *testing.T) {
 	})
 
 	t.Run("starts when the cleanup fails", func(t *testing.T) {
-		tmpDir := t.TempDir()
+		// nothing can be removed below a tmp dir that is a file
+		tmpDir := filepath.Join(t.TempDir(), "file")
+		createFile(t, tmpDir)
 		t.Setenv("RUDDER_TMPDIR", tmpDir)
-		// a file in place of the directory cannot be listed
-		createFile(t, filepath.Join(tmpDir, misc.RudderWarehouseJsonUploadsTmp))
+		require.Error(t, os.RemoveAll(filepath.Join(tmpDir, misc.RudderWarehouseJsonUploadsTmp)))
 		setupSlave(t, func() {})
 	})
 }

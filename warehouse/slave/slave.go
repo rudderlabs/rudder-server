@@ -2,8 +2,7 @@ package slave
 
 import (
 	"context"
-	"errors"
-	"io/fs"
+	"os"
 	"path/filepath"
 
 	"golang.org/x/sync/errgroup"
@@ -97,9 +96,11 @@ func (s *Slave) SetupSlave(ctx context.Context) error {
 func (s *Slave) removeLeftoverFiles() {
 	tmpDir, err := misc.GetTmpDir()
 	if err == nil {
-		err = misc.RemoveContents(filepath.Join(tmpDir, misc.RudderWarehouseJsonUploadsTmp))
+		err = os.RemoveAll(filepath.Join(tmpDir, misc.RudderWarehouseJsonUploadsTmp))
 	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil {
 		s.log.Warnn("Failed to remove leftover files of previous slave jobs", obskit.Error(err))
+		return
 	}
+	s.log.Infon("Removed any leftover files of previous slave jobs", logger.NewStringField("tmpDir", tmpDir))
 }
