@@ -79,9 +79,10 @@ func (brt *Handle) Setup(
 	brt.rsourcesService = rsourcesService
 	brt.rsourcesSyncSettings = rsourcesSyncSettings
 	if brt.warehouseClient == nil {
-		brt.warehouseClient = client.NewWarehouse(misc.GetWarehouseURL(), stats.Default, client.WithTimeout(
-			config.GetDurationVar(30, time.Second, "WarehouseClient.timeout"),
-		))
+		brt.warehouseClient = client.NewWarehouse(misc.GetWarehouseURL(), stats.Default,
+			client.WithTimeout(config.GetDurationVar(30, time.Second, "WarehouseClient.timeout")),
+			client.WithAuthToken(config.GetStringVar("", "Warehouse.processApiToken")),
+		)
 	}
 	brt.debugger = debugger
 	brt.Diagnostics = diagnostics.Diagnostics

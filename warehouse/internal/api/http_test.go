@@ -60,6 +60,25 @@ func (m *mockStagingFileSchemaSnapshotGetter) GetOrCreate(ctx context.Context, s
 	return m.getFunc(ctx, sourceID, destinationID, workspaceID, schemaBytes)
 }
 
+type fakeConnections struct {
+	notReady    bool
+	connections map[string]map[string]model.Warehouse // destID -> sourceID -> warehouse
+}
+
+func (f *fakeConnections) IsInitialized() bool { return !f.notReady }
+
+func (f *fakeConnections) ConnectionSourcesMap(destID string) (map[string]model.Warehouse, bool) {
+	m, ok := f.connections[destID]
+	return m, ok
+}
+
+// newFakeConnections configures one connection to the fixture destination.
+func newFakeConnections(workspaceID, sourceID string) *fakeConnections {
+	return &fakeConnections{connections: map[string]map[string]model.Warehouse{
+		"27CHciD6leAhurSyFAeN4dp14qZ": {sourceID: {WorkspaceID: workspaceID}},
+	}}
+}
+
 func filterPayload(text, match string) string {
 	var output strings.Builder
 	for line := range strings.SplitSeq(text, "\n") {
@@ -113,6 +132,9 @@ func TestAPI_Process(t *testing.T) {
 		reqBody              string
 		degradedWorkspaceIDs []string
 		storeErr             error
+		connections          *fakeConnections
+		authToken            string
+		reqAuthHeader        string
 
 		storage []model.StagingFileWithSchema
 
@@ -188,6 +210,80 @@ func TestAPI_Process(t *testing.T) {
 			expectedRespCode: http.StatusBadRequest,
 			expectedRespBody: "invalid payload: schema is required\n",
 		},
+		{
+			name:          "authorized request with the configured token",
+			reqBody:       body,
+			authToken:     "secret",
+			reqAuthHeader: "Bearer secret",
+
+			storage: []model.StagingFileWithSchema{expectedStagingFile},
+
+			expectedRespCode:    http.StatusOK,
+			expectedSchemaSize:  1003,
+			expectedTotalEvents: 2,
+		},
+		{
+			name:      "request without a token when one is configured",
+			reqBody:   body,
+			authToken: "secret",
+
+			expectedRespCode: http.StatusUnauthorized,
+			expectedRespBody: "unauthorized\n",
+		},
+		{
+			name:          "request with a wrong token",
+			reqBody:       body,
+			authToken:     "secret",
+			reqAuthHeader: "Bearer other",
+
+			expectedRespCode: http.StatusUnauthorized,
+			expectedRespBody: "unauthorized\n",
+		},
+		{
+			name:        "connection is not configured",
+			reqBody:     body,
+			connections: newFakeConnections("279L3V7FSpx43LaNJ0nIs9KRaNC", "otherSource"),
+
+			expectedRespCode: http.StatusBadRequest,
+			expectedRespBody: "unknown warehouse connection\n",
+		},
+		{
+			name:        "connection belongs to another workspace",
+			reqBody:     body,
+			connections: newFakeConnections("otherWorkspace", "279L3gEKqwruBoKGsXZtSVX7vIy"),
+
+			expectedRespCode: http.StatusBadRequest,
+			expectedRespBody: "workspace does not own the connection\n",
+		},
+		{
+			name:        "backend config not loaded yet",
+			reqBody:     body,
+			connections: &fakeConnections{notReady: true},
+
+			expectedRespCode: http.StatusServiceUnavailable,
+			expectedRespBody: "backend config not ready\n",
+		},
+		{
+			name:    "location with a parent directory segment",
+			reqBody: strings.Replace(body, "rudder-warehouse-staging-logs/", "rudder-warehouse-staging-logs/../../", 1),
+
+			expectedRespCode: http.StatusBadRequest,
+			expectedRespBody: "invalid payload: location must be a relative object key\n",
+		},
+		{
+			name:    "absolute location",
+			reqBody: strings.Replace(body, "rudder-warehouse-staging-logs/", "/rudder-warehouse-staging-logs/", 1),
+
+			expectedRespCode: http.StatusBadRequest,
+			expectedRespBody: "invalid payload: location must be a relative object key\n",
+		},
+		{
+			name:    "location with a backslash",
+			reqBody: strings.Replace(body, "rudder-warehouse-staging-logs/", `rudder-warehouse-staging-logs\\`, 1),
+
+			expectedRespCode: http.StatusBadRequest,
+			expectedRespBody: "invalid payload: location must be a relative object key\n",
+		},
 	}
 
 	for _, tc := range testcases {
@@ -204,11 +300,17 @@ func TestAPI_Process(t *testing.T) {
 			statsStore, err := memstats.New()
 			require.NoError(t, err)
 
+			connections := tc.connections
+			if connections == nil {
+				connections = newFakeConnections("279L3V7FSpx43LaNJ0nIs9KRaNC", "279L3gEKqwruBoKGsXZtSVX7vIy")
+			}
 			wAPI := api.WarehouseAPI{
 				Repo:        r,
 				Logger:      logger.NOP,
 				Stats:       statsStore,
 				Multitenant: m,
+				Connections: connections,
+				AuthToken:   tc.authToken,
 				SchemaSnapshotHandler: &api.StagingFileSchemaSnapshotHandler{
 					Snapshots: &mockStagingFileSchemaSnapshotGetter{
 						getFunc: func(ctx context.Context, sourceID, destinationID, workspaceID string, schemaBytes json.RawMessage) (*model.StagingFileSchemaSnapshot, error) {
@@ -222,6 +324,9 @@ func TestAPI_Process(t *testing.T) {
 			req, err := http.NewRequest(http.MethodPost, "https://localhost:8080/v1/process", bytes.NewBuffer([]byte(tc.reqBody)))
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
+			if tc.reqAuthHeader != "" {
+				req.Header.Set("Authorization", tc.reqAuthHeader)
+			}
 			resp := httptest.NewRecorder()
 
 			h := wAPI.Handler()
@@ -426,6 +531,7 @@ func TestAPI_Process_WithSchemaPatch(t *testing.T) {
 				Logger:      logger.NOP,
 				Stats:       statsStore,
 				Multitenant: m,
+				Connections: newFakeConnections("279L3V7FSpx43LaNJ0nIs9KRaNC", "279L3gEKqwruBoKGsXZtSVX7vIy"),
 				SchemaSnapshotHandler: &api.StagingFileSchemaSnapshotHandler{
 					Snapshots: &mockStagingFileSchemaSnapshotGetter{
 						getFunc: tc.getSnapshotFunc,

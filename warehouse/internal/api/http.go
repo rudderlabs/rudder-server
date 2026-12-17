@@ -2,10 +2,12 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -55,12 +57,19 @@ func (h *StagingFileSchemaSnapshotHandler) Apply(ctx context.Context, stagingFil
 	return stagingFile.WithSnapshotIDAndPatch(snapshot.ID, patch), nil
 }
 
+type connectionsGetter interface {
+	IsInitialized() bool
+	ConnectionSourcesMap(destID string) (map[string]model.Warehouse, bool)
+}
+
 type WarehouseAPI struct {
 	Logger                logger.Logger
 	Stats                 stats.Stats
 	Repo                  stagingFilesRepo
 	Multitenant           *multitenant.Manager
 	SchemaSnapshotHandler *StagingFileSchemaSnapshotHandler
+	Connections           connectionsGetter
+	AuthToken             string // requests must carry it as a bearer token when set
 }
 
 type destinationSchema struct {
@@ -95,6 +104,9 @@ func mapStagingFile(payload *stagingFileSchema) (model.StagingFileWithSchema, er
 
 	if payload.Location == "" {
 		return model.StagingFileWithSchema{}, errors.New("location is required")
+	}
+	if !validLocation(payload.Location) {
+		return model.StagingFileWithSchema{}, errors.New("location must be a relative object key")
 	}
 
 	if payload.BatchDestination.Source.ID == "" {
@@ -134,14 +146,57 @@ func mapStagingFile(payload *stagingFileSchema) (model.StagingFileWithSchema, er
 	}).WithSchema(schema), nil
 }
 
+// validLocation reports whether location is an object key that stays relative when used as a local path.
+func validLocation(location string) bool {
+	if strings.HasPrefix(location, "/") || strings.Contains(location, `\`) {
+		return false
+	}
+	for segment := range strings.SplitSeq(location, "/") {
+		if segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 // Handler returns a http handler for the warehouse API.
 //
 // Implemented routes:
 // - POST /v1/process
 func (api *WarehouseAPI) Handler() http.Handler {
 	srvMux := chi.NewRouter()
-	srvMux.Post("/v1/process", api.processHandler)
+	srvMux.With(api.authenticate).Post("/v1/process", api.processHandler)
 	return srvMux
+}
+
+func (api *WarehouseAPI) authenticate(next http.Handler) http.Handler {
+	if api.AuthToken == "" {
+		return next
+	}
+	expected := []byte("Bearer " + api.AuthToken)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expected) != 1 {
+			http.Error(w, ierrors.ErrUnauthorized.Error(), http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// checkConnection verifies that the staging file belongs to a configured warehouse connection of its workspace.
+func (api *WarehouseAPI) checkConnection(stagingFile *model.StagingFileWithSchema) (int, error) {
+	if !api.Connections.IsInitialized() {
+		return http.StatusServiceUnavailable, ierrors.ErrConfigNotReady
+	}
+	sources, _ := api.Connections.ConnectionSourcesMap(stagingFile.DestinationID)
+	warehouse, ok := sources[stagingFile.SourceID]
+	if !ok {
+		return http.StatusBadRequest, errors.New("unknown warehouse connection")
+	}
+	if warehouse.WorkspaceID != stagingFile.WorkspaceID {
+		return http.StatusBadRequest, errors.New("workspace does not own the connection")
+	}
+	return http.StatusOK, nil
 }
 
 func (api *WarehouseAPI) processHandler(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +220,17 @@ func (api *WarehouseAPI) processHandler(w http.ResponseWriter, r *http.Request) 
 	if api.Multitenant.DegradedWorkspace(stagingFile.WorkspaceID) {
 		api.Logger.Infon("workspace is degraded for processing staging file", logger.NewStringField(lf.WorkspaceID, stagingFile.WorkspaceID))
 		http.Error(w, ierrors.ErrWorkspaceDegraded.Error(), http.StatusServiceUnavailable)
+		return
+	}
+
+	if code, err := api.checkConnection(&stagingFile); err != nil {
+		api.Logger.Warnn("rejecting staging file",
+			logger.NewStringField(lf.WorkspaceID, stagingFile.WorkspaceID),
+			logger.NewStringField(lf.SourceID, stagingFile.SourceID),
+			logger.NewStringField(lf.DestinationID, stagingFile.DestinationID),
+			obskit.Error(err),
+		)
+		http.Error(w, err.Error(), code)
 		return
 	}
 

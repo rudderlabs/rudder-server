@@ -72,6 +72,7 @@ type Warehouse struct {
 	baseURL      string
 	client       *http.Client
 	statsFactory stats.Stats
+	authToken    string
 }
 
 type WarehouseOpts func(*Warehouse)
@@ -79,6 +80,13 @@ type WarehouseOpts func(*Warehouse)
 func WithTimeout(timeout time.Duration) WarehouseOpts {
 	return func(warehouse *Warehouse) {
 		warehouse.client.Timeout = timeout
+	}
+}
+
+// WithAuthToken sends token as a bearer token on every request.
+func WithAuthToken(token string) WarehouseOpts {
+	return func(warehouse *Warehouse) {
+		warehouse.authToken = token
 	}
 }
 
@@ -132,6 +140,9 @@ func (w *Warehouse) Process(ctx context.Context, stagingFile StagingFile) error 
 		return fmt.Errorf("creating request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if w.authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+w.authToken)
+	}
 
 	resp, err := w.client.Do(req)
 	if err != nil {

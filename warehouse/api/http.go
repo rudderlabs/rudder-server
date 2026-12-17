@@ -185,6 +185,8 @@ func (a *Api) addMasterEndpoints(ctx context.Context, r chi.Router) {
 		Repo:                  a.stagingRepo,
 		Multitenant:           a.tenantManager,
 		SchemaSnapshotHandler: schemaSnapshotHandler,
+		Connections:           a.bcManager,
+		AuthToken:             a.conf.GetStringVar("", "Warehouse.processApiToken"),
 	}).Handler())
 
 	if a.config.internalEndpointsEnabled {
