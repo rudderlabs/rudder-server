@@ -15,9 +15,10 @@ import (
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
-// At most one append in flight per channel.
+// At most one append in flight per channel; one channel per table lane.
 type hpChannel struct {
 	ref               restapi.ChannelRef
+	usedInBatch       int64  // the last upload ([hpState.batches]) that used it: idle lanes are forgotten
 	continuationToken string // replaced after every call: a stale one is rejected and the channel reopened
 	appendedOffset    string // empty after an open, which discards uncommitted rows
 	committedOffset   string
@@ -27,6 +28,53 @@ type hpChannel struct {
 	lastRejectedOffset string
 	uploadStartOffset  string // committed when the upload started: rejections at or below it are earlier batches'
 	isBroken           bool
+	chunkRatio         float64 // compressed over raw size of the last rows sent, to size lanes; 0 if unknown
+}
+
+// Uploads an extra lane can go unused before its channel is forgotten; the first lane is kept.
+const laneIdleBatches = 10
+
+// The first lane keeps the table's channel name from before lanes.
+func (m *ManagerV2) laneName(k int) string {
+	if k == 0 {
+		return m.channelName
+	}
+	return m.channelName + "-" + strconv.Itoa(k)
+}
+
+// As many lanes as chunks the table is expected to need, at most maxLanes.
+func (m *ManagerV2) laneCount(maxLanes int, info *uploadInfo, ratio float64) int {
+	if maxLanes <= 1 || len(info.hpEvents) < 2 {
+		return 1
+	}
+	chunkBytes := m.chunkRawBytes(ratio)
+	chunks := (info.rawBytes + chunkBytes - 1) / chunkBytes
+	return max(1, min(maxLanes, chunks, len(info.hpEvents)))
+}
+
+// Contiguous job ID ranges, so no two lanes' imports overlap; events of one job ID stay together.
+func splitLanes(events []*hpEvent, n int) [][]*hpEvent {
+	n = max(1, min(n, len(events)))
+	lanes := make([][]*hpEvent, 0, n)
+	start := 0
+	for k := range n {
+		end := max(start, len(events)*(k+1)/n)
+		for end > start && end < len(events) && events[end].jobID == events[end-1].jobID {
+			end++
+		}
+		lanes = append(lanes, events[start:end:end])
+		start = end
+	}
+	return slices.DeleteFunc(lanes, func(lane []*hpEvent) bool { return len(lane) == 0 })
+}
+
+// A table needs extra lanes only while it is large.
+func (m *ManagerV2) pruneLanes() {
+	for key, ch := range m.state.channels {
+		if key.channel != m.channelName && m.state.batches-ch.usedInBatch > laneIdleBatches {
+			delete(m.state.channels, key)
+		}
+	}
 }
 
 type channelStatusError struct {
@@ -43,12 +91,19 @@ func (ch *hpChannel) fromEarlierUpload(lastRejectedOffset string) bool {
 	return err == nil && rejected <= uploadStart
 }
 
-// New columns don't need a reopen, unlike the classic path. Not recorded here: tables are prepared in parallel.
-func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, destConf *destConfig, table string, eventSchema whutils.ModelTableSchema, existing *hpChannel) (*hpChannel, error) {
+// Lanes split jobs by position, so a lane can get retried jobs below its committed offset.
+func (ch *hpChannel) startBelow(firstJobID int64) {
+	if start, err := strconv.ParseInt(ch.uploadStartOffset, 10, 64); err == nil && firstJobID <= start {
+		ch.uploadStartOffset = strconv.FormatInt(firstJobID-1, 10)
+	}
+}
+
+// New columns don't need a reopen, unlike the classic path. Not recorded here: lanes are prepared in parallel.
+func (m *ManagerV2) laneChannel(ctx context.Context, session warehouseSession, destConf *destConfig, table, name string, eventSchema whutils.ModelTableSchema, existing *hpChannel) (*hpChannel, error) {
 	if existing != nil && !existing.isBroken {
 		return existing, nil
 	}
-	ref := restapi.ChannelRef{PipeRef: restapi.DefaultPipe(destConf.Database, destConf.Namespace, table), Channel: m.channelName}
+	ref := restapi.ChannelRef{PipeRef: restapi.DefaultPipe(destConf.Database, destConf.Namespace, table), Channel: name}
 	ch, err := m.openChannel(ctx, ref, nil)
 	if isTableGone(err) {
 		// Dropped or replaced since its schema was cached, or not visible to the role: read and create it, then try once
@@ -62,6 +117,9 @@ func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, 
 	}
 	if isAuthError(err) {
 		return nil, fmt.Errorf("%w: %w", errAbort, err)
+	}
+	if err == nil && existing != nil {
+		ch.chunkRatio = existing.chunkRatio
 	}
 	return ch, err
 }
@@ -101,10 +159,11 @@ func (e *channelStatusError) Error() string {
 
 func (m *ManagerV2) recordChannel(table, name string, ch *hpChannel, err error) {
 	key := channelKey{table: table, channel: name}
-	if err != nil {
+	if err != nil || ch == nil {
 		delete(m.state.channels, key)
 		return
 	}
+	ch.usedInBatch = m.state.batches
 	m.state.channels[key] = ch
 }
 
