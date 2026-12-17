@@ -258,6 +258,11 @@ func TestMediatorConfigSubscriber(t *testing.T) {
 	})
 
 	t.Run("stop without any config releases wait", func(t *testing.T) {
+		pool, err := dockertest.NewPool("")
+		require.NoError(t, err)
+		postgresContainer, err := postgres.Setup(pool, t)
+		require.NoError(t, err)
+
 		for _, cancelParent := range []bool{false, true} {
 			t.Run(fmt.Sprintf("parent context ended: %t", cancelParent), func(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
@@ -265,6 +270,8 @@ func TestMediatorConfigSubscriber(t *testing.T) {
 				med := NewReportingMediator(ctx, config.New(), logger.NOP, "dummy-token", newPubSubBackendConfig(t, &pubsub.PublishSubscriber{}))
 				cs := mediatorConfigSubscriber(t, med)
 				released := waitReleased(cs)
+				// the reporter's sync loop waits for the first config, and Stop waits for the loop
+				med.DatabaseSyncer(types.SyncerConfig{ConnInfo: postgresContainer.DBDsn, Label: types.WarehouseReportingLabel})()
 				if cancelParent {
 					cancel()
 				}
