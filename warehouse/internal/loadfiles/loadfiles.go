@@ -325,10 +325,11 @@ func (lf *LoadFileGenerator) processNotifierResponseV2(ctx context.Context, ch <
 			return fmt.Errorf("unmarshalling response from notifier: %w", err)
 		}
 
-		if resp.Status == notifier.Aborted && resp.Error != nil {
+		// Fail the upload so that it is retried, otherwise it continues without the rows of this job.
+		if resp.Status == notifier.Aborted {
 			lf.Logger.Errorn("[WH]: Error in generating load files",
 				obskit.Error(resp.Error))
-			continue
+			return fmt.Errorf("generating load files for staging files %d to %d: %w", startId, endId, resp.Error)
 		}
 		if len(response.Output) == 0 {
 			lf.Logger.Errorn("[WH]: No LoadFiles returned by worker")

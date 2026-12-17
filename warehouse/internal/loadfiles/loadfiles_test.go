@@ -732,17 +732,38 @@ func TestV2CreateLoadFiles_Failure(t *testing.T) {
 		// Batch 1 should fail, batch 2 should succeed
 		stagingFiles[0].Location = "abort"
 
-		startID, endID, err := lf.CreateLoadFiles(ctx, &model.UploadJob{
+		job := &model.UploadJob{
 			Warehouse:    warehouse,
 			Upload:       upload,
 			StagingFiles: stagingFiles,
-		})
-		require.NoError(t, err)
+		}
 
-		require.Len(t, loadRepo.store, len(tables))
+		// The upload must not continue without the rows of the failed batch
+		startID, endID, err := lf.CreateLoadFiles(ctx, job)
+		require.ErrorContains(t, err, "staging file location is abort")
+		require.Zero(t, startID)
+		require.Zero(t, endID)
+		for _, file := range stagingFiles {
+			require.Equal(t, warehouseutils.StagingFileFailedState, stageRepo.store[file.ID].Status)
+		}
+
+		// A retry processes all the staging files again and replaces the load files of the first attempt
+		stagingFiles[0].Location = "s3://bucket/path/to/file/0"
+
+		startID, endID, err = lf.CreateLoadFiles(ctx, job)
+		require.NoError(t, err)
+		require.Len(t, loadRepo.store, 2*len(tables))
 		require.Equal(t, loadRepo.store[0].ID, startID)
 		require.Equal(t, loadRepo.store[len(loadRepo.store)-1].ID, endID)
-		require.Equal(t, loadRepo.store[0].TotalRows, 8)
+
+		var totalRows int
+		for _, loadFile := range loadRepo.store {
+			totalRows += loadFile.TotalRows
+		}
+		require.Equal(t, len(tables)*len(stagingFiles), totalRows)
+		for _, file := range stagingFiles {
+			require.Equal(t, warehouseutils.StagingFileSucceededState, stageRepo.store[file.ID].Status)
+		}
 	})
 
 	t.Run("worker failures for all", func(t *testing.T) {
@@ -778,7 +799,7 @@ func TestV2CreateLoadFiles_Failure(t *testing.T) {
 			Upload:       upload,
 			StagingFiles: stagingFiles,
 		})
-		require.EqualError(t, err, "no load files generated")
+		require.ErrorContains(t, err, "staging file location is abort")
 		require.Zero(t, startID)
 		require.Zero(t, endID)
 		require.Equal(t, warehouseutils.StagingFileFailedState, stageRepo.store[stagingFiles[0].ID].Status)
