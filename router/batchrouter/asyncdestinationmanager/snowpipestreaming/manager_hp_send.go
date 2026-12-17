@@ -9,7 +9,6 @@ import (
 	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/restapi"
@@ -22,8 +21,8 @@ func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sent
 	g.SetLimit(concurrencyLimit(m.config.uploadConcurrency))
 	for i, send := range sends {
 		g.Go(func() error {
-			res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, send.info.events, send.log)
-			send.info.events = nil // each event was released as it was sent
+			res, reopened := m.appendRows(ctx, send.ch, send.info, send.info.hpEvents, send.log)
+			send.info.hpEvents = nil // each event was released as it was sent
 			send.log().Debugn("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
 			results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
 			return nil
@@ -33,9 +32,10 @@ func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sent
 	return results
 }
 
-// Events are released once marshalled, so about one chunk is held at a time. After a failed append the rest is
-// still chunked, so rows to abort are aborted rather than retried.
-func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string, events []*event, log func() logger.Logger) (res tableResult, reopened *hpChannel) {
+// Events are released once their row is built, so about one chunk is held at a time. After a failed append the rest
+// is still chunked, so rows to abort are aborted rather than retried.
+func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, info *uploadInfo, events []*hpEvent, log func() logger.Logger) (res tableResult, reopened *hpChannel) {
+	table := info.tableName
 	var (
 		jobIDs                   = make([]int64, 0, len(events)) // by row number
 		handled                  int                             // rows passed to onChunk or onOversized
@@ -43,6 +43,8 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 		appendErr                error
 		oversized, unmarshalable []int64
 		marshalErr               error
+		row                      []byte
+		decoded                  = make(map[string]any)
 	)
 	onChunk := func(chunk restapi.Chunk) {
 		handled = chunk.Last + 1
@@ -67,18 +69,14 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 	})
 	for i, e := range events {
 		events[i] = nil
-		if e.dataErr != nil {
-			unmarshalable, marshalErr = append(unmarshalable, e.Metadata.JobID), e.dataErr
+		var err error
+		row, err = info.rows.build(row[:0], e, decoded)
+		if err != nil {
+			unmarshalable, marshalErr = append(unmarshalable, e.jobID), err
 			continue
 		}
 		// The job ID goes first: adding a row too large to wait for others sends it right away.
-		jobIDs = append(jobIDs, e.Metadata.JobID)
-		row, err := jsonrs.Marshal(e.Message.Data)
-		if err != nil {
-			jobIDs = jobIDs[:len(jobIDs)-1]
-			unmarshalable, marshalErr = append(unmarshalable, e.Metadata.JobID), err
-			continue
-		}
+		jobIDs = append(jobIDs, e.jobID)
 		stream.Add(row)
 	}
 	if err := stream.Flush(); err != nil { // the rows not chunked are retried

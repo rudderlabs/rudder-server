@@ -19,6 +19,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
@@ -39,6 +40,7 @@ import (
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/snowflake"
+	"github.com/rudderlabs/rudder-server/warehouse/slave"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -1547,19 +1549,39 @@ func TestManagerV2_compressionLevel(t *testing.T) {
 	}
 }
 
-func testHPEvents(table string, columns map[string]string, firstJobID int64, data []map[string]any) []*event {
-	events := make([]*event, len(data))
+// Events as reading their batch file returns them; job IDs count up from firstJobID.
+func testHPEvents(table string, columns map[string]string, firstJobID int64, data []map[string]any) []*hpEvent {
+	shared := testColumns(columns)
+	events := make([]*hpEvent, len(data))
 	for i, d := range data {
 		raw, err := jsonrs.Marshal(d)
 		if err != nil {
 			panic(err)
 		}
-		e := &event{}
-		e.Message.Metadata.Table, e.Message.Metadata.Columns, e.Metadata.JobID = table, columns, firstJobID+int64(i)
-		e.Message.Data, e.dataErr = decodeData(raw)
-		events[i] = e
+		events[i] = &hpEvent{data: raw, columns: shared, table: table, jobID: firstJobID + int64(i)}
 	}
 	return events
+}
+
+// testColumns returns the given columns as reading a batch file returns them.
+func testColumns(columns map[string]string) *hpColumns {
+	c := &hpColumns{}
+	for _, name := range slices.Sorted(maps.Keys(columns)) {
+		c.columns = append(c.columns, columnType{name: name, typ: columns[name]})
+	}
+	return c
+}
+
+// testUUIDTS is the time the batches of the tests that send tables without an upload were read.
+const testUUIDTS = "2026-11-03T09:00:05.000Z"
+
+// preparedInfo returns the table of the events, prepared as Upload prepares it against the schema of the events'
+// columns.
+func preparedInfo(tb testing.TB, m *ManagerV2, events []*hpEvent) *uploadInfo {
+	tb.Helper()
+	info := &uploadInfo{tableName: "TRACKS", hpEvents: events, jobIDs: lo.Map(events, func(e *hpEvent, _ int) int64 { return e.jobID }), uuidTS: testUUIDTS}
+	m.prepareEvents(info, schemaOfColumns(events))
+	return info
 }
 
 func TestResolveImport(t *testing.T) {
@@ -2059,12 +2081,136 @@ func TestIsConnectionRejected(t *testing.T) {
 func TestHPRows(t *testing.T) {
 	t.Run("values of a column of a type we can't map are sent as they are, not discarded, as classic sends them", func(t *testing.T) {
 		events := testHPEvents("T", map[string]string{"G": "string", "N": "int"}, 1, []map[string]any{{"G": "POINT(1 2)", "N": 1}})
-		info := &uploadInfo{tableName: "T", events: events}
+		info := &uploadInfo{tableName: "T", hpEvents: events, uuidTS: testUUIDTS}
 		require.Empty(t, newReadManager().prepareEvents(info, whutils.ModelTableSchema{"G": unsupportedDataTypePrefix + "GEOGRAPHY", "N": "int"}))
-		row, err := jsonrs.Marshal(events[0].Message.Data)
+		row, err := info.rows.build(nil, events[0], nil)
 		require.NoError(t, err)
 		require.Equal(t, `{"G":"POINT(1 2)","N":1}`, string(row))
 	})
+
+	t.Run("a discard has the event's id and received_at as converted, whatever the order of its columns", func(t *testing.T) {
+		m, info := readLine(t, hpLine("T", `{"ID":"int","RECEIVED_AT":"datetime","A":"string","Z":"string"}`, `{"ID":7,"RECEIVED_AT":"2026-12-10T09:00:00.000Z","A":"x","Z":"y"}`, 1))
+		discards := m.prepareEvents(info, whutils.ModelTableSchema{"ID": "string", "RECEIVED_AT": "datetime", "A": "int", "Z": "int"})
+		require.Len(t, discards, 2)
+		require.Equal(t, []string{"A", "Z"}, []string{discards[0].columnName, discards[1].columnName}, "in the order of their columns")
+		for _, d := range discards {
+			require.Equal(t, "7", d.rowID, "the id converted to the table's string column")
+			require.Equal(t, "2026-12-10T09:00:00.000Z", d.receivedAt)
+		}
+	})
+
+	// As on decoded events: converting it would fail on a value of no type.
+	t.Run("a null value of a column of another type is neither converted nor discarded", func(t *testing.T) {
+		// Between int and float: A is null, Z absent, B a bigint column that is null.
+		m, info := readLine(t, hpLine("T", `{"ID":"string","RECEIVED_AT":"datetime","A":"float","B":"float","Z":"int"}`, `{"A":null,"B":null,"ID":"7","RECEIVED_AT":"2026-12-10T09:00:00.000Z"}`, 1))
+		discards := m.prepareEvents(info, whutils.ModelTableSchema{"ID": "string", "RECEIVED_AT": "datetime", "A": "int", "B": "bigint", "Z": "float"})
+		require.Empty(t, discards, "a null value isn't converted, so it isn't discarded")
+		row, err := info.rows.build(nil, info.hpEvents[0], nil)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"A":null,"B":null,"ID":"7","RECEIVED_AT":"2026-12-10T09:00:00.000Z"}`, string(row), "Z stays absent")
+	})
+
+	t.Run("an event with a value that can't be decoded is aborted alone: no discards, no row, the error naming the column", func(t *testing.T) {
+		events := testHPEvents("T", map[string]string{"ID": "string", "N": "float", "S": "string"}, 1, []map[string]any{{"ID": "a"}, {"ID": "b"}})
+		events[0].data = []byte(`{"ID":"a","N":1e400,"S":"x"}`)
+		info := preparedInfo(t, newReadManager(), events)
+		_, err := info.rows.build(nil, events[0], nil)
+		require.ErrorContains(t, err, "decoding the value of N")
+		row, err := info.rows.build(nil, events[1], nil)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"ID":"b"}`, string(row))
+	})
+}
+
+// The reference the HP rows are checked against: every event decoded up front, as the classic path does.
+
+// refReadEvents reads the batch file's events as [Manager.eventsFromFile] does, uuid_ts set to uuidTS.
+func refReadEvents(tb testing.TB, path, uuidTS string) []*event {
+	tb.Helper()
+	b, err := os.ReadFile(path)
+	require.NoError(tb, err)
+	var events []*event
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(b), "\n"), "\n") {
+		var e event
+		require.NoError(tb, jsonrs.Unmarshal([]byte(line), &e))
+		e.setUUIDTimestamp(uuidTS)
+		events = append(events, &e)
+	}
+	return events
+}
+
+func refPrepareValuesHP(e *event, schema whutils.ModelTableSchema) {
+	for column, value := range e.Message.Data {
+		switch v := value.(type) {
+		case []any, map[string]any:
+			if schema[column] == jsonDataType {
+				continue
+			}
+			marshalled, err := jsonrs.Marshal(v)
+			if err != nil {
+				e.Message.Data[column] = nil
+				continue
+			}
+			e.Message.Data[column] = string(marshalled)
+		case string:
+			if schema[column] != jsonDataType {
+				continue
+			}
+			if raw, ok := rawJSONContainer(v); ok {
+				e.Message.Data[column] = raw
+			}
+		}
+	}
+}
+
+// refDiscards is [getDiscardedRecordsFromEvent], except that a null stays null and arrays are left native for
+// [refPrepareValuesHP] to prepare.
+func refDiscards(e *event, schema whutils.ModelTableSchema, table, formattedTS string) []discardInfo {
+	var discards []discardInfo
+	for column, actualType := range e.Message.Metadata.Columns {
+		expectedType, exists := schema[column]
+		if !exists || actualType == expectedType {
+			continue
+		}
+		value := e.Message.Data[column]
+		if value == nil {
+			continue
+		}
+		converted, err := slave.HandleSchemaChange(logger.NOP, expectedType, actualType, value)
+		if err == nil {
+			e.Message.Data[column] = converted
+			continue
+		}
+		e.Message.Data[column] = nil
+		rowID, idExists := e.Message.Data[whutils.ToProviderCase(whutils.SnowpipeStreaming, "id")]
+		receivedAt, receivedAtExists := e.Message.Data[whutils.ToProviderCase(whutils.SnowpipeStreaming, "received_at")]
+		if !idExists || !receivedAtExists {
+			continue
+		}
+		discards = append(discards, discardInfo{
+			tableName: table, columnName: column, columnValue: value, reason: err.Error(),
+			uuidTS: formattedTS, rowID: rowID, receivedAt: receivedAt,
+		})
+	}
+	return discards
+}
+
+// refPrepare returns the rows of a table's decoded events, nil for those that can't be marshalled, and their discards.
+func refPrepare(events []*event, schema whutils.ModelTableSchema, table, formattedTS string) ([][]byte, []discardInfo) {
+	var (
+		rows     [][]byte
+		discards []discardInfo
+	)
+	for _, e := range events {
+		discards = append(discards, refDiscards(e, schema, table, formattedTS)...)
+		refPrepareValuesHP(e, schema)
+		row, err := jsonrs.Marshal(e.Message.Data)
+		if err != nil {
+			row = nil
+		}
+		rows = append(rows, row)
+	}
+	return rows, discards
 }
 
 // columns and data are raw JSON; empty leaves them out.
@@ -2088,22 +2234,309 @@ func newReadManager() *ManagerV2 {
 	return &ManagerV2{base: &Manager{now: clock, logger: logger.NOP}, logger: logger.NOP, now: clock}
 }
 
+// diffBatch builds each table's rows from a batch file of the lines both as the HP path does and with the reference,
+// and requires the same rows (byte for byte, in order), discards (in any order) and table schemas.
+func diffBatch(t *testing.T, lines []string, schemas map[string]whutils.ModelTableSchema) {
+	t.Helper()
+	path := writeFile(t, strings.Join(lines, "\n")+"\n")
+	m := newReadManager()
+	events, uuidTS, err := m.readBatch(path, len(lines))
+	require.NoError(t, err)
+	require.Len(t, events, len(lines))
+	formattedTS := readTime.Format(misc.RFC3339Milli)
+	require.Equal(t, formattedTS, uuidTS)
+
+	ref := lo.GroupBy(refReadEvents(t, path, formattedTS), func(e *event) string { return e.Message.Metadata.Table })
+	infos := tablesToSend(events, uuidTS)
+	require.Len(t, infos, len(ref))
+	for _, info := range infos {
+		refEvents := ref[info.tableName]
+		slices.SortStableFunc(refEvents, func(a, b *event) int { return cmp.Compare(a.Metadata.JobID, b.Metadata.JobID) })
+		require.Equal(t, jobIDsOf(refEvents), info.jobIDs, "table %s", info.tableName)
+		require.Equal(t, schemaFromEvents(refEvents), info.eventsSchema, "table %s", info.tableName)
+		schema := schemas[info.tableName]
+
+		wantRows, wantDiscards := refPrepare(refEvents, schema, info.tableName, formattedTS)
+		discards := m.prepareEvents(info, schema)
+		require.Equal(t, discardRowsOf(t, wantDiscards), discardRowsOf(t, discards), "discards of table %s", info.tableName)
+
+		decoded := make(map[string]any) // reused, as lanes reuse it
+		for i, e := range info.hpEvents {
+			row, err := info.rows.build(nil, e, decoded)
+			if wantRows[i] == nil {
+				require.Error(t, err, "job %d", e.jobID)
+				continue
+			}
+			require.NoError(t, err, "job %d", e.jobID)
+			require.Equal(t, string(wantRows[i]), string(row), "row of job %d of table %s", e.jobID, info.tableName)
+		}
+	}
+}
+
+func discardRowsOf(t *testing.T, discards []discardInfo) []string {
+	t.Helper()
+	rows := lo.Map(discards, func(d discardInfo, _ int) string {
+		b, err := jsonrs.Marshal(discardRowHPOf(d))
+		require.NoError(t, err)
+		return string(b)
+	})
+	slices.Sort(rows)
+	return rows
+}
+
+// rowCase is a batch of one table, T, whose events have the given columns and data, JSON as written.
+type rowCase struct {
+	name    string
+	schema  whutils.ModelTableSchema
+	columns string // the events' columns, unless an event has its own
+	events  []rowEvent
+}
+
+type rowEvent struct {
+	columns string // the event's own columns, if any; "-" for none
+	data    string // "" for no data
+}
+
+// rowCases cover every kind of value the HP path builds rows of. Their id and received_at columns are never converted:
+// the reference converts columns in map order, so a discard could get them before or after (see TestHPRows).
+func rowCases() []rowCase {
+	typed := whutils.ModelTableSchema{
+		"ID": "string", "RECEIVED_AT": "datetime", "I": "int", "F": "float", "B": "boolean", "S": "string", "D": "datetime",
+		"J": "json", "T": "text", "BI": "bigint",
+	}
+	const typedColumns = `{"ID":"string","RECEIVED_AT":"datetime","I":"int","F":"float","B":"boolean","S":"string","D":"datetime","J":"json","T":"text","BI":"bigint"}`
+	with := func(overrides string) string { // the typed columns, some of them of another type
+		return strings.TrimSuffix(typedColumns, "}") + "," + strings.TrimPrefix(overrides, "{")
+	}
+	const ids = `"ID":"id-1","RECEIVED_AT":"2026-12-10T09:00:00.000Z"`
+	values := whutils.ModelTableSchema{"ID": "string", "RECEIVED_AT": "datetime", "S": "string", "N": "int", "J": "json", "J2": "json", "UUID_TS": "datetime"}
+	const valueColumns = `{"ID":"string","RECEIVED_AT":"datetime","S":"string","N":"int","J":"json","J2":"json"}`
+	return []rowCase{
+		{
+			name: "values of every type", schema: typed, columns: typedColumns,
+			events: []rowEvent{
+				{data: `{` + ids + `,"I":12,"F":1.5,"B":true,"S":"text","D":"2026-12-10T09:00:00Z","J":{"a":1},"T":"long text","BI":9007199254740993}`},
+				{data: `{` + ids + `,"I":-3,"F":-0.000001,"B":false,"S":"","D":"2026-12-10","J":[1,"two",null],"T":"","BI":-1}`},
+				{data: `{` + ids + `,"I":null,"F":null,"B":null,"S":null,"D":null,"J":null,"T":null,"BI":null}`},
+			},
+		},
+		{
+			name: "converted values", schema: typed,
+			events: []rowEvent{
+				{columns: with(`{"I":"float"}`), data: `{` + ids + `,"I":2.5}`},
+				{columns: with(`{"BI":"float"}`), data: `{` + ids + `,"BI":7.9}`},
+				{columns: with(`{"F":"int"}`), data: `{` + ids + `,"F":3}`},
+				{columns: with(`{"S":"int"}`), data: `{` + ids + `,"S":5}`},
+				{columns: with(`{"S":"float"}`), data: `{` + ids + `,"S":2.25}`},
+				{columns: with(`{"S":"boolean"}`), data: `{` + ids + `,"S":true}`},
+				{columns: with(`{"S":"datetime"}`), data: `{` + ids + `,"S":"2026-12-10T09:00:00Z"}`},
+				{columns: with(`{"S":"json"}`), data: `{` + ids + `,"S":{"b":2,"a":[1,{"z":null,"<":"&"}]}}`},
+				{columns: with(`{"S":"json"}`), data: `{` + ids + `,"S":[3, 2 ,1]}`},
+				{columns: with(`{"T":"int"}`), data: `{` + ids + `,"T":1e3}`},
+				{columns: with(`{"J":"int"}`), data: `{` + ids + `,"J":1}`},
+				{columns: with(`{"J":"float"}`), data: `{` + ids + `,"J":1.25}`},
+				{columns: with(`{"J":"boolean"}`), data: `{` + ids + `,"J":false}`},
+				{columns: with(`{"J":"string"}`), data: `{` + ids + `,"J":"abc \"quoted\" <b>"}`},
+				{columns: with(`{"J":"string"}`), data: `{` + ids + `,"J":"{\"x\":1}"}`},
+				{columns: with(`{"J":"string"}`), data: `{` + ids + `,"J":["a",{"b":1}]}`},
+				{columns: with(`{"J":"datetime"}`), data: `{` + ids + `,"J":"2026-12-10T09:00:00Z"}`},
+				{columns: with(`{"S":"int"}`), data: `{` + ids + `}`},                       // converted though absent: "<nil>"
+				{columns: with(`{"S":"int","J":"string"}`), data: `{` + ids + `,"S":null}`}, // and J absent: "\"<nil>\""
+			},
+		},
+		{
+			name: "discarded values", schema: typed,
+			events: []rowEvent{
+				{columns: with(`{"I":"string"}`), data: `{` + ids + `,"I":"12"}`},
+				{columns: with(`{"I":"boolean"}`), data: `{` + ids + `,"I":true}`},
+				{columns: with(`{"F":"string"}`), data: `{` + ids + `,"F":"1.5"}`},
+				{columns: with(`{"F":"int"}`), data: `{` + ids + `,"F":"not a number"}`},
+				{columns: with(`{"I":"float"}`), data: `{` + ids + `,"I":"2.5"}`},
+				{columns: with(`{"B":"string"}`), data: `{` + ids + `,"B":"true"}`},
+				{columns: with(`{"D":"string"}`), data: `{` + ids + `,"D":"yesterday"}`},
+				{columns: with(`{"D":"int","B":"int","I":"json"}`), data: `{` + ids + `,"D":1,"B":0,"I":{"a":[1,2]}}`},
+				{columns: with(`{"I":"string"}`), data: `{"ID":"id-2","I":"x"}`},                              // no received_at: not recorded
+				{columns: with(`{"I":"string"}`), data: `{"RECEIVED_AT":"2026-12-10T09:00:00.000Z","I":"x"}`}, // no id: not recorded
+				{columns: with(`{"I":"string"}`), data: `{"ID":null,"RECEIVED_AT":null,"I":"x"}`},
+				{columns: with(`{"I":"string"}`), data: `{"ID":7,"RECEIVED_AT":{"at":1},"I":"x"}`},
+				{columns: with(`{"I":"string","F":"boolean"}`), data: `{` + ids + `,"I":"x","F":true}`},
+			},
+		},
+		{
+			name: "prepared values", schema: values, columns: valueColumns,
+			events: []rowEvent{
+				{data: `{"S":["x",1,{"k":"v"}],"N":{"b":1,"a":2},"J":{"b":1,"a":[2,{"d":1,"c":null}]},"J2":[]}`},
+				{data: `{"S":[],"N":{},"J":{},"J2":[ ]}`},
+				{data: `{"S":{"html":"<a href=\"x\">&</a>","u":"\u2028é日本"},"J":{"html":"<&>","esc":"\u00e9\n\t\/"}}`},
+				{data: `{"S":[1.0,1e2,-0,0.10],"J":[1.0,1e2,-0,0.10],"J2":{"z":1, "a" : 2}}`},
+				{data: `{"J":"{\"a\":[1,2]}","J2":"[1, 2,\n 3]"}`},
+				{data: `{"J":" {\"b\":1,\"a\":\"<&>\"} ","J2":"\t[\"\u2028\"]\n"}`},
+				{data: `{"J":"{\"b\":1,\"a\":\"x y\"}","J2":"{\"html\":\"<b>\"}"}`},
+				{data: `{"J":"{\"a\":\"\\u00e9\\u0026\"}","J2":"[\"\\ud83d\\ude00\"]"}`},
+				{data: `{"J":"123","J2":"\"x\""}`},
+				{data: `{"J":"{\"a\":","J2":"{\"a\":1} x"}`},
+				{data: `{"J":"[1]x","J2":"plain"}`},
+				{data: `{"J":"","J2":"   "}`},
+				{data: `{"J":"\u00a0[1]\u00a0","J2":"\u2028{}"}`},
+				{data: `{"J":"{\"a\":1}","J2":"{\"\\u003c\":\"\\u2028\"}"}`},
+				{data: `{"J":"{\"a\":\"\u00e9\u003c\u003E\u0026\u2028\"}","J2":"\u005b\u0031\u005d"}`},
+				{data: `{"J":"[\"\ud83d\ude00\",\"\uD83D\uDE00\"]","J2":"{\"\u00e9\":\"\u2029\"}"}`},
+				{data: `{"J":"[\"\ud83d\"]","J2":"[\"\udc00\"]"}`},
+				{data: `{"J":"[\"\ud83d\u0041\"]","J2":"[\"\ud83d\ud83d\"]"}`},
+				{data: `{"J":"[\"\ud83d","J2":"[\"\u0041"}`},
+				{data: `{"J":"[\"\\u00zz\"]","J2":"{\"a\":\"\\u00zz\"}"}`},
+				{data: `{"J":"[\"<>&\"]","J2":"{\"a\" : \"<\"}"}`},
+				{data: "{\"J\":\"[\\\"\xff\\\"]\",\"J2\":\"{\\\"a\\\":\\\"\\\\u2028\\\"}\"}"},
+				{data: `{"J":"{\"a\":\"&\"}","J2":"[\">\"]"}`},
+				{data: `{"J":"{\"a\":\"<\"}","J2":"[\"x\",\"y\"]"}`},
+				{data: "{\"J\":\"{\\\"a\\\":\\\"\u2028\\\"}\",\"J2\":\"[\\\"\u2029\\\"]\"}"},
+				{data: `{"J":"{\"a\":\"\\\"&\\\\\"}","J2":"{\"b\":[1, 2]}"}`},
+				{data: `{"S":{"a":"x\"y\\z"},"N":["\"",{"\\":"\\\\"}]}`},
+				{data: `{"S":"{\"not\":\"parsed\"}","N":"[1]"}`},
+				{data: `{"OTHER":[1,2],"MORE":{"a":"b"},"LAST":"{\"a\":1}"}`},
+			},
+		},
+		{
+			name: "uuid_ts", schema: values,
+			events: []rowEvent{
+				{columns: `{"ID":"string","UUID_TS":"datetime"}`, data: `{"ID":"a"}`},
+				{columns: `{"ID":"string","UUID_TS":"datetime"}`, data: `{"ID":"b","UUID_TS":"2020-01-01T00:00:00Z"}`},
+				{columns: `{"ID":"string","UUID_TS":"datetime"}`, data: `{"UUID_TS":1,"ID":"c"}`},
+				{columns: `{"ID":"string","UUID_TS":"string"}`, data: `{"ID":"d"}`},
+				{columns: `{"ID":"string"}`, data: `{"ID":"e","UUID_TS":"kept"}`},
+				{columns: `{"UUID_TS":"datetime"}`, data: `{}`},
+				{columns: `{"UUID_TS":"datetime","ZZ":"string","AA":"string"}`, data: `{"MM":1}`},
+			},
+		},
+		{
+			name: "strings", schema: values, columns: valueColumns,
+			events: []rowEvent{
+				{data: `{"S":"plain ascii ~!@#$%^*()_+-=[]{}|;':,./?"}`},
+				{data: `{"S":"html <b> & </b>"}`},
+				{data: `{"S":"\u003chtml\u003e \u0026"}`},
+				{data: `{"S":"escapes \" \\ \/ \b \f \n \r \t"}`},
+				{data: `{"S":"quote \"","J":"backslash \\","N":"slash \/","J2":"newline \n"}`},
+				{data: `{"S":"backspace \b","J":"form feed \f","N":"return \r","J2":"tab \t"}`},
+				{data: `{"S":"\u0008","J":"\u000c","N":"\u000a","J2":"\u0009"}`},
+				{data: `{"S":"\u000d","J":"\u0022","N":"\u005c","J2":"\u002f"}`},
+				{data: `{"S":"\u003e","J":"\u003E","N":"\u2029","J2":"\u0041"}`},
+				{data: `{"S":"controls \u0000 \u0001 \u001f \u007f \u0008 \u000c"}`},
+				{data: `{"S":"\u00e9 é 日本語 \ud83d\ude00 😀"}`},
+				{data: `{"S":"separators \u2028 \u2029  "}`},
+				{data: `{"S":"lone surrogate \ud800 x","N":"\udc00"}`},
+				{data: `{"S":"replacement \ufffd �"}`},
+				{data: `{"S":"upper \u00E9 \u003C"}`},
+				{data: "{\"S\":\"invalid utf-8 \xff\xfe end\",\"J\":\"[\\\"\xc3\x28\\\"]\"}"},
+				{data: "{\"S\":\"raw del \x7f\"}"},
+			},
+		},
+		{
+			name: "numbers", schema: values, columns: valueColumns,
+			events: []rowEvent{
+				{data: `{"N":0,"S":-0,"J":[0.0,-0.0,1.0,1.50,100,1e2,1E2,1e+2,1.5e-3]}`},
+				{data: `{"N":123456789012345,"S":1234567890123456,"J":[12345678901234567,123456789012345678901,9007199254740993]}`},
+				{data: `{"N":0.1,"S":0.000001,"J":[0.0000001,1e-7,1e21,1e20,999999999999999999999,1.7976931348623157e308]}`},
+				{data: `{"N":-1.25e-10,"S":3.141592653589793,"J":[5e-324,2.2250738585072014e-308,-1e-6]}`},
+			},
+		},
+		{
+			name: "keys", schema: values, columns: valueColumns,
+			events: []rowEvent{
+				{data: `{"S":"1","N":2,"ID":"z","J":3}`},
+				{data: `{"S":"first","S":"last","N":1,"N":{"a":1}}`},
+				{data: `{"S\u0041":"escaped key","ÉTÉ":1,"日本":2,"a<b":3,"\u00e9":4,"":5}`},
+				{data: "{\"bad \xff key\":1,\"S\":2}"},
+				{data: `{"J":{"b":1,"a":2,"a":3},"S":{"\u0062":1,"a":2}}`},
+				{data: ` { "S" : "spaced" , "N" : [ 1 , 2 ] , "J" : { "b" : 1 , "a" : 2 } } `},
+				{data: "{\t\"S\":\r\"cr\"\t}"},
+			},
+		},
+		{
+			name: "empty and null data", schema: values,
+			events: []rowEvent{
+				{columns: `{"S":"string"}`, data: `{}`},
+				{columns: `{"S":"string"}`, data: `null`},
+				{columns: `{"S":"string"}`},
+				{columns: "-", data: `{"S":"no columns"}`},
+				{columns: `null`, data: `{"S":"null columns"}`},
+				{columns: `{}`, data: `{"S":"empty columns"}`},
+			},
+		},
+		{
+			name: "nested", schema: values, columns: valueColumns,
+			events: []rowEvent{
+				{data: `{"J":` + strings.Repeat(`{"a":[`, 100) + `1` + strings.Repeat(`]}`, 100) + `,"S":` + strings.Repeat(`[`, 200) + strings.Repeat(`]`, 200) + `}`},
+				{data: `{"J":{"z":{"y":{"x":[{"b":1,"a":2},{"d":[],"c":{}}]}}},"S":{"z":{"b":1,"a":2}}}`},
+			},
+		},
+		{
+			name: "large values", schema: values, columns: valueColumns,
+			events: []rowEvent{
+				{data: `{"S":"` + strings.Repeat("abcdefghij", 600_000) + `","J":"[1,\"<x>\"]"}`},
+				{data: `{"J":[` + strings.Repeat(`{"k":"v","n":1.5},`, 100_000) + `{}],"S":{"t":"` + strings.Repeat("é&", 100_000) + `"}}`},
+			},
+		},
+	}
+}
+
+func TestHPRowsMatchDecodedEvents(t *testing.T) {
+	for _, c := range rowCases() {
+		t.Run(c.name, func(t *testing.T) {
+			lines := make([]string, len(c.events))
+			for i, e := range c.events {
+				columns := cmp.Or(e.columns, c.columns)
+				if columns == "-" {
+					columns = ""
+				}
+				lines[i] = hpLine("T", columns, e.data, int64(i+1))
+			}
+			diffBatch(t, lines, map[string]whutils.ModelTableSchema{"T": c.schema})
+		})
+	}
+	t.Run("tables", func(t *testing.T) {
+		lines := []string{
+			hpLine("B", `{"ID":"string","UUID_TS":"datetime"}`, `{"ID":"b1"}`, 5),
+			hpLine("A", `{"ID":"string","N":"float"}`, `{"ID":"a1","N":1}`, 9),
+			hpLine("B", `{"ID":"string","UUID_TS":"datetime"}`, `{"ID":"b1"}`, 2),
+			hpLine("A", `{"ID":"string","N":"int"}`, `{"ID":"a2","N":2}`, 3),
+			hpLine("C", `{"ID":"json"}`, `{"ID":"{\"k\":1}"}`, 4),
+			hpLine("C", `{"ID":"json"}`, `{"ID":"{\"k\": 1}"}`, 1),
+			hpLine("C", `{"ID":"json"}`, `{"ID":"{\"k\":1}"}`, 7),
+		}
+		diffBatch(t, lines, map[string]whutils.ModelTableSchema{
+			"A": {"ID": "string", "N": "int"},
+			"B": {"ID": "string", "UUID_TS": "datetime"},
+			"C": {"ID": "json"},
+		})
+	})
+}
+
+// readLine reads a batch file of the one line with a [newReadManager], and returns the manager and the line's table.
+func readLine(t *testing.T, line string) (*ManagerV2, *uploadInfo) {
+	t.Helper()
+	m := newReadManager()
+	events, uuidTS, err := m.readBatch(writeFile(t, line+"\n"), 1)
+	require.NoError(t, err)
+	return m, tablesToSend(events, uuidTS)[0]
+}
+
 func TestReadBatch(t *testing.T) {
 	m := newReadManager()
-	read := func(t *testing.T, content string) ([]*event, error) {
+	read := func(t *testing.T, content string) ([]*hpEvent, error) {
 		t.Helper()
-		return m.readBatch(writeFile(t, content), 0)
+		events, _, err := m.readBatch(writeFile(t, content), 0)
+		return events, err
 	}
 	t.Run("lines as a scanner splits them", func(t *testing.T) {
 		events, err := read(t, hpLine("T", `{"A":"int"}`, `{"A":1}`, 1)+"\r\n"+hpLine("U", "", `{"B":2}`, 2)+"\n"+hpLine("T", `{"A":"int"}`, "", 3))
 		require.NoError(t, err)
 		require.Len(t, events, 3)
-		require.Equal(t, []int64{1, 2, 3}, jobIDsOf(events))
-		require.Equal(t, []string{"T", "U", "T"}, lo.Map(events, func(e *event, _ int) string { return e.Message.Metadata.Table }))
-		require.Equal(t, map[string]any{"A": 1.0}, events[0].Message.Data)
-		require.Equal(t, map[string]string{"A": "int"}, events[2].Message.Metadata.Columns)
-		require.Nil(t, events[1].Message.Metadata.Columns)
-		require.Nil(t, events[2].Message.Data)
+		require.Equal(t, []int64{1, 2, 3}, lo.Map(events, func(e *hpEvent, _ int) int64 { return e.jobID }))
+		require.Equal(t, []string{"T", "U", "T"}, lo.Map(events, func(e *hpEvent, _ int) string { return e.table }))
+		require.Equal(t, `{"A":1}`, string(events[0].data))
+		require.Same(t, events[0].columns, events[2].columns, "the same columns are shared")
+		require.Nil(t, events[1].columns)
+		require.Nil(t, events[2].data)
 	})
 	t.Run("lines longer than a block, in many blocks", func(t *testing.T) {
 		big := strings.Repeat("x", readBlockBytes+1000)
@@ -2119,33 +2552,29 @@ func TestReadBatch(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, events, len(lines))
 		for i, e := range events {
-			require.Equal(t, int64(i), e.Metadata.JobID)
+			require.Equal(t, int64(i), e.jobID)
 		}
-		require.Equal(t, big, events[7].Message.Data["S"])
+		require.Len(t, events[7].data, len(big)+8)
 	})
-	t.Run("uuid_ts is set to the time the batch was read", func(t *testing.T) {
-		events, err := read(t, hpLine("T", `{"UUID_TS":"datetime"}`, `{"UUID_TS":"x"}`, 1)+"\n"+hpLine("T", `{"UUID_TS":"datetime"}`, "", 2))
+	t.Run("columns by name, as decoding them into a map returns them, their names shared", func(t *testing.T) {
+		events, err := read(t, hpLine("T", `{"B":"string","A":"int","B":"float"}`, "", 1)+"\n"+hpLine("T", `{"A":"int","C":"string"}`, "", 2))
 		require.NoError(t, err)
-		ts := readTime.Format(misc.RFC3339Milli)
-		require.Equal(t, map[string]any{"UUID_TS": ts}, events[0].Message.Data)
-		require.Equal(t, map[string]any{"UUID_TS": ts}, events[1].Message.Data)
-	})
-	t.Run("a value that can't be decoded fails its event alone", func(t *testing.T) {
-		events, err := read(t, hpLine("T", `{"A":"float"}`, `{"A":1e400,"B":1}`, 1)+"\n"+hpLine("T", `{"A":"float"}`, `{"A":1}`, 2))
-		require.NoError(t, err)
-		require.Len(t, events, 2)
-		require.ErrorContains(t, events[0].dataErr, "decoding the value of A: ")
-		require.NoError(t, events[1].dataErr)
+		require.Equal(t, []columnType{{name: "A", typ: "int"}, {name: "B", typ: "float"}}, events[0].columns.columns, "the last of the same name")
+		require.Equal(t, []columnType{{name: "A", typ: "int"}, {name: "C", typ: "string"}}, events[1].columns.columns)
+		require.Same(t, unsafe.StringData(events[0].columns.columns[0].name), unsafe.StringData(events[1].columns.columns[0].name),
+			"the columns read by a decoder share their names")
 	})
 	t.Run("a missing file or a line the classic path can't read either fails the batch", func(t *testing.T) {
-		_, err := m.readBatch(filepath.Join(t.TempDir(), "none"), 0)
+		_, _, err := m.readBatch(filepath.Join(t.TempDir(), "none"), 0)
 		require.Error(t, err)
 		for _, content := range []string{
 			`{"message":` + "\n",
 			hpLine("T", "", `{}`, 1) + "\n\n" + hpLine("T", "", `{}`, 2) + "\n", // an empty line
 			hpLine("T", "", `[1]`, 1) + "\n",
+			hpLine("T", "", `"x"`, 1) + "\n",
 			hpLine("T", `{"A":1}`, `{}`, 1) + "\n",
 			`{"metadata":{"job_id":1.5}}` + "\n",
+			`{"message":{"metadata":{"table":1}}}` + "\n",
 		} {
 			_, err := read(t, content)
 			require.Error(t, err, content)

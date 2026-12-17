@@ -17,7 +17,6 @@ import (
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/restapi"
 	"github.com/rudderlabs/rudder-server/utils/misc"
-	"github.com/rudderlabs/rudder-server/warehouse/slave"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -123,7 +122,7 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncUploadInput
 		m.logger.Warnn("Failed to create snowflake client", obskit.Error(err))
 		return m.abortJobs(asyncDest, err.Error())
 	}
-	events, err := m.readBatch(asyncDest.FileName, len(asyncDest.ImportingJobIDs))
+	events, uuidTS, err := m.readBatch(asyncDest.FileName, len(asyncDest.ImportingJobIDs))
 	if err != nil {
 		return m.abortJobs(asyncDest, fmt.Errorf("reading events from file: %w", err).Error())
 	}
@@ -131,7 +130,7 @@ func (m *ManagerV2) Upload(_ context.Context, asyncDest *common.AsyncUploadInput
 	session := m.acquireSession(ctx, &destConf)
 	defer m.releaseSession(ctx, session) // before the state is unlocked
 
-	infos := tablesToSend(events)
+	infos := tablesToSend(events, uuidTS)
 	m.readNamespace(ctx, session, destConf.Namespace, append(lo.Map(infos, func(info *uploadInfo, _ int) string { return info.tableName }), discardsTable()))
 
 	var (
@@ -206,7 +205,7 @@ func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession,
 
 // Lazy: most tables log once, when sent.
 func (m *ManagerV2) tableLogger(info *uploadInfo) func() logger.Logger {
-	events, jobIDs := len(info.events), info.jobIDs // read now: the events are released while sending
+	events, jobIDs := len(info.hpEvents), info.jobIDs // read now: the events are released while sending
 	return sync.OnceValue(func() logger.Logger {
 		return m.logger.Withn(
 			append([]logger.Field{
@@ -267,61 +266,19 @@ func failedTable(log logger.Logger, info *uploadInfo, err error) *tableResult {
 	return &tableResult{failedJobs: info.jobIDs, failedReason: err.Error()}
 }
 
-// Undecodable events are left as is, to be aborted when the table is sent.
+// Values that don't match the table's columns become discards.
 func (m *ManagerV2) prepareEvents(info *uploadInfo, schema whutils.ModelTableSchema) []discardInfo {
 	formattedTS := m.now().Format(misc.RFC3339Milli)
-	schema = typedColumns(schema)
+	info.rows = newHPRows(typedColumns(schema), info.uuidTS)
 	var discards []discardInfo
-	for _, e := range info.events {
-		if e.dataErr != nil {
-			continue
-		}
-		if e.Message.Data == nil && convertsColumns(e, schema) {
-			e.Message.Data = make(map[string]any) // absent data, which converted values are set in
-		}
-		discards = append(discards, discardsOf(m.logger, e, schema, info.tableName, formattedTS)...)
-		prepareValuesHP(e, schema)
+	for _, e := range info.hpEvents {
+		discards = append(discards, info.rows.prepareEvent(m.logger, e, info.tableName, formattedTS)...)
 	}
 	return discards
 }
 
-// Classic's rules (getDiscardedRecordsFromEvent), except that a null stays null and slices aren't marshalled: HP stores them as text.
-func discardsOf(log logger.Logger, e *event, schema whutils.ModelTableSchema, table, formattedTS string) []discardInfo {
-	var discards []discardInfo
-	for column, actual := range e.Message.Metadata.Columns {
-		expected, ok := schema[column]
-		value := e.Message.Data[column]
-		if !ok || actual == expected || value == nil {
-			continue
-		}
-		converted, err := slave.HandleSchemaChange(log, expected, actual, value)
-		if err == nil {
-			e.Message.Data[column] = converted
-			continue
-		}
-		e.Message.Data[column] = nil
-		rowID, idExists := e.Message.Data[whutils.ToProviderCase(whutils.SnowpipeStreaming, "id")]
-		receivedAt, receivedAtExists := e.Message.Data[whutils.ToProviderCase(whutils.SnowpipeStreaming, "received_at")]
-		if idExists && receivedAtExists {
-			discards = append(discards, discardInfo{
-				tableName: table, columnName: column, columnValue: value, reason: err.Error(),
-				uuidTS: formattedTS, rowID: rowID, receivedAt: receivedAt,
-			})
-		}
-	}
-	return discards
-}
-
-func convertsColumns(e *event, schema whutils.ModelTableSchema) bool {
-	for column, actual := range e.Message.Metadata.Columns {
-		if expected, ok := schema[column]; ok && actual != expected {
-			return true
-		}
-	}
-	return false
-}
-
-// No job belongs to the discards table, so its offsets are the channel's own sequence.
+// No job belongs to the discards table, so its offsets are the channel's own sequence. sent is false when every
+// discard was too large to send.
 func (m *ManagerV2) sendDiscards(ctx context.Context, session warehouseSession, destConf *destConfig, discards []discardInfo) (imported *importInfo, sent bool, err error) {
 	table := discardsTable()
 	if _, err := m.ensureSchema(ctx, session, destConf.Namespace, table, discardsSchema()); err != nil {
