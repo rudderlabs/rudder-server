@@ -494,9 +494,11 @@ func (lf *LoadFileGenerator) groupBySize(files []*model.StagingFile, maxSizeMB i
 	maxTable := lo.Reduce(files, func(acc tableSizeResult, file *model.StagingFile, _ int) tableSizeResult {
 		for tableName, size := range file.BytesPerTable {
 			acc.sizes[tableName] += size
-			if acc.sizes[tableName] > acc.size {
+			// Break ties by name. Map order is random and the order of the files must not change between attempts,
+			// because the names of datalake load files depend on it.
+			if total := acc.sizes[tableName]; total > acc.size || (total == acc.size && tableName < acc.name) {
 				acc.name = tableName
-				acc.size = acc.sizes[tableName]
+				acc.size = total
 			}
 		}
 		return acc
