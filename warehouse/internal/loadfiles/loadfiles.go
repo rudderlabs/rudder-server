@@ -23,6 +23,7 @@ import (
 	schemarepository "github.com/rudderlabs/rudder-server/warehouse/integrations/datalake/schema-repository"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/repo"
+	"github.com/rudderlabs/rudder-server/warehouse/logfield"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -328,8 +329,10 @@ func (lf *LoadFileGenerator) processNotifierResponseV2(ctx context.Context, ch <
 		// Fail the upload so that it is retried, otherwise it continues without the rows of this job.
 		if resp.Status == notifier.Aborted {
 			lf.Logger.Errorn("[WH]: Error in generating load files",
+				logger.NewIntField(logfield.UploadJobID, job.Upload.ID),
+				logger.NewIntSliceField("stagingFileIDs", repo.StagingFileIDs(chunk)),
 				obskit.Error(resp.Error))
-			return fmt.Errorf("generating load files for staging files %d to %d: %w", startId, endId, resp.Error)
+			return fmt.Errorf("generating load files: %w", resp.Error)
 		}
 		if len(response.Output) == 0 {
 			lf.Logger.Errorn("[WH]: No LoadFiles returned by worker")
