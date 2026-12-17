@@ -374,7 +374,8 @@ func (rs *Redshift) createSchema(ctx context.Context) (err error) {
 	return err
 }
 
-func (rs *Redshift) generateManifest(ctx context.Context, tableName string) (string, error) {
+// generateManifest uploads the manifest of the table's load files, and returns its location and theirs.
+func (rs *Redshift) generateManifest(ctx context.Context, tableName string) (manifestLocation string, loadFileLocations []string, err error) {
 	metadata, err := rs.Uploader.GetLoadFilesMetadata(
 		ctx,
 		warehouseutils.GetLoadFilesOptions{
@@ -382,7 +383,7 @@ func (rs *Redshift) generateManifest(ctx context.Context, tableName string) (str
 		},
 	)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	loadFiles := warehouseutils.GetS3Locations(metadata)
 
@@ -405,7 +406,7 @@ func (rs *Redshift) generateManifest(ctx context.Context, tableName string) (str
 		Entries: entries,
 	})
 	if err != nil {
-		return "", fmt.Errorf("marshalling manifest: %v", err)
+		return "", nil, fmt.Errorf("marshalling manifest: %v", err)
 	}
 
 	tmpDirPath, err := misc.GetTmpDir()
@@ -416,7 +417,7 @@ func (rs *Redshift) generateManifest(ctx context.Context, tableName string) (str
 	localManifestPath := tmpDirPath + "/" + misc.RudderRedshiftManifests + "/" + misc.FastUUID().String()
 	err = os.MkdirAll(filepath.Dir(localManifestPath), os.ModePerm)
 	if err != nil {
-		return "", fmt.Errorf("creating manifest directory: %v", err)
+		return "", nil, fmt.Errorf("creating manifest directory: %v", err)
 	}
 
 	defer func() {
@@ -425,17 +426,17 @@ func (rs *Redshift) generateManifest(ctx context.Context, tableName string) (str
 
 	err = os.WriteFile(localManifestPath, manifestJSON, 0o644)
 	if err != nil {
-		return "", fmt.Errorf("writing manifest to file: %v", err)
+		return "", nil, fmt.Errorf("writing manifest to file: %v", err)
 	}
 
 	file, err := os.Open(localManifestPath)
 	if err != nil {
-		return "", fmt.Errorf("opening manifest file: %v", err)
+		return "", nil, fmt.Errorf("opening manifest file: %v", err)
 	}
 	defer func() { _ = file.Close() }()
 
 	if err := testconfig.CheckDestinationStorage(rs.conf, rs.stats, &rs.Warehouse.Destination, warehouseutils.S3, rs.Uploader.UseRudderStorage()); err != nil {
-		return "", fmt.Errorf("creating uploader: %w", err)
+		return "", nil, fmt.Errorf("creating uploader: %w", err)
 	}
 	uploader, err := filemanager.New(&filemanager.Settings{
 		Provider: warehouseutils.S3,
@@ -448,7 +449,7 @@ func (rs *Redshift) generateManifest(ctx context.Context, tableName string) (str
 		Conf: rs.conf,
 	})
 	if err != nil {
-		return "", fmt.Errorf("creating uploader: %w", err)
+		return "", nil, fmt.Errorf("creating uploader: %w", err)
 	}
 
 	uploadOutput, err := uploader.Upload(
@@ -458,10 +459,10 @@ func (rs *Redshift) generateManifest(ctx context.Context, tableName string) (str
 		misc.FastUUID().String(),
 	)
 	if err != nil {
-		return "", fmt.Errorf("uploading manifest file: %w", err)
+		return "", nil, fmt.Errorf("uploading manifest file: %w", err)
 	}
 
-	return uploadOutput.Location, nil
+	return uploadOutput.Location, lo.Map(loadFiles, func(loadFile warehouseutils.LoadFile, _ int) string { return loadFile.Location }), nil
 }
 
 func (rs *Redshift) dropStagingTables(ctx context.Context, stagingTableNames []string) {
@@ -617,19 +618,14 @@ func (rs *Redshift) copyIntoLoadTable(
 	stagingTableName string,
 	strKeys []string,
 ) error {
-	var tempAccessKeyId, tempSecretAccessKey, token string
-	var err error
-	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination)
-	if err != nil {
-		return fmt.Errorf("getting temporary s3 credentials: %w", err)
-	}
-
 	var manifestSQL, s3Location, region string
+	var readLocations []string // the objects COPY reads, which the credentials are limited to
 	if rs.config.loadByFolderPath {
 		objectLocation, err := rs.Uploader.GetSampleLoadFileLocation(ctx, tableName)
 		if err != nil {
 			return fmt.Errorf("getting sample load file location: %w", err)
 		}
+		readLocations = []string{objectLocation}
 
 		s3Location, region = warehouseutils.GetS3Location(objectLocation)
 		if region == "" {
@@ -639,14 +635,24 @@ func (rs *Redshift) copyIntoLoadTable(
 	} else {
 		manifestSQL = "MANIFEST"
 
-		manifestLocation, err := rs.generateManifest(ctx, tableName)
+		manifestLocation, loadFileLocations, err := rs.generateManifest(ctx, tableName)
 		if err != nil {
 			return fmt.Errorf("generating manifest: %w", err)
 		}
+		readLocations = append([]string{manifestLocation}, loadFileLocations...)
 		s3Location, region = warehouseutils.GetS3Location(manifestLocation)
 		if region == "" {
 			region = "us-east-1"
 		}
+	}
+
+	scope, err := warehouseutils.NewS3ReadScope(readLocations...)
+	if err != nil {
+		return fmt.Errorf("scoping temporary s3 credentials: %w", err)
+	}
+	tempAccessKeyId, tempSecretAccessKey, token, err := warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination, scope)
+	if err != nil {
+		return fmt.Errorf("getting temporary s3 credentials: %w", err)
 	}
 
 	sortedColumnNames := warehouseutils.JoinWithFormatting(strKeys, func(_ int, name string) string {
@@ -1436,8 +1442,11 @@ func (rs *Redshift) Connect(ctx context.Context, warehouse model.Warehouse) (cli
 }
 
 func (rs *Redshift) TestLoadTable(ctx context.Context, location, tableName string, _ map[string]any, format string) (err error) {
-	var tempAccessKeyId, tempSecretAccessKey, token string
-	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination)
+	scope, err := warehouseutils.NewS3ReadScope(location)
+	if err != nil {
+		return fmt.Errorf("scoping temporary s3 credentials: %w", err)
+	}
+	tempAccessKeyId, tempSecretAccessKey, token, err := warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination, scope)
 	if err != nil {
 		rs.logger.Errorn("RS: Failed to create temp credentials before copying",
 			logger.NewStringField(logfield.TableName, tableName),

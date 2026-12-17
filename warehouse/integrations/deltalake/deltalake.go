@@ -730,14 +730,14 @@ func (d *Deltalake) copyIntoLoadTable(
 	tableSchemaInUpload model.TableSchema,
 	tableSchemaAfterUpload model.TableSchema,
 ) error {
-	auth, err := d.authQuery()
-	if err != nil {
-		return fmt.Errorf("getting auth query: %w", err)
-	}
-
 	objectsLocation, err := d.Uploader.GetSampleLoadFileLocation(ctx, tableName)
 	if err != nil {
 		return fmt.Errorf("getting sample load file location: %w", err)
+	}
+
+	auth, err := d.authQuery(objectsLocation)
+	if err != nil {
+		return fmt.Errorf("getting auth query: %w", err)
 	}
 
 	loadFolder := d.getLoadFolder(objectsLocation)
@@ -993,13 +993,16 @@ func (d *Deltalake) sortedColumnNames(tableSchemaInUpload model.TableSchema, sor
 
 // authQuery return authentication for AWS STS and SSE-C encryption
 // STS authentication is only supported with S3A client.
-func (d *Deltalake) authQuery() (string, error) {
+// readLocation is an object the query reads: the credentials only read the folder that holds it.
+func (d *Deltalake) authQuery(readLocation string) (string, error) {
 	if d.ObjectStorage != warehouseutils.S3 || !d.canUseAuth() {
 		return "", nil
 	}
-	var tempAccessKeyId, tempSecretAccessKey, token string
-	var err error
-	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&d.Warehouse.Destination)
+	scope, err := warehouseutils.NewS3ReadScope(readLocation)
+	if err != nil {
+		return "", fmt.Errorf("scoping temporary s3 credentials: %w", err)
+	}
+	tempAccessKeyId, tempSecretAccessKey, token, err := warehouseutils.GetTemporaryS3Cred(&d.Warehouse.Destination, scope)
 	if err != nil {
 		return "", fmt.Errorf("getting temporary s3 credentials: %w", err)
 	}
@@ -1366,7 +1369,7 @@ func (d *Deltalake) Connect(_ context.Context, warehouse model.Warehouse) (wareh
 
 // LoadTestTable loads the test table
 func (d *Deltalake) TestLoadTable(ctx context.Context, location, tableName string, _ map[string]any, format string) error {
-	auth, err := d.authQuery()
+	auth, err := d.authQuery(location)
 	if err != nil {
 		return fmt.Errorf("auth query: %w", err)
 	}

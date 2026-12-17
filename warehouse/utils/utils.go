@@ -676,7 +676,15 @@ func CreateAWSSessionConfig(destination *backendconfig.DestinationT, serviceName
 	}, nil
 }
 
-func GetTemporaryS3Cred(destination *backendconfig.DestinationT) (string, string, string, error) {
+// GetTemporaryS3Cred mints the short-lived credentials a warehouse COPY reads its objects with. They leave the
+// process: they are written into SQL sent to a host the workspace chooses, which may not be a real warehouse.
+//
+// Credentials of RudderStack-owned identities (rudder storage, and the shared S3 copy user for destinations
+// without their own role or keys) are therefore limited to scope, so they read nothing but the objects of this
+// command. Credentials of the customer's own role or keys are returned as before: they only reach the
+// customer's own objects.
+func GetTemporaryS3Cred(destination *backendconfig.DestinationT, scope S3ReadScope) (string, string, string, error) {
+	ctx := context.Background()
 	sessionConfig, err := CreateAWSSessionConfig(destination, s3v2.ServiceID)
 	if err != nil {
 		return "", "", "", err
@@ -692,24 +700,86 @@ func GetTemporaryS3Cred(destination *backendconfig.DestinationT) (string, string
 			return "", "", "", fmt.Errorf("bucketName not found in destination config")
 		}
 
-		region, err := awsutil.GetRegionFromBucket(context.Background(), bucketName, misc.GetRegionHint())
+		region, err := awsutil.GetRegionFromBucket(ctx, bucketName, misc.GetRegionHint())
 		if err != nil {
 			return "", "", "", fmt.Errorf("failed to fetch AWS region for bucket: %w", err)
 		}
 		sessionConfig.Region = region
 	}
 
-	awsConfig, err := awsutil.CreateAWSConfig(context.Background(), sessionConfig)
+	if !usesRudderStackCredentials(destination) {
+		return customerTemporaryS3Cred(ctx, sessionConfig)
+	}
+
+	policy, err := scope.policy()
 	if err != nil {
 		return "", "", "", err
 	}
+	if misc.IsConfiguredToUseRudderObjectStorage(destination.Config) {
+		// On EKS the default chain is IRSA, and awsutil passes the policy to the web identity exchange.
+		sessionConfig.SessionPolicy = policy
+		awsConfig, err := awsutil.CreateAWSConfig(ctx, sessionConfig)
+		if err == nil {
+			creds, err := awsConfig.Credentials.Retrieve(ctx)
+			if err != nil {
+				return "", "", "", fmt.Errorf("retrieving temporary credentials: %w", err)
+			}
+			return creds.AccessKeyID, creds.SecretAccessKey, creds.SessionToken, nil
+		}
+		if !errors.Is(err, awsutil.ErrSessionPolicyNotApplied) {
+			return "", "", "", err
+		}
+		// Not IRSA, e.g. access keys in the environment: scoped below like the copy user's keys.
+		sessionConfig.SessionPolicy = ""
+	}
+	awsConfig, err := awsutil.CreateAWSConfig(ctx, sessionConfig)
+	if err != nil {
+		return "", "", "", err
+	}
+	return federationToken(ctx, awsConfig, destination.ID, policy)
+}
 
-	// Role-based auth and the rudder-storage flow (which authenticates via the
-	// AWS SDK default credential chain / pod identity) already yield temporary
-	// credentials that include a session token — retrieve them directly. Only
-	// long-term static keys need an explicit GetSessionToken.
-	if sessionConfig.RoleBasedAuth || misc.IsConfiguredToUseRudderObjectStorage(destination.Config) {
-		creds, err := awsConfig.Credentials.Retrieve(context.Background())
+// usesRudderStackCredentials is true when the destination's objects are read with a RudderStack-owned
+// identity, see CreateAWSSessionConfig.
+func usesRudderStackCredentials(destination *backendconfig.DestinationT) bool {
+	return misc.IsConfiguredToUseRudderObjectStorage(destination.Config) ||
+		(!misc.HasAWSRoleARNInConfig(destination.Config) && !misc.HasAWSKeysInConfig(destination.Config))
+}
+
+// federationToken exchanges the long-term keys of awsConfig for credentials limited to policy. Only keys of an
+// IAM user can be exchanged; credentials that are already temporary cannot be limited any further this way,
+// so they are refused rather than handed out as they are.
+func federationToken(ctx context.Context, awsConfig aws.Config, destinationID, policy string) (string, string, string, error) {
+	creds, err := awsConfig.Credentials.Retrieve(ctx)
+	if err != nil {
+		return "", "", "", fmt.Errorf("retrieving credentials: %w", err)
+	}
+	if creds.SessionToken != "" {
+		return "", "", "", errors.New("temporary credentials that are not from IRSA cannot be scoped to the objects of a load")
+	}
+	name := "wh-" + destinationID
+	if len(name) > 32 { // the most STS accepts
+		name = name[:32]
+	}
+	output, err := stsv2.NewFromConfig(awsConfig).GetFederationToken(ctx, &stsv2.GetFederationTokenInput{
+		Name:            aws.String(name),
+		Policy:          aws.String(policy),
+		DurationSeconds: aws.Int32(int32(max(awsCredsExpiryInS.Load(), 900))), // 900 is the least STS accepts
+	})
+	if err != nil {
+		return "", "", "", fmt.Errorf("getting federation token: %w", err)
+	}
+	return *output.Credentials.AccessKeyId, *output.Credentials.SecretAccessKey, *output.Credentials.SessionToken, nil
+}
+
+// customerTemporaryS3Cred returns temporary credentials of the customer's own role or keys.
+func customerTemporaryS3Cred(ctx context.Context, sessionConfig *awsutil.SessionConfig) (string, string, string, error) {
+	awsConfig, err := awsutil.CreateAWSConfig(ctx, sessionConfig)
+	if err != nil {
+		return "", "", "", err
+	}
+	if sessionConfig.RoleBasedAuth {
+		creds, err := awsConfig.Credentials.Retrieve(ctx)
 		if err != nil {
 			return "", "", "", fmt.Errorf("retrieving temporary credentials: %w", err)
 		}
@@ -720,7 +790,7 @@ func GetTemporaryS3Cred(destination *backendconfig.DestinationT) (string, string
 	input := &stsv2.GetSessionTokenInput{
 		DurationSeconds: aws.Int32(int32(expiryInSec)),
 	}
-	output, err := client.GetSessionToken(context.Background(), input)
+	output, err := client.GetSessionToken(ctx, input)
 	if err != nil {
 		return "", "", "", fmt.Errorf("failed to get session token: %w", err)
 	}

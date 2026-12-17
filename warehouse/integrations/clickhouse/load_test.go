@@ -2,6 +2,8 @@ package clickhouse
 
 import (
 	"errors"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -23,6 +25,9 @@ import (
 // minio never does.
 func TestCredentialsV2(t *testing.T) {
 	errMinting := errors.New("sts unreachable")
+	const loadFile = "https://rudder-warehouse-storage.s3.amazonaws.com/ns/rudder-warehouse-load-objects/tracks/src/gen-tracks/1.csv.gz"
+	wantScope, err := warehouseutils.NewS3ReadScope(loadFile)
+	require.NoError(t, err)
 
 	newCH := func(objectStorage string, destConfig map[string]any) *Clickhouse {
 		ch := New(config.New(), logger.NOP, stats.NOP)
@@ -30,7 +35,10 @@ func TestCredentialsV2(t *testing.T) {
 		ch.Warehouse = model.Warehouse{
 			Destination: backendconfig.DestinationT{Config: destConfig},
 		}
-		ch.TemporaryS3Cred = func(*backendconfig.DestinationT) (string, string, string, error) {
+		ch.TemporaryS3Cred = func(_ *backendconfig.DestinationT, scope warehouseutils.S3ReadScope) (string, string, string, error) {
+			if !reflect.DeepEqual(wantScope, scope) {
+				return "", "", "", fmt.Errorf("credentials minted for another scope: %+v", scope)
+			}
 			return "tempKey", "tempSecret", "tempToken", nil
 		}
 		return ch
@@ -74,7 +82,7 @@ func TestCredentialsV2(t *testing.T) {
 		t.Run("s3 with "+tc.name, func(t *testing.T) {
 			ch := newCH(warehouseutils.S3, tc.destConfig)
 
-			accessKeyID, secretAccessKey, sessionToken, err := ch.credentials()
+			accessKeyID, secretAccessKey, sessionToken, err := ch.credentials(loadFile)
 			require.NoError(t, err)
 			require.Equal(t, "tempKey", accessKeyID)
 			require.Equal(t, "tempSecret", secretAccessKey)
@@ -84,21 +92,21 @@ func TestCredentialsV2(t *testing.T) {
 
 	t.Run("minting failure is reported", func(t *testing.T) {
 		ch := newCH(warehouseutils.S3, map[string]any{})
-		ch.TemporaryS3Cred = func(*backendconfig.DestinationT) (string, string, string, error) {
+		ch.TemporaryS3Cred = func(*backendconfig.DestinationT, warehouseutils.S3ReadScope) (string, string, string, error) {
 			return "", "", "", errMinting
 		}
 
-		_, _, _, err := ch.credentials()
+		_, _, _, err := ch.credentials(loadFile)
 		require.ErrorIs(t, err, errMinting)
 	})
 
 	t.Run("minted credentials that came back empty are named", func(t *testing.T) {
 		ch := newCH(warehouseutils.S3, map[string]any{})
-		ch.TemporaryS3Cred = func(*backendconfig.DestinationT) (string, string, string, error) {
+		ch.TemporaryS3Cred = func(*backendconfig.DestinationT, warehouseutils.S3ReadScope) (string, string, string, error) {
 			return "", "", "", nil
 		}
 
-		_, _, _, err := ch.credentials()
+		_, _, _, err := ch.credentials(loadFile)
 		require.ErrorIs(t, err, errMissingS3Credentials)
 	})
 
@@ -108,7 +116,7 @@ func TestCredentialsV2(t *testing.T) {
 			"secretAccessKey": "minioSecret",
 		})
 
-		accessKeyID, secretAccessKey, sessionToken, err := ch.credentials()
+		accessKeyID, secretAccessKey, sessionToken, err := ch.credentials(loadFile)
 		require.NoError(t, err)
 		require.Equal(t, "minioKey", accessKeyID)
 		require.Equal(t, "minioSecret", secretAccessKey)
@@ -118,14 +126,14 @@ func TestCredentialsV2(t *testing.T) {
 	t.Run("missing minio keys are named rather than interpolated", func(t *testing.T) {
 		ch := newCH(warehouseutils.MINIO, map[string]any{"accessKeyID": "minioKey"})
 
-		_, _, _, err := ch.credentials()
+		_, _, _, err := ch.credentials(loadFile)
 		require.ErrorIs(t, err, errMissingS3Credentials)
 	})
 
 	t.Run("unsupported object storage", func(t *testing.T) {
 		ch := newCH(warehouseutils.GCS, map[string]any{})
 
-		_, _, _, err := ch.credentials()
+		_, _, _, err := ch.credentials(loadFile)
 		require.ErrorIs(t, err, errObjectStorageNotSupported)
 	})
 }
