@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/oauth2"
 	"google.golang.org/api/idtoken"
+	"google.golang.org/api/impersonate"
 	"google.golang.org/api/option"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
@@ -25,8 +26,12 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
 	"github.com/rudderlabs/rudder-server/utils/httputil"
+	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
+
+// cloudPlatformScope lets the federated token call the IAM Credentials API to mint ID tokens.
+const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
 
 type Config struct {
 	Credentials           string        `json:"credentials"`
@@ -35,6 +40,21 @@ type Config struct {
 	Token                 *oauth2.Token `json:"token"`
 	TokenCreatedAt        time.Time     `json:"tokenCreatedAt"`
 	TokenTimeout          time.Duration `json:"tokenTimeout"`
+
+	// Workload identity federation: Cloud Run functions only accept ID tokens, which federated identities
+	// cannot mint, so the federated token always impersonates the target service account.
+	AuthMethod                           string `json:"authMethod"`
+	WorkloadIdentityProjectNumber        string `json:"workloadIdentityProjectNumber"`
+	WorkloadIdentityPoolID               string `json:"workloadIdentityPoolId"`
+	WorkloadIdentityProviderID           string `json:"workloadIdentityProviderId"`
+	WorkloadIdentityTargetServiceAccount string `json:"workloadIdentityTargetServiceAccount"`
+
+	// impersonationClient sends the generateIdToken requests, authenticated with the federated token.
+	impersonationClient *http.Client
+}
+
+func (config *Config) usesWorkloadIdentity() bool {
+	return config.RequireAuthentication && config.AuthMethod == googleutil.AuthMethodWorkloadIdentityFederation
 }
 
 func (config *Config) shouldGenerateToken() bool {
@@ -48,11 +68,17 @@ func (config *Config) shouldGenerateToken() bool {
 }
 
 func (config *Config) generateToken(ctx context.Context, client GoogleCloudFunctionClient) error {
-	confCreds := []byte(config.Credentials)
-	if err := googleutil.CompatibleServiceAccountJSON(confCreds); err != nil {
-		return fmt.Errorf("incompatible credentials: %w", err)
+	var token *oauth2.Token
+	var err error
+	if config.usesWorkloadIdentity() {
+		token, err = client.GetImpersonatedToken(ctx, config.FunctionUrl, config.WorkloadIdentityTargetServiceAccount, option.WithHTTPClient(config.impersonationClient))
+	} else {
+		confCreds := []byte(config.Credentials)
+		if err := googleutil.CompatibleServiceAccountJSON(confCreds); err != nil {
+			return fmt.Errorf("incompatible credentials: %w", err)
+		}
+		token, err = client.GetToken(ctx, config.FunctionUrl, option.WithAuthCredentialsJSON(option.ServiceAccount, confCreds))
 	}
-	token, err := client.GetToken(ctx, config.FunctionUrl, option.WithAuthCredentialsJSON(option.ServiceAccount, confCreds))
 	if err != nil {
 		return err
 	}
@@ -79,6 +105,8 @@ type GoogleCloudFunctionProducer struct {
 
 type GoogleCloudFunctionClient interface {
 	GetToken(ctx context.Context, functionUrl string, opts ...option.ClientOption) (*oauth2.Token, error)
+	// GetImpersonatedToken mints an ID token for the function URL as targetServiceAccount through the IAM Credentials API.
+	GetImpersonatedToken(ctx context.Context, functionUrl, targetServiceAccount string, opts ...option.ClientOption) (*oauth2.Token, error)
 }
 
 type GoogleCloudFunctionClientImpl struct{}
@@ -91,6 +119,18 @@ func (c *GoogleCloudFunctionClientImpl) GetToken(ctx context.Context, functionUr
 	}
 
 	// Get the ID token, to make an authenticated call to the target audience.
+	return ts.Token()
+}
+
+func (c *GoogleCloudFunctionClientImpl) GetImpersonatedToken(ctx context.Context, functionUrl, targetServiceAccount string, opts ...option.ClientOption) (*oauth2.Token, error) {
+	ts, err := impersonate.IDTokenSource(ctx, impersonate.IDTokenConfig{
+		Audience:        functionUrl,
+		TargetPrincipal: targetServiceAccount,
+		IncludeEmail:    true,
+	}, opts...)
+	if err != nil {
+		return nil, err
+	}
 	return ts.Token()
 }
 
@@ -119,6 +159,27 @@ func NewProducer(destination *backendconfig.DestinationT, _ common.Opts) (*Googl
 		return nil, fmt.Errorf("[GoogleCloudFunction] creating transport: %w", err)
 	}
 
+	if destConfig.usesWorkloadIdentity() {
+		if destConfig.WorkloadIdentityTargetServiceAccount == "" {
+			return nil, fmt.Errorf("[GoogleCloudFunction] workload identity federation: target service account is required")
+		}
+		// STS and generateIdToken requests share the producer's transport, so private IP blocking applies to them.
+		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Transport: transport})
+		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(config.Default)
+		ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
+			ProjectNumber: destConfig.WorkloadIdentityProjectNumber,
+			PoolID:        destConfig.WorkloadIdentityPoolID,
+			ProviderID:    destConfig.WorkloadIdentityProviderID,
+			WorkspaceID:   destination.WorkspaceID,
+			RoleARN:       roleARN,
+			Region:        region,
+		}, []string{cloudPlatformScope})
+		if err != nil {
+			return nil, fmt.Errorf("[GoogleCloudFunction] creating workload identity credentials: %w", err)
+		}
+		destConfig.impersonationClient = &http.Client{Transport: &oauth2.Transport{Source: ts, Base: transport}}
+	}
+
 	return &GoogleCloudFunctionProducer{
 		httpClient: &http.Client{Transport: transport, Timeout: 1 * time.Second},
 		client:     client,
@@ -142,6 +203,11 @@ func (producer *GoogleCloudFunctionProducer) Produce(jsonData json.RawMessage, _
 		err := producer.config.generateToken(ctx, producer.client)
 		if err != nil {
 			pkgLogger.Errorn("failed to receive token", obskit.Error(err))
+			if producer.config.usesWorkloadIdentity() {
+				// Federation spans AWS STS, Google STS and the IAM Credentials API, so a failure is often transient:
+				// retry instead of aborting. The error is only logged, since it can carry the Google response body.
+				return http.StatusServiceUnavailable, "Failure", "[GoogleCloudFunction] Failed to receive workload identity federation token"
+			}
 			return http.StatusUnauthorized, "Failure", fmt.Sprintf("[GoogleCloudFunction] Failed to receive token: %s", err.Error())
 		}
 	}
