@@ -279,8 +279,8 @@ func TestIntegrationWebhook(t *testing.T) {
 					require.NoError(t, err)
 				}
 
-				userID := gjson.GetBytes(batch.Batch[0], "userId").String()
-				anonID := gjson.GetBytes(batch.Batch[0], "anonymousId").String()
+				userID := strings.TrimSpace(gjson.GetBytes(batch.Batch[0], "userId").String())
+				anonID := strings.TrimSpace(gjson.GetBytes(batch.Batch[0], "anonymousId").String())
 
 				rudderID, err := kituuid.GetMD5UUID(userID + ":" + anonID)
 				require.NoError(t, err)
