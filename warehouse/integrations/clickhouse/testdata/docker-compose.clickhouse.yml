@@ -6,7 +6,7 @@ version: "3.9"
 # this is also the floor for the jsonPaths work.
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:25.8-alpine
+    image: clickhouse/clickhouse-server:26.7-alpine
     environment:
       - CLICKHOUSE_DB=rudderdb
       - CLICKHOUSE_PASSWORD=rudder-password
