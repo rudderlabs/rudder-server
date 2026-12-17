@@ -340,7 +340,8 @@ func (jr *jobRun) path(stagingFileInfo stagingFileInfo) (string, error) {
 
 // loadFilePath generates a unique path for a load file based on the staging file path.
 // Every call to this function will generate a new path even if the same staging file is used.
-// For datalake destinations the file name is constant. Load files are the final data there, so a retry must not add a second copy.
+// For datalake destinations the file name is constant for the same staging files.
+// Load files are the final data there, so a retry must not add a second copy.
 func (jr *jobRun) loadFilePath(stagingFileInfo stagingFileInfo, loadFileNamePrefix string) (string, error) {
 	stagingFilePath, err := jr.path(stagingFileInfo)
 	if err != nil {
