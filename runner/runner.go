@@ -272,6 +272,8 @@ func (r *Runner) Run(ctx context.Context, shutdownFn func(), args []string) int 
 		}
 
 		r.logger.Infon("Attempting to shutdown gracefully")
+		// core and the warehouse share one reporting instance: stop it once both have returned
+		r.application.Features().Reporting.Stop()
 		backendconfig.DefaultBackendConfig.Stop()
 		close(shutdownDone)
 	}()
