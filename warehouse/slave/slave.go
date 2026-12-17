@@ -2,12 +2,15 @@ package slave
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 
 	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	"github.com/rudderlabs/rudder-server/services/notifier"
 	"github.com/rudderlabs/rudder-server/utils/crash"
@@ -64,6 +67,9 @@ func New(
 func (s *Slave) SetupSlave(ctx context.Context) error {
 	slaveID := misc.FastUUID().String()
 
+	// Must run before Subscribe, which starts claiming jobs.
+	s.removeLeftoverFiles()
+
 	jobNotificationChannel := s.notifier.Subscribe(ctx, slaveID, s.config.noOfSlaveWorkerRoutines.Load())
 
 	g, gCtx := errgroup.WithContext(ctx)
@@ -83,4 +89,18 @@ func (s *Slave) SetupSlave(ctx context.Context) error {
 	}))
 
 	return g.Wait()
+}
+
+// removeLeftoverFiles deletes the staging and load files of jobs that a previous process did not finish.
+// Jobs delete their own files when they end, but not if the process is killed, and the tmp dir can outlive the process.
+func (s *Slave) removeLeftoverFiles() {
+	tmpDir, err := misc.GetTmpDir()
+	if err == nil {
+		err = os.RemoveAll(filepath.Join(tmpDir, misc.RudderWarehouseJsonUploadsTmp))
+	}
+	if err != nil {
+		s.log.Warnn("Failed to remove leftover files of previous slave jobs", obskit.Error(err))
+		return
+	}
+	s.log.Infon("Removed any leftover files of previous slave jobs", logger.NewStringField("tmpDir", tmpDir))
 }
