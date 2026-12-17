@@ -69,7 +69,7 @@ type WarehouseAPI struct {
 	Multitenant           *multitenant.Manager
 	SchemaSnapshotHandler *StagingFileSchemaSnapshotHandler
 	Connections           connectionsGetter
-	AuthToken             string // requests must carry it as a bearer token when set
+	AuthToken             string // Warehouse.apiToken; requests must carry it as a bearer token when set
 }
 
 type destinationSchema struct {
@@ -165,22 +165,26 @@ func validLocation(location string) bool {
 // - POST /v1/process
 func (api *WarehouseAPI) Handler() http.Handler {
 	srvMux := chi.NewRouter()
-	srvMux.With(api.authenticate).Post("/v1/process", api.processHandler)
+	srvMux.With(RequireToken(api.AuthToken)).Post("/v1/process", api.processHandler)
 	return srvMux
 }
 
-func (api *WarehouseAPI) authenticate(next http.Handler) http.Handler {
-	if api.AuthToken == "" {
-		return next
+// RequireToken returns middleware for internal warehouse routes that rejects requests without
+// "Authorization: Bearer <token>". An empty token disables the check.
+func RequireToken(token string) func(http.Handler) http.Handler {
+	if token == "" {
+		return func(next http.Handler) http.Handler { return next }
 	}
-	expected := []byte("Bearer " + api.AuthToken)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expected) != 1 {
-			http.Error(w, ierrors.ErrUnauthorized.Error(), http.StatusUnauthorized)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+	expected := []byte("Bearer " + token)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expected) != 1 {
+				http.Error(w, ierrors.ErrUnauthorized.Error(), http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // checkConnection verifies that the staging file belongs to a configured warehouse connection of its workspace.

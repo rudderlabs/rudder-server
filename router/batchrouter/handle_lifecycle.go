@@ -81,7 +81,7 @@ func (brt *Handle) Setup(
 	if brt.warehouseClient == nil {
 		brt.warehouseClient = client.NewWarehouse(misc.GetWarehouseURL(), stats.Default,
 			client.WithTimeout(config.GetDurationVar(30, time.Second, "WarehouseClient.timeout")),
-			client.WithAuthToken(config.GetStringVar("", "Warehouse.processApiToken")),
+			client.WithAuthToken(config.GetStringVar("", "Warehouse.apiToken")),
 		)
 	}
 	brt.debugger = debugger
