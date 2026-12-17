@@ -452,6 +452,7 @@ func (w *worker) processSingleStagingFile(
 
 					discardWriter, releaseDiscardWriter, err := jr.writer(discardsTable, stagingFile, loadFileNamePrefix)
 					if err != nil {
+						releaseWriter()
 						return err
 					}
 
@@ -483,10 +484,11 @@ func (w *worker) processSingleStagingFile(
 			eventLoader.AddColumn(columnName, job.UploadSchema[tableName][columnName], columnVal)
 		}
 
-		if err = eventLoader.Write(); err != nil {
+		err = eventLoader.Write()
+		releaseWriter()
+		if err != nil {
 			return err
 		}
-		releaseWriter()
 
 		jr.incrementEventCount(tableName)
 	}
