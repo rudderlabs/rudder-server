@@ -22,6 +22,8 @@ const (
 	RequestBodyReadFailed = "failed to read body from request"
 	// RequestBodyTooLarge - Request size exceeds max limit
 	RequestBodyTooLarge = "request size exceeds max limit"
+	// RequestBodyTooDeep - Request nesting depth exceeds max limit
+	RequestBodyTooDeep = "request nesting depth exceeds max limit"
 	// InvalidWriteKey - Invalid Write Key
 	InvalidWriteKey = "invalid write key"
 	// InvalidJSON - Invalid JSON
@@ -94,6 +96,7 @@ var statusMap = map[string]status{
 	NoWriteKeyInQueryParams: {message: NoWriteKeyInQueryParams, code: http.StatusUnauthorized},
 	RequestBodyReadFailed:   {message: RequestBodyReadFailed, code: http.StatusInternalServerError},
 	RequestBodyTooLarge:     {message: RequestBodyTooLarge, code: http.StatusRequestEntityTooLarge},
+	RequestBodyTooDeep:      {message: RequestBodyTooDeep, code: http.StatusBadRequest},
 	InvalidWriteKey:         {message: InvalidWriteKey, code: http.StatusUnauthorized},
 	SourceDisabled:          {message: SourceDisabled, code: http.StatusNotFound},
 	InvalidJSON:             {message: InvalidJSON, code: http.StatusBadRequest},

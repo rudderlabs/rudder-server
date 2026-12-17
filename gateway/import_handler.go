@@ -11,6 +11,7 @@ import (
 
 	kituuid "github.com/rudderlabs/rudder-go-kit/uuid"
 
+	"github.com/rudderlabs/rudder-server/gateway/internal/jsondepth"
 	"github.com/rudderlabs/rudder-server/gateway/response"
 	gwtypes "github.com/rudderlabs/rudder-server/gateway/types"
 )
@@ -22,7 +23,7 @@ type ImportRequestHandler struct {
 
 // ProcessRequest on ImportRequestHandler splits payload by user and throws them into the webrequestQ and waits for all their responses before returning
 func (irh *ImportRequestHandler) ProcessRequest(w *http.ResponseWriter, r *http.Request, _ string, payload []byte, arctx *gwtypes.AuthRequestContext) string {
-	usersPayload, payloadError := getUsersPayload(payload)
+	usersPayload, payloadError := getUsersPayload(payload, irh.conf.maxReqNestingDepth.Load())
 	if payloadError != nil {
 		return payloadError.Error()
 	}
@@ -42,7 +43,10 @@ func (irh *ImportRequestHandler) ProcessRequest(w *http.ResponseWriter, r *http.
 
 // getPayloadFromRequest reads the request body and returns event payloads grouped by user id
 // for performance see: https://github.com/rudderlabs/rudder-server/pull/2040
-func getUsersPayload(requestPayload []byte) (map[string][]byte, error) {
+func getUsersPayload(requestPayload []byte, maxNestingDepth int) (map[string][]byte, error) {
+	if jsondepth.Exceeds(requestPayload, maxNestingDepth) {
+		return make(map[string][]byte), errors.New(response.RequestBodyTooDeep)
+	}
 	if !gjson.ValidBytes(requestPayload) {
 		return make(map[string][]byte), errors.New((response.InvalidJSON))
 	}

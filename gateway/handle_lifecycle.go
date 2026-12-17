@@ -102,6 +102,8 @@ func (gw *Handle) Setup(
 	gw.conf.allowReqsWithoutUserIDAndAnonymousID = config.GetReloadableBoolVar(false, "Gateway.allowReqsWithoutUserIDAndAnonymousID")
 	// Maximum request size to gateway
 	gw.conf.maxReqSize = config.GetReloadableIntVar(4000, 1024, "Gateway.maxReqSizeInKB")
+	// Maximum nesting depth of objects and arrays in a request body, <=0 means disabled
+	gw.conf.maxReqNestingDepth = config.GetReloadableIntVar(200, 1, "Gateway.maxReqNestingDepth")
 	// Enable rate limit on incoming events. false by default
 	gw.conf.enableRateLimit = config.GetReloadableBoolVar(false, "Gateway.enableRateLimit")
 	// Global throttle for the internal batch endpoint: max events per window, <=0 means disabled
