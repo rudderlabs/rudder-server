@@ -193,7 +193,11 @@ func (manager *ETCDManager) ServerMode(ctx context.Context) <-chan servermode.Ch
 		revision = resp.Header.Revision + 1
 	}
 
-	etcdWatchChan := manager.Client.Watch(ctx, modeRequestKey, clientv3.WithRev(revision))
+	etcdWatchChan := manager.Client.Watch(ctx, modeRequestKey,
+		clientv3.WithRev(revision),
+		// Keeps the resume revision of an idle watch recent, so that it is less likely to be compacted before a reconnect.
+		clientv3.WithProgressNotify(),
+	)
 	go func() {
 		for watchResp := range etcdWatchChan {
 			if watchResp.Err() != nil {

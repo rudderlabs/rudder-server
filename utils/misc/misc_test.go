@@ -1023,3 +1023,25 @@ func TestAlibabaOSSConfigConversion(t *testing.T) {
 		}
 	}
 }
+
+func TestCloseGZ(t *testing.T) {
+	initMisc()
+
+	t.Run("returns the error when buffered data cannot be written", func(t *testing.T) {
+		w, err := CreateGZ(filepath.Join(t.TempDir(), "test.gz"))
+		require.NoError(t, err)
+		require.NoError(t, w.WriteGZ("data"))
+		require.NoError(t, w.File.Close())
+
+		require.ErrorIs(t, w.CloseGZ(), os.ErrClosed)
+	})
+
+	t.Run("can be called again after a successful close", func(t *testing.T) {
+		w, err := CreateGZ(filepath.Join(t.TempDir(), "test.gz"))
+		require.NoError(t, err)
+		require.NoError(t, w.WriteGZ("data"))
+
+		require.NoError(t, w.CloseGZ())
+		require.NoError(t, w.CloseGZ())
+	})
+}

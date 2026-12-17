@@ -452,6 +452,7 @@ func (w *worker) processSingleStagingFile(
 
 					discardWriter, releaseDiscardWriter, err := jr.writer(discardsTable, stagingFile, loadFileNamePrefix)
 					if err != nil {
+						releaseWriter()
 						return err
 					}
 
@@ -483,10 +484,11 @@ func (w *worker) processSingleStagingFile(
 			eventLoader.AddColumn(columnName, job.UploadSchema[tableName][columnName], columnVal)
 		}
 
-		if err = eventLoader.Write(); err != nil {
+		err = eventLoader.Write()
+		releaseWriter()
+		if err != nil {
 			return err
 		}
-		releaseWriter()
 
 		jr.incrementEventCount(tableName)
 	}
@@ -551,7 +553,6 @@ func (w *worker) processMultiStagingFiles(ctx context.Context, job *payloadV2) (
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	jr.closeLoadFiles()
 	return jr.uploadLoadFiles(ctx, func(result uploadResult) uploadResult {
 		result.UploadID = job.UploadID
 		return result

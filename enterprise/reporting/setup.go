@@ -29,3 +29,11 @@ func (m *Factory) Setup(ctx context.Context, conf *config.Config, backendConfig 
 	})
 	return m.instance
 }
+
+// Stop stops the instance that Setup created, if any. The instance is shared by every Setup caller, so
+// call Stop once, after all of them are done reporting.
+func (m *Factory) Stop() {
+	if m.instance != nil {
+		m.instance.Stop()
+	}
+}

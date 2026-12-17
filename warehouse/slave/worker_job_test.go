@@ -99,8 +99,9 @@ func TestSlaveJobPayload(t *testing.T) {
 }
 
 type mockLoadFileWriter struct {
-	file *os.File
-	data []string
+	file     *os.File
+	data     []string
+	closeErr error
 }
 
 func (m *mockLoadFileWriter) WriteGZ(s string) error {
@@ -117,8 +118,8 @@ func (m *mockLoadFileWriter) WriteRow([]any) error {
 	return errors.New("not implemented")
 }
 
-func (*mockLoadFileWriter) Close() error {
-	return nil
+func (m *mockLoadFileWriter) Close() error {
+	return m.closeErr
 }
 
 func (m *mockLoadFileWriter) GetLoadFile() *os.File {
@@ -457,6 +458,7 @@ func TestSlaveJob(t *testing.T) {
 			ctx               context.Context
 			conf              map[string]any
 			additionalWriters int
+			closeErr          error
 			wantError         error
 		}{
 			{
@@ -473,6 +475,11 @@ func TestSlaveJob(t *testing.T) {
 			{
 				name:              "many files",
 				additionalWriters: 49,
+			},
+			{
+				name:      "Close error",
+				closeErr:  errors.New("no space left on device"),
+				wantError: errors.New("closing load file for table test: no space left on device"),
 			},
 			{
 				name:      "Context cancelled",
@@ -524,7 +531,8 @@ func TestSlaveJob(t *testing.T) {
 				t.Cleanup(func() { require.NoError(t, os.Remove(f.Name())) })
 
 				m := &mockLoadFileWriter{
-					file: f,
+					file:     f,
+					closeErr: tc.closeErr,
 				}
 
 				writerMap := map[string]encoding.LoadFileWriter{
