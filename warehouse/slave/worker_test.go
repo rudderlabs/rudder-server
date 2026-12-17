@@ -1632,19 +1632,16 @@ func TestLoadFileDeterministicNaming(t *testing.T) {
 		"bucketProvider":   "MINIO",
 	}
 
-	t.Run("deterministic load file naming disabled", func(t *testing.T) {
+	t.Run("unique load file name for non datalake destinations", func(t *testing.T) {
 		jobLocation := uploadFile(t, ctx, destConf, "testdata/staging.json.gz")
 
 		schemaMap := stagingSchema(t)
 		ef := encoding.NewFactory(config.New())
 
-		c := config.New()
-		c.Set("Warehouse.useDeterministicLoadFileName", false)
-
 		tenantManager := multitenant.New(config.New(), backendconfig.DefaultBackendConfig)
 
 		slaveWorker := newWorker(
-			c,
+			config.New(),
 			logger.NOP,
 			stats.NOP,
 			nil, // notifier not needed for direct call
@@ -1753,13 +1750,10 @@ func TestLoadFileDeterministicNaming(t *testing.T) {
 		schemaMap := stagingSchema(t)
 		ef := encoding.NewFactory(config.New())
 
-		c := config.New()
-		c.Set("Warehouse.useDeterministicLoadFileName", true)
-
 		tenantManager := multitenant.New(config.New(), backendconfig.DefaultBackendConfig)
 
 		slaveWorker := newWorker(
-			c,
+			config.New(),
 			logger.NOP,
 			stats.NOP,
 			nil,
