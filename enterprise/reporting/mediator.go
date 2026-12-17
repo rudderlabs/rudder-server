@@ -12,6 +12,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	erridx "github.com/rudderlabs/rudder-server/enterprise/reporting/error_index"
 	"github.com/rudderlabs/rudder-server/enterprise/reporting/flusher"
+	"github.com/rudderlabs/rudder-server/rruntime"
 	. "github.com/rudderlabs/rudder-server/utils/tx" //nolint:staticcheck
 	"github.com/rudderlabs/rudder-server/utils/types"
 )
@@ -54,10 +55,10 @@ func NewReportingMediator(ctx context.Context, conf *config.Config, log logger.L
 	configSubscriber := newConfigSubscriber(rm.log)
 	subscriberCtx, cancelSubscriber := context.WithCancel(context.WithoutCancel(ctx))
 	subscriberDone := make(chan struct{})
-	go func() {
+	rruntime.Go(func() {
 		defer close(subscriberDone)
 		configSubscriber.Subscribe(subscriberCtx, backendConfig)
-	}()
+	})
 	rm.stopConfigSubscriber = func() {
 		cancelSubscriber()
 		<-subscriberDone
