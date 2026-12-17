@@ -1,6 +1,7 @@
 package slave
 
 import (
+	"cmp"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -368,8 +369,13 @@ func (jr *jobRun) loadFilePath(stagingFileInfo stagingFileInfo, loadFileNamePref
 	), nil
 }
 
-// uploadLoadFiles returns the upload output for each file uploaded to object storage
+// uploadLoadFiles closes the load files and returns the upload output for each file uploaded to object storage
 func (jr *jobRun) uploadLoadFiles(ctx context.Context, modifier func(result uploadResult) uploadResult) ([]uploadResult, error) {
+	// Closing writes the buffered data, so a load file that fails to close is incomplete and must not be uploaded.
+	if err := jr.closeLoadFiles(); err != nil {
+		return nil, err
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, jr.config.slaveUploadTimeout)
 	defer cancel()
 
@@ -583,14 +589,18 @@ func (jr *jobRun) cleanup() {
 	}
 }
 
-func (jr *jobRun) closeLoadFiles() {
-	for _, writer := range jr.outputFileWritersMap {
+// closeLoadFiles closes all the load files, even if some fail, and returns the first error
+func (jr *jobRun) closeLoadFiles() error {
+	var firstErr error
+	for tableName, writer := range jr.outputFileWritersMap {
 		if err := writer.Close(); err != nil {
 			jr.logger.Errorn("Error while closing load file",
 				logger.NewStringField("loadFileName", writer.GetLoadFile().Name()),
 				obskit.Error(err))
+			firstErr = cmp.Or(firstErr, fmt.Errorf("closing load file for table %s: %w", tableName, err))
 		}
 	}
+	return firstErr
 }
 
 func (jr *jobRun) handleDiscardTypes(tableName, columnName string, columnVal any, columnData types.Data, violatedConstraints *constraints.Violation, discardWriter encoding.LoadFileWriter, reason string) error {

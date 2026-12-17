@@ -3,6 +3,7 @@ package misc
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/md5"
@@ -471,27 +472,27 @@ func (w GZipWriter) GetLoadFile() *os.File {
 	return w.File
 }
 
+// CloseGZ flushes the buffered data and closes the file. It returns the first error, since the file is incomplete if any step fails.
 func (w GZipWriter) CloseGZ() error {
-	err := w.BufWriter.Flush()
-	if err != nil {
-		pkgLogger.Errorn("[GZWriter]: Error flushing GZipWriter.BufWriter", obskit.Error(err))
+	flushErr := w.BufWriter.Flush()
+	if flushErr != nil {
+		pkgLogger.Errorn("[GZWriter]: Error flushing GZipWriter.BufWriter", obskit.Error(flushErr))
 	}
-	err = w.GzWriter.Close()
-	if err != nil {
-		pkgLogger.Errorn("[GZWriter]: Error closing GZipWriter", obskit.Error(err))
+	gzErr := w.GzWriter.Close()
+	if gzErr != nil {
+		pkgLogger.Errorn("[GZWriter]: Error closing GZipWriter", obskit.Error(gzErr))
 	}
-	err = w.File.Close()
-	if err != nil {
-		if pathErr, ok := err.(*os.PathError); ok && pathErr.Err == os.ErrClosed {
-			err = nil
-		} else {
-			pkgLogger.Errorn("[GZWriter]: Error closing GZipWriter File",
-				logger.NewStringField("fileName", w.File.Name()),
-				obskit.Error(err),
-			)
-		}
+	fileErr := w.File.Close()
+	if errors.Is(fileErr, os.ErrClosed) {
+		fileErr = nil
 	}
-	return err
+	if fileErr != nil {
+		pkgLogger.Errorn("[GZWriter]: Error closing GZipWriter File",
+			logger.NewStringField("fileName", w.File.Name()),
+			obskit.Error(fileErr),
+		)
+	}
+	return cmp.Or(flushErr, gzErr, fileErr)
 }
 
 func GetMacAddress() string {
