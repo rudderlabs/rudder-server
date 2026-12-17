@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/google/uuid"
@@ -33,10 +34,14 @@ type mockSlaveNotifier struct {
 	subscribeCh    chan *notifier.ClaimJobResponse
 	publishCh      chan *notifier.ClaimJob
 	maintenanceErr error
+	onSubscribe    func()
 	refreshClaim   func(ctx context.Context, jobId int64) error
 }
 
 func (m *mockSlaveNotifier) Subscribe(context.Context, string, int) <-chan *notifier.ClaimJob {
+	if m.onSubscribe != nil {
+		m.onSubscribe()
+	}
 	return m.publishCh
 }
 
@@ -194,6 +199,82 @@ func TestSlave(t *testing.T) {
 
 	cancel()
 	<-setupDone
+}
+
+func TestSlaveStartupCleanup(t *testing.T) {
+	misc.Init()
+
+	// setupSlave runs a slave without jobs and calls onSubscribe when it is about to start claiming them.
+	setupSlave := func(t *testing.T, onSubscribe func()) {
+		t.Helper()
+
+		publishCh := make(chan *notifier.ClaimJob)
+		close(publishCh)
+
+		subscribed := false
+		s := New(
+			config.New(),
+			logger.NOP,
+			stats.NOP,
+			&mockSlaveNotifier{
+				publishCh: publishCh,
+				onSubscribe: func() {
+					subscribed = true
+					onSubscribe()
+				},
+			},
+			nil,
+			nil,
+			nil,
+		)
+		require.NoError(t, s.SetupSlave(t.Context()))
+		require.True(t, subscribed)
+	}
+	createFile := func(t *testing.T, path string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), os.ModePerm))
+		require.NoError(t, os.WriteFile(path, []byte("leftover"), 0o600))
+	}
+
+	t.Run("removes only leftover job files before claiming jobs", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("RUDDER_TMPDIR", tmpDir)
+
+		uploadsDir := filepath.Join(tmpDir, misc.RudderWarehouseJsonUploadsTmp)
+		createFile(t, filepath.Join(uploadsDir, "_0", "S3_DATALAKE_dest1", "staging", "1.json.gz"))
+		createFile(t, filepath.Join(uploadsDir, "_3", "S3_DATALAKE_dest2", "staging", "1.source.uuid.parquet"))
+
+		siblings := []string{
+			filepath.Join(tmpDir, misc.RudderWarehouseStagingUploads, "1.json.gz"),
+			filepath.Join(tmpDir, misc.RudderWarehouseJsonUploadsTmp+"-other", "1.json.gz"),
+			filepath.Join(tmpDir, "file"),
+		}
+		for _, sibling := range siblings {
+			createFile(t, sibling)
+		}
+
+		setupSlave(t, func() {
+			entries, err := os.ReadDir(uploadsDir)
+			require.NoError(t, err)
+			require.Empty(t, entries)
+		})
+		for _, sibling := range siblings {
+			require.FileExists(t, sibling)
+		}
+	})
+
+	t.Run("starts when the directory is missing", func(t *testing.T) {
+		t.Setenv("RUDDER_TMPDIR", t.TempDir())
+		setupSlave(t, func() {})
+	})
+
+	t.Run("starts when the cleanup fails", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("RUDDER_TMPDIR", tmpDir)
+		// a file in place of the directory cannot be listed
+		createFile(t, filepath.Join(tmpDir, misc.RudderWarehouseJsonUploadsTmp))
+		setupSlave(t, func() {})
+	})
 }
 
 func uploadFile(t testing.TB, ctx context.Context, destConf map[string]any, filePath string) string {
