@@ -551,7 +551,6 @@ func (w *worker) processMultiStagingFiles(ctx context.Context, job *payloadV2) (
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	jr.closeLoadFiles()
 	return jr.uploadLoadFiles(ctx, func(result uploadResult) uploadResult {
 		result.UploadID = job.UploadID
 		return result
