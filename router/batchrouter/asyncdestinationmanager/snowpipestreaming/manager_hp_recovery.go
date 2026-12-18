@@ -115,8 +115,9 @@ func (m *ManagerV2) recordReopening(r *reopening, previous *hpChannel) bool {
 		return false
 	}
 	if previous != nil {
-		// Reopening doesn't undo the channel's rejections.
+		// Reopening undoes neither the channel's rejections nor how compressible its rows are.
 		r.ch.rejectedRows, r.ch.lastRejectedOffset = previous.rejectedRows, previous.lastRejectedOffset
+		r.ch.chunkRatio = previous.chunkRatio
 	}
 	m.recordChannel(r.table, r.ref.Channel, r.ch, nil)
 

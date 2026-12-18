@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
@@ -14,21 +15,53 @@ import (
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/restapi"
 )
 
-// sendRows sends each table as its own stream of appends, up to uploadConcurrency at a time. Tables share nothing.
+type laneSend struct {
+	table  *preparedTable
+	lane   int
+	ch     *hpChannel
+	events []*hpEvent
+	log    func() logger.Logger
+}
+
+func lanesOf(sends []*preparedTable) []*laneSend {
+	var lanes []*laneSend
+	for _, send := range sends {
+		chs := send.lanes
+		parts := splitLanes(send.info.hpEvents, len(chs))
+		for k, events := range parts {
+			lane := &laneSend{table: send, lane: k, ch: chs[k], events: events, log: send.log}
+			if len(parts) > 1 {
+				lane.log = sync.OnceValue(func() logger.Logger {
+					return send.log().Withn(logger.NewIntField("lane", int64(k)), logger.NewStringField("channel", chs[k].ref.Channel))
+				})
+			}
+			lanes = append(lanes, lane)
+		}
+	}
+	return lanes
+}
+
+// sendRows sends each lane as its own stream of appends, up to uploadConcurrency at a time. Lanes share nothing.
 func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sentRows {
-	results := make([]sentRows, len(sends))
+	lanes := lanesOf(sends)
+	concurrency := concurrencyLimit(m.config.uploadConcurrency)
+	results := make([]sentRows, len(lanes))
 	var g errgroup.Group
-	g.SetLimit(concurrencyLimit(m.config.uploadConcurrency))
-	for i, send := range sends {
+	g.SetLimit(concurrency)
+	for i, lane := range lanes {
 		g.Go(func() error {
-			res, reopened := m.appendRows(ctx, send.ch, send.info, send.info.hpEvents, send.log)
-			send.info.hpEvents = nil // each event was released as it was sent
-			send.log().Debugn("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
-			results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
+			res, reopened := m.appendRows(ctx, lane.ch, lane.table.info, lane.events, lane.log)
+			lane.events = nil // each event was released as it was sent
+			lane.log().Debugn("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
+			results[i] = sentRows{tableResult: res, table: lane.table.info.tableName, reopened: reopened}
 			return nil
 		})
 	}
 	_ = g.Wait()
+	for _, send := range sends {
+		send.info.hpEvents = nil
+		m.stats.tableLanes.Observe(float64(len(send.lanes)))
+	}
 	return results
 }
 
@@ -82,6 +115,12 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, info *uploadI
 	if err := stream.Flush(); err != nil { // the rows not chunked are retried
 		res.failedJobs = append(res.failedJobs, jobIDs[handled:]...)
 		res.failedReason = fmt.Sprintf("chunking rows: %v", err)
+	}
+	if ratio := stream.Ratio(); ratio > 0 {
+		ch.chunkRatio = ratio
+	}
+	if reopened != nil {
+		reopened.chunkRatio = ch.chunkRatio
 	}
 	if len(oversized) > 0 {
 		res.abort(oversized, "some events were aborted because they exceed the 4 MB request limit even when compressed")

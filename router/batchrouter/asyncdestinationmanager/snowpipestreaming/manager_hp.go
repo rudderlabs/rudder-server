@@ -40,13 +40,14 @@ type hpCredentials struct {
 
 // HP doesn't return the schema, and the default pipe matches columns by name, so without ENABLE_SCHEMA_EVOLUTION unknown fields are lost: columns are created before sending.
 type ManagerV2 struct {
-	base         *Manager
-	logger       logger.Logger
-	statsFactory stats.Stats
-	destination  *backendconfig.DestinationT
-	now          func() time.Time
-	channelName  string // <destinationID>-<instanceID>: each pod writes only its own channels
-	maxChunkRows int    // tests only; 0 for no limit
+	base           *Manager
+	logger         logger.Logger
+	statsFactory   stats.Stats
+	destination    *backendconfig.DestinationT
+	now            func() time.Time
+	channelName    string // <destinationID>-<instanceID>: each pod writes only its own channels
+	maxChunkRows   int    // tests only; 0 for no limit
+	laneChunkBytes int    // tests only; 0 to estimate
 
 	newAPI     func(creds hpCredentials) (hpAPI, error)
 	newSession func(destConf *destConfig) warehouseSession
@@ -67,6 +68,7 @@ type ManagerV2 struct {
 		pendingCommitPoll  config.ValueLoader[time.Duration]
 		recoveryTimeout    config.ValueLoader[time.Duration]
 		uploadConcurrency  config.ValueLoader[int]
+		channelsPerTable   config.ValueLoader[int]
 		prepareConcurrency config.ValueLoader[int]
 		maxSQLConns        config.ValueLoader[int]
 		maxRetries         int
@@ -95,6 +97,10 @@ func withWarehouseSession(newSession func(destConf *destConfig) warehouseSession
 
 func withClock(now func() time.Time) hpOpt {
 	return func(m *ManagerV2) { m.now = now }
+}
+
+func withLaneChunkBytes(n int) hpOpt {
+	return func(m *ManagerV2) { m.laneChunkBytes = n }
 }
 
 func withOneRowPerChunk() hpOpt {
@@ -129,6 +135,11 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	m.config.prepareConcurrency = conf.GetReloadableIntVar(16, 1, "SnowpipeStreaming.HP.prepareConcurrency")
 	// Each connection logs in to Snowflake: tables prepared in parallel share a few.
 	m.config.maxSQLConns = conf.GetReloadableIntVar(4, 1, "SnowpipeStreaming.HP.maxOpenConns")
+	// A channel takes at most 20 MB/s uncompressed and 10 requests/s: large tables can use several.
+	m.config.channelsPerTable = conf.GetReloadableIntVar(1, 1,
+		"SnowpipeStreaming."+destination.ID+".HP.channelsPerTable",
+		"SnowpipeStreaming.HP.channelsPerTable",
+	)
 	m.config.maxRetries = conf.GetIntVar(restapi.DefaultMaxRetries, 1, "SnowpipeStreaming.HP.retryMax")
 	m.config.retryWaitMin = conf.GetDurationVar(int64(restapi.DefaultMinRetryWait/time.Millisecond), time.Millisecond, "SnowpipeStreaming.HP.retryWaitMin")
 	m.config.retryWaitMax = conf.GetDurationVar(int64(restapi.DefaultMaxRetryWait/time.Second), time.Second, "SnowpipeStreaming.HP.retryWaitMax")
@@ -238,8 +249,9 @@ func concurrencyLimit(v config.ValueLoader[int]) int {
 type hpState struct {
 	mu               sync.Mutex
 	account          string
-	channels         map[channelKey]*hpChannel
+	channels         map[channelKey]*hpChannel // a table has one channel per lane
 	polled           map[channelKey]*importInfo
+	batches          int64
 	pollingStartTime time.Time
 	session          *sharedSession
 }

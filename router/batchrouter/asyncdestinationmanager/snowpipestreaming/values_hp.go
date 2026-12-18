@@ -64,7 +64,7 @@ func rawJSONContainer(s string) (json.RawMessage, bool) {
 type hpRows struct {
 	schema whutils.ModelTableSchema
 	uuidTS string // what uuid_ts is set to
-	// overrides are filled while preparing the table, then only read when its rows are built.
+	// overrides are filled while preparing the table, then only read by lanes building rows in parallel.
 	overrides map[*hpColumns][]columnOverride
 }
 
@@ -181,7 +181,7 @@ func (r *hpRows) prepareEvent(log logger.Logger, e *hpEvent, tableName, formatte
 	return discards
 }
 
-// build appends the event's row to dst. reuse, if not nil, is cleared and decoded into: one per table saves a map per
+// build appends the event's row to dst. reuse, if not nil, is cleared and decoded into: one per lane saves a map per
 // event.
 func (r *hpRows) build(dst []byte, e *hpEvent, reuse map[string]any) ([]byte, error) {
 	data, _, err := r.decode(logger.NOP, e, r.overridesOf(e.columns), reuse) // conversion failures were logged when preparing

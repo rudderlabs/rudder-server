@@ -57,6 +57,17 @@ type Chunk struct {
 	RawBytes int // uncompressed, newlines included
 }
 
+// Errs towards fewer, fuller lanes: event rows compress to about 0.13 at [DefaultCompressionLevel].
+const unmeasuredRatio = 0.125
+
+// About how many uncompressed bytes fill a request at the given ratio, or at [unmeasuredRatio] if 0.
+func ChunkRawBytes(ratio float64) int {
+	if ratio <= 0 {
+		ratio = unmeasuredRatio
+	}
+	return max(1, int(float64(maxRequestBodyBytes)/ratio))
+}
+
 // Only one chunk is held at a time; rows too large even alone go to onOversized.
 func NewStream(level zstd.EncoderLevel, onChunk func(Chunk), onOversized func(row int)) *Stream {
 	if level < zstd.SpeedFastest || level > zstd.SpeedBestCompression {
@@ -82,6 +93,8 @@ type Stream struct {
 	raw     int
 	pending int   // of raw, the bytes the encoder may hold back
 	err     error // the first error: later rows are dropped, and Flush returns it
+
+	rawSent, bodySent int // for [Stream.Ratio]
 }
 
 var newline = []byte{'\n'}
@@ -134,7 +147,16 @@ func (s *Stream) close() {
 		s.onOversized(s.first)
 		return
 	}
+	s.rawSent, s.bodySent = s.rawSent+raw, s.bodySent+len(body)
 	s.onChunk(Chunk{Body: body, First: s.first, Last: s.next - 1, RawBytes: raw})
+}
+
+// Compressed over raw size of the chunks sent; 0 if none was.
+func (s *Stream) Ratio() float64 {
+	if s.rawSent == 0 {
+		return 0
+	}
+	return float64(s.bodySent) / float64(s.rawSent)
 }
 
 // Rows added after the first error were neither chunked nor reported oversized: the caller must fail them.

@@ -56,9 +56,15 @@ type fakeHP struct {
 	statusErr            error
 	onStatus             func(f *fakeHP, n int) // runs before each status read is answered, n counting reads from 1
 	statusReads          int
+	statusCalls          []statusCall
 	dropped              int              // appends made with a stale token
 	order                []string         // pipes of the accepted appends, in order
 	appendGate, openGate *concurrencyGate // if set, gate the appends and the opens
+}
+
+type statusCall struct {
+	pipe     string
+	channels []string
 }
 
 type fakeHPChannel struct {
@@ -151,6 +157,7 @@ func (f *fakeHP) AppendRows(_ context.Context, ref restapi.ChannelRef, req resta
 func (f *fakeHP) BulkChannelStatus(_ context.Context, pipe restapi.PipeRef, names []string) (map[string]restapi.ChannelStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.statusCalls = append(f.statusCalls, statusCall{pipe: pipe.Pipe, channels: slices.Clone(names)})
 	if f.statusErr != nil {
 		return nil, f.statusErr
 	}
@@ -206,24 +213,35 @@ func (f *fakeHP) committedTracks() []map[string]any {
 	return rows
 }
 
-func (f *fakeHP) channelOf(table string) *fakeHPChannel {
-	return f.channels[table+"-STREAMING/dest-1-rudder-0"]
+// laneChannel is the name of the pod's channel for lane k of a table. Lane 0 is a table's only one unless
+// SnowpipeStreaming.HP.channelsPerTable is above 1.
+func laneChannel(k int) string {
+	if k == 0 {
+		return "dest-1-rudder-0"
+	}
+	return "dest-1-rudder-0-" + strconv.Itoa(k)
 }
 
-func (f *fakeHP) appendsOf(table string) []fakeAppend {
-	if ch := f.channelOf(table); ch != nil {
+func laneKey(table string, k int) string { return table + "-STREAMING/" + laneChannel(k) }
+
+func (f *fakeHP) lane(table string, k int) *fakeHPChannel { return f.channels[laneKey(table, k)] }
+
+func (f *fakeHP) laneAppends(table string, k int) []fakeAppend {
+	if ch := f.lane(table, k); ch != nil {
 		return slices.Concat(ch.committed, ch.pending)
 	}
 	return nil
 }
 
-func (f *fakeHP) commitTracks(n int) {
-	ch := f.channelOf("TRACKS")
+// Commits the first n pending appends of lane k of TRACKS, every one if n is negative.
+func (f *fakeHP) commitLane(k, n int) {
+	ch := f.lane("TRACKS", k)
 	f.commitN(ch, lo.Ternary(n < 0, len(ch.pending), n))
 }
 
-func (f *fakeHP) rejectTracks(offset string) {
-	ch := f.channelOf("TRACKS")
+// One more rejected row on lane k of TRACKS, in the append ending at offset.
+func (f *fakeHP) rejectLane(k int, offset string) {
+	ch := f.lane("TRACKS", k)
 	ch.rowErrors++
 	ch.lastErrorOffset = offset
 }
@@ -479,8 +497,8 @@ func track(jobID int64) testEvent {
 	}
 }
 
-func tracks(n int64) []testEvent {
-	return lo.Map(lo.RangeFrom(int64(1), int(n)), func(id int64, _ int) testEvent { return track(id) })
+func tracks(first, last int64) []testEvent {
+	return lo.Map(jobIDRange(first, last), func(id int64, _ int) testEvent { return track(id) })
 }
 
 func trackIDs(jobIDs ...int64) []any {
@@ -500,6 +518,8 @@ func trackSchema(extra ...string) whutils.ModelTableSchema {
 	}
 	return schema
 }
+
+func jobIDRange(first, last int64) []int64 { return lo.RangeFrom(first, max(0, int(last-first+1))) }
 
 func writeBatch(t testing.TB, events ...testEvent) (string, []int64) {
 	t.Helper()
@@ -609,7 +629,7 @@ func confWith(settings map[string]any) *config.Config {
 	return conf
 }
 
-func tableKey(table string) channelKey { return channelKey{table: table, channel: "dest-1-rudder-0"} }
+func firstLane(table string) channelKey { return channelKey{table: table, channel: laneChannel(0)} }
 
 func hpTestTags(extra stats.Tags) stats.Tags {
 	return lo.Assign(stats.Tags{"module": "batch_router", "workspaceId": "ws-1", "destType": "SNOWPIPE_STREAMING", "destinationId": "dest-1", "version": "2"}, extra)
@@ -625,7 +645,7 @@ func TestManagerV2(t *testing.T) {
 		require.Contains(t, h.wh.tables, "TRACKS")
 		require.Equal(t, []*importInfo{{ChannelID: "dest-1-rudder-0", Offset: "1003", Table: "TRACKS", Count: 3, Version: versionHP}}, b.infos)
 
-		appends := h.api.appendsOf("TRACKS")
+		appends := h.api.laneAppends("TRACKS", 0)
 		require.Len(t, appends, 1)
 		require.Equal(t, [2]string{"1001", "1003"}, [2]string{appends[0].start, appends[0].end})
 		require.Equal(t, trackIDs(1001, 1002, 1003), rowIDs(appends))
@@ -662,7 +682,7 @@ func TestManagerV2(t *testing.T) {
 		require.Equal(t, []int64{2}, b.out.ImportingJobIDs)
 		require.Equal(t, []string{"PLAN"}, h.wh.addedColumns)
 		require.Len(t, h.api.opened, 1)
-		appends := h.api.appendsOf("TRACKS")
+		appends := h.api.laneAppends("TRACKS", 0)
 		require.Equal(t, "pro", appends[len(appends)-1].rows[0]["PLAN"])
 	})
 
@@ -688,7 +708,7 @@ func TestManagerV2(t *testing.T) {
 			check                      func(t *testing.T, h *hpTest, b *sentBatch)
 		}{
 			{
-				name: "a column still missing after adding it stops the batch: nothing is sent", events: tracks(2), failed: []int64{1, 2},
+				name: "a column still missing after adding it stops the batch: nothing is sent", events: tracks(1, 2), failed: []int64{1, 2},
 				setup: func(h *hpTest) {
 					h.wh.tables["TRACKS"] = whutils.ModelTableSchema{"ID": "string"}
 					h.wh.loseColumns = true
@@ -733,12 +753,12 @@ func TestManagerV2(t *testing.T) {
 				check: func(t *testing.T, h *hpTest, b *sentBatch) {
 					require.Len(t, b.infos, 1, "no import for discards that were never sent")
 					require.Equal(t, "TRACKS", b.infos[0].Table)
-					require.Empty(t, h.api.appendsOf("RUDDER_DISCARDS"))
+					require.Empty(t, h.api.laneAppends("RUDDER_DISCARDS", 0))
 				},
 			},
 			{
 				name: "a failed append keeps the chunks committed before it importing", opts: []hpOpt{withOneRowPerChunk()},
-				events: tracks(3), importing: []int64{1}, failed: []int64{2, 3},
+				events: tracks(1, 3), importing: []int64{1}, failed: []int64{2, 3},
 				setup: func(h *hpTest) {
 					h.api.appendErr = func(_ restapi.ChannelRef, n int) error {
 						if n != 2 {
@@ -754,7 +774,7 @@ func TestManagerV2(t *testing.T) {
 				},
 			},
 			{
-				name: "an append whose response was lost but which landed is not failed", events: tracks(2), importing: []int64{1, 2},
+				name: "an append whose response was lost but which landed is not failed", events: tracks(1, 2), importing: []int64{1, 2},
 				setup: func(h *hpTest) {
 					h.api.appendErr = func(ref restapi.ChannelRef, _ int) error {
 						ch := h.api.channels[h.api.key(ref)]
@@ -807,7 +827,7 @@ func TestManagerV2(t *testing.T) {
 			h.send(track(1))
 			// The table is dropped externally while its schema is cached and its channel broken.
 			delete(h.wh.tables, "TRACKS")
-			h.m.state.channels[tableKey("TRACKS")].isBroken = true
+			h.m.state.channels[firstLane("TRACKS")].isBroken = true
 			gone(h)
 			b := h.send(track(2))
 			require.Equal(t, []int64{2}, b.out.ImportingJobIDs)
@@ -818,7 +838,7 @@ func TestManagerV2(t *testing.T) {
 	t.Run("a channel opened with another status code fails the jobs without recreating the table", func(t *testing.T) {
 		h := newHPTest(t, nil)
 		h.send(track(1))
-		h.m.state.channels[tableKey("TRACKS")].isBroken = true
+		h.m.state.channels[firstLane("TRACKS")].isBroken = true
 		h.api.openStatus = func(restapi.ChannelRef) string { return "ERR_CHANNEL_MUST_BE_REOPENED" }
 		opens := len(h.api.opened)
 		b := h.send(track(2))
@@ -834,11 +854,11 @@ func TestManagerV2(t *testing.T) {
 		require.Len(t, b.infos, 2)
 		require.Equal(t, "RUDDER_DISCARDS", b.infos[1].Table)
 		require.Equal(t, "1", b.infos[1].Offset, "discards use the discards channel's own offsets, not job IDs")
-		discards := h.api.appendsOf("RUDDER_DISCARDS")
+		discards := h.api.laneAppends("RUDDER_DISCARDS", 0)
 		require.Len(t, discards, 1)
 		require.Equal(t, "COUNT", discards[0].rows[0]["COLUMN_NAME"], "discard fields are provider-cased")
 		require.Equal(t, "not a number", discards[0].rows[0]["COLUMN_VALUE"])
-		require.Nil(t, h.api.appendsOf("TRACKS")[0].rows[0]["COUNT"])
+		require.Nil(t, h.api.laneAppends("TRACKS", 0)[0].rows[0]["COUNT"])
 
 		h.api.commit()
 		require.True(t, h.poll(b).Complete)
@@ -856,7 +876,7 @@ func TestManagerV2(t *testing.T) {
 		require.Equal(t, "RUDDER_DISCARDS", b.infos[1].Table)
 		require.Equal(t, "4", b.infos[1].Offset)
 		require.Equal(t, 3, b.infos[1].Count)
-		for i, a := range h.api.appendsOf("RUDDER_DISCARDS") {
+		for i, a := range h.api.laneAppends("RUDDER_DISCARDS", 0) {
 			require.Equal(t, strconv.Itoa(i+1), a.end, "each append has its own offset")
 		}
 	})
@@ -896,7 +916,7 @@ func TestManagerV2(t *testing.T) {
 		require.Equal(t, []int64{1, 2}, b.out.ImportingJobIDs, "chunk 2 may still land: nothing discarded it")
 		require.Equal(t, []int64{3}, b.out.FailedJobIDs, "chunk 3 was never sent")
 		require.Equal(t, "2", b.infos[0].Offset)
-		require.True(t, h.m.state.channels[tableKey("TRACKS")].isBroken, "the channel is reopened before its next append")
+		require.True(t, h.m.state.channels[firstLane("TRACKS")].isBroken, "the channel is reopened before its next append")
 
 		h.api.openErr = nil
 		require.True(t, h.poll(b).InProgress, "chunk 1 isn't committed yet")
@@ -911,7 +931,7 @@ func TestManagerV2(t *testing.T) {
 	t.Run("after a restart, uncommitted rows are lost: the import fails, and only the jobs above the committed offset", func(t *testing.T) {
 		h := newHPTest(t, nil, withOneRowPerChunk())
 		b := h.send(track(1), track(2), track(3))
-		h.api.commitTracks(1) // job 1 committed, 2 and 3 pending
+		h.api.commitLane(0, 1) // job 1 committed, 2 and 3 pending
 
 		restarted := h.restart()
 		res := poll(restarted, b.importID)
@@ -1003,8 +1023,8 @@ func TestManagerV2Rejections(t *testing.T) {
 		b := h.send(track(1), track(2), track(3))
 		h.api.commit()
 		const secret = "jane@example.com"
-		h.api.rejectTracks("3")
-		h.api.channelOf("TRACKS").lastErrorMessage = "Value '" + secret + "' cannot be converted to NUMBER, column EVENT, rowIndex:2"
+		h.api.rejectLane(0, "3")
+		h.api.lane("TRACKS", 0).lastErrorMessage = "Value '" + secret + "' cannot be converted to NUMBER, column EVENT, rowIndex:2"
 		res := h.poll(b)
 		require.True(t, res.HasFailed, "reported, so that the batch router asks for the jobs' outcome")
 		// Aborted, not retried: a retry would duplicate the rows that landed.
@@ -1024,7 +1044,7 @@ func TestManagerV2Rejections(t *testing.T) {
 		require.JSONEq(t, `{"table":"PAGES"}`, string(b.out.JobImportingParameters[2]))
 
 		h.api.commit()
-		h.api.rejectTracks("1")
+		h.api.rejectLane(0, "1")
 		res := h.poll(b)
 		require.True(t, res.HasFailed)
 
@@ -1050,20 +1070,20 @@ func TestManagerV2Rejections(t *testing.T) {
 	}{
 		{
 			name:   "the jobs up to the last append with rejected rows are aborted and counted, the later ones succeed",
-			events: tracks(3), succeeded: []int64{3}, aborted: []int64{1, 2}, abortedStat: 2,
-			setup: func(api *fakeHP) { api.commit(); api.rejectTracks("2") },
+			events: tracks(1, 3), succeeded: []int64{3}, aborted: []int64{1, 2}, abortedStat: 2,
+			setup: func(api *fakeHP) { api.commit(); api.rejectLane(0, "2") },
 		},
 		{
 			name:   "after a restart, rows rejected before it aren't told apart: the committed import succeeds",
-			events: tracks(3), restart: true,
-			setup: func(api *fakeHP) { api.commit(); api.rejectTracks("3") },
+			events: tracks(1, 3), restart: true,
+			setup: func(api *fakeHP) { api.commit(); api.rejectLane(0, "3") },
 		},
 		{
 			name:   "a partial commit marks only the committed jobs succeeded",
 			events: []testEvent{track(1001), track(1042), track(2500), track(3000)}, restart: true,
 			succeeded: []int64{1001, 1042}, failed: []int64{2500, 3000},
 			setup: func(api *fakeHP) {
-				api.commitTracks(2) // up to 1042; the other appends are then lost
+				api.commitLane(0, 2) // up to 1042; the other appends are then lost
 				api.loseUncommitted()
 			},
 		},
@@ -1091,9 +1111,9 @@ func TestManagerV2Rejections(t *testing.T) {
 	t.Run("a partial commit aborts the committed jobs up to the rejected append: the rest of the committed ones succeed, the others fail", func(t *testing.T) {
 		h := newHPTest(t, nil, withOneRowPerChunk())
 		b := h.send(track(1), track(2), track(3), track(4))
-		h.api.commitTracks(2) // up to 2; the other appends are then lost
+		h.api.commitLane(0, 2) // up to 2; the other appends are then lost
 		h.api.loseUncommitted()
-		h.api.rejectTracks("1")
+		h.api.rejectLane(0, "1")
 		require.True(t, h.poll(b).InProgress, "the rest of the import may still commit")
 
 		// Past the stuck threshold, the import fails and its channel is reopened; a poll repeated on the reopened channel
@@ -1111,7 +1131,7 @@ func TestManagerV2Rejections(t *testing.T) {
 		h := newHPTest(t, nil)
 		b := h.send(track(1), track(2))
 		h.api.commit()
-		h.api.rejectTracks("2")
+		h.api.rejectLane(0, "2")
 		require.True(t, h.poll(b).HasFailed)
 
 		// e.g. batchrouter failed to write the jobs' statuses, and polls the import again.
@@ -1128,7 +1148,7 @@ func TestManagerV2Rejections(t *testing.T) {
 	t.Run("an import found committed when poll reopens its channel is aborted for rows rejected before", func(t *testing.T) {
 		h := newHPTest(t, nil)
 		b := h.send(track(1), track(2))
-		h.api.rejectTracks("2")
+		h.api.rejectLane(0, "2")
 		require.True(t, h.poll(b).InProgress, "the rejection is recorded, the rows aren't committed yet")
 
 		// Past the stuck threshold, the import fails and its channel is reopened; the rows commit just before.
@@ -1440,7 +1460,7 @@ func TestManagerV2UploadTables(t *testing.T) {
 		require.EqualValues(t, len(tables), h.api.appendGate.max.Load(), "every table's first append was in flight at once")
 		require.Len(t, b.infos, len(tables))
 		for i, table := range tables {
-			appends := h.api.appendsOf(table)
+			appends := h.api.laneAppends(table, 0)
 			require.Len(t, appends, 1, table)
 			require.Len(t, appends[0].rows, 2, table)
 			require.Equal(t, table, b.infos[i].Table, "imports keep the tables' order")
@@ -1470,7 +1490,7 @@ func TestManagerV2UploadTables(t *testing.T) {
 			return track(int64(i+1)).with("EVENT", "string", strings.Repeat("x", 10*1024*1024))
 		})...)
 		requireUpload(t, b.out, b.jobIDs, nil, nil) // nothing is left for the next batch
-		require.Greater(t, len(h.api.appendsOf("TRACKS")), 1, "split across appends")
+		require.Greater(t, len(h.api.laneAppends("TRACKS", 0)), 1, "split across appends")
 	})
 
 	t.Run("new tables are created at the same time, and the channels opened in parallel recorded", func(t *testing.T) {
@@ -1480,7 +1500,7 @@ func TestManagerV2UploadTables(t *testing.T) {
 		requireUpload(t, b.out, b.jobIDs, nil, nil)
 		require.EqualValues(t, len(tables), h.wh.createGate.max.Load())
 		for _, table := range tables {
-			require.NotNil(t, h.m.state.channels[tableKey(table)], table)
+			require.NotNil(t, h.m.state.channels[firstLane(table)], table)
 		}
 	})
 
@@ -1498,7 +1518,7 @@ func TestManagerV2UploadTables(t *testing.T) {
 		h := newHPTest(t, nil)
 		b := sendMisfits(t, h)
 		requireUpload(t, b.out, b.jobIDs, nil, nil)
-		discards := h.api.appendsOf("RUDDER_DISCARDS")
+		discards := h.api.laneAppends("RUDDER_DISCARDS", 0)
 		require.Len(t, discards, 1, "one append for both tables' discards")
 		require.True(t, strings.HasPrefix(h.api.order[0], "RUDDER_DISCARDS"), "discards are appended before any rows: %v", h.api.order)
 		require.Len(t, discards[0].rows, 2)
@@ -1522,7 +1542,7 @@ func TestManagerV2UploadTables(t *testing.T) {
 			fail(h.api)
 			b := sendMisfits(t, h)
 			requireUpload(t, b.out, []int64{3}, []int64{1, 2}, nil)
-			require.Empty(t, h.api.appendsOf("TRACKS"), "no rows sent for tables whose discards failed")
+			require.Empty(t, h.api.laneAppends("TRACKS", 0), "no rows sent for tables whose discards failed")
 		})
 	}
 }
@@ -1558,7 +1578,7 @@ func testHPEvents(table string, columns map[string]string, firstJobID int64, dat
 		if err != nil {
 			panic(err)
 		}
-		events[i] = &hpEvent{data: raw, columns: shared, table: table, jobID: firstJobID + int64(i)}
+		events[i] = &hpEvent{data: raw, columns: shared, table: table, jobID: firstJobID + int64(i), lineBytes: len(raw) + 200}
 	}
 	return events
 }
@@ -1572,6 +1592,12 @@ func testColumns(columns map[string]string) *hpColumns {
 	return c
 }
 
+func newTestDataEvent(jobID int64, data map[string]any) *hpEvent {
+	e := testHPEvents("TRACKS", nil, jobID, []map[string]any{data})[0]
+	e.columns = nil
+	return e
+}
+
 // testUUIDTS is the time the batches of the tests that send tables without an upload were read.
 const testUUIDTS = "2026-11-03T09:00:05.000Z"
 
@@ -1582,6 +1608,285 @@ func preparedInfo(tb testing.TB, m *ManagerV2, events []*hpEvent) *uploadInfo {
 	info := &uploadInfo{tableName: "TRACKS", hpEvents: events, jobIDs: lo.Map(events, func(e *hpEvent, _ int) int64 { return e.jobID }), uuidTS: testUUIDTS}
 	m.prepareEvents(info, schemaOfColumns(events))
 	return info
+}
+
+// newLaneTest splits tables across up to maxLanes lanes, counting 1 KB per chunk, so that a table of a few track events
+// needs several, and sends each row in its own append. Tests change h.conf to change the number of lanes.
+func newLaneTest(t *testing.T, maxLanes int, conf *config.Config) *hpTest {
+	t.Helper()
+	conf = cmp.Or(conf, config.New())
+	conf.Set("SnowpipeStreaming.HP.channelsPerTable", maxLanes)
+	return newHPTest(t, conf, withLaneChunkBytes(1024), withOneRowPerChunk())
+}
+
+// requireLanes checks that the table's imports are one per lane, in lane order, each on its lane's channel and holding
+// the given range of job IDs.
+func requireLanes(t *testing.T, infos []*importInfo, table string, ranges [][2]int64) {
+	t.Helper()
+	lanes := lo.Filter(infos, func(info *importInfo, _ int) bool { return info.Table == table })
+	require.Len(t, lanes, len(ranges))
+	for k, r := range ranges {
+		info := lanes[k]
+		require.Equal(t, laneChannel(k), info.ChannelID, "lane %d", k)
+		require.Equal(t, strconv.FormatInt(r[1], 10), info.Offset, "lane %d", k)
+		require.Equal(t, int(r[1]-r[0]+1), info.Count, "lane %d", k)
+	}
+}
+
+func channelIDs(infos []*importInfo) []string {
+	return lo.Map(infos, func(info *importInfo, _ int) string { return info.ChannelID })
+}
+
+func TestManagerV2Lanes(t *testing.T) {
+	t.Run("a table larger than a chunk is split into contiguous job ID ranges, each appended on its own lane", func(t *testing.T) {
+		h := newLaneTest(t, 3, nil)
+		b := h.send(append(tracks(1, 30), tableEvent("PAGES", 31), tableEvent("PAGES", 32))...)
+		requireUpload(t, b.out, b.jobIDs, nil, nil)
+		requireLanes(t, b.infos, "TRACKS", [][2]int64{{1, 10}, {11, 20}, {21, 30}})
+		requireLanes(t, b.infos, "PAGES", [][2]int64{{31, 32}}) // fits a chunk: its first lane only
+		for k, r := range [][2]int64{{1, 10}, {11, 20}, {21, 30}} {
+			require.Equal(t, trackIDs(jobIDRange(r[0], r[1])...), rowIDs(h.api.laneAppends("TRACKS", k)), "lane %d sends its range, in order", k)
+		}
+
+		require.True(t, h.poll(b).InProgress)
+		h.api.commit()
+		requireCommitted(t, h.poll(b))
+		require.Len(t, h.api.committedTracks(), 30)
+	})
+
+	t.Run("with one channel per table, a large table is sent on its one channel as before", func(t *testing.T) {
+		h := newLaneTest(t, 1, nil)
+		requireLanes(t, h.send(tracks(1, 30)...).infos, "TRACKS", [][2]int64{{1, 30}})
+		require.Greater(t, len(h.api.laneAppends("TRACKS", 0)), 1, "several chunks, on one channel")
+		require.Len(t, h.api.opened, 1)
+	})
+
+	t.Run("the destination's own setting wins", func(t *testing.T) {
+		h := newLaneTest(t, 4, confWith(map[string]any{"SnowpipeStreaming.dest-1.HP.channelsPerTable": 2}))
+		requireLanes(t, h.send(tracks(1, 30)...).infos, "TRACKS", [][2]int64{{1, 15}, {16, 30}})
+	})
+
+	t.Run("lanes are appended in parallel, up to uploadConcurrency", func(t *testing.T) {
+		maxInFlight := func(conf *config.Config, gate *concurrencyGate) int64 {
+			h := newLaneTest(t, 4, conf)
+			h.api.appendGate = gate
+			b := h.send(tracks(1, 40)...)
+			requireUpload(t, b.out, b.jobIDs, nil, nil)
+			return gate.max.Load()
+		}
+		require.EqualValues(t, 4, maxInFlight(nil, newConcurrencyGate(4)), "the first append of every lane was in flight at once")
+		require.LessOrEqual(t, maxInFlight(confWith(map[string]any{"SnowpipeStreaming.HP.uploadConcurrency": 2}), newConcurrencyGate(0)), int64(2))
+	})
+
+	t.Run("a lane whose channel can't be opened is skipped: the table is split across the others", func(t *testing.T) {
+		h := newLaneTest(t, 3, nil)
+		h.api.openErr = func(ref restapi.ChannelRef) error {
+			return lo.Ternary(ref.Channel == laneChannel(1), errors.New("connection reset"), nil)
+		}
+		b := h.send(tracks(1, 30)...)
+		requireUpload(t, b.out, b.jobIDs, nil, nil)
+		require.Equal(t, []string{laneChannel(0), laneChannel(2)}, channelIDs(b.infos))
+		require.Equal(t, []string{"15", "30"}, lo.Map(b.infos, func(info *importInfo, _ int) string { return info.Offset }))
+		require.NotContains(t, h.m.state.channels, channelKey{table: "TRACKS", channel: laneChannel(1)})
+	})
+
+	t.Run("lanes of a table settle on their own: committed, partly committed, aborted and failed", func(t *testing.T) {
+		h := newLaneTest(t, 4, nil)
+		b := h.send(tracks(1, 40)...)
+		requireLanes(t, b.infos, "TRACKS", [][2]int64{{1, 10}, {11, 20}, {21, 30}, {31, 40}})
+
+		h.api.commitLane(0, -1)
+		lane1 := h.api.laneAppends("TRACKS", 1)
+		require.Greater(t, len(lane1), 1, "lane 1 is sent in several appends")
+		h.api.commitLane(1, 1) // only its first append commits
+		partEnd, err := strconv.ParseInt(lane1[0].end, 10, 64)
+		require.NoError(t, err)
+		h.api.commitLane(2, -1)
+		h.api.rejectLane(2, "25") // a row of lane 2 was rejected
+		delete(h.api.channels, laneKey("TRACKS", 3))
+
+		require.True(t, h.poll(b).InProgress, "lane 1 waits for the rest of its rows")
+		h.advance(16 * time.Minute)
+		res := h.poll(b)
+		require.True(t, res.Complete)
+		require.True(t, res.HasFailed)
+
+		// Lane 2's jobs up to its last append with rejected rows are aborted; those appended after it landed.
+		st := b.requireOutcome(t, h.m, res,
+			slices.Concat(jobIDRange(1, 10), jobIDRange(11, partEnd), jobIDRange(26, 30)),
+			slices.Concat(jobIDRange(partEnd+1, 20), jobIDRange(31, 40)),
+			jobIDRange(21, 25))
+		require.Equal(t, http.StatusOK, st.StatusCode)
+		require.Contains(t, st.Metadata.AbortedReasons[21], laneChannel(2), "the reason names the lane's channel")
+	})
+
+	t.Run("after a restart, each lane is polled on its recorded channel, with one status call per pipe", func(t *testing.T) {
+		h := newLaneTest(t, 3, nil)
+		b := h.send(append(tracks(1, 30), tableEvent("PAGES", 31))...)
+		require.Len(t, b.infos, 4)
+		h.api.commit()
+
+		// The restarted pod shares nothing with the first but the import ID, and runs with one lane per table: the
+		// number of lanes isn't recorded, each import names its channel.
+		h.conf.Set("SnowpipeStreaming.HP.channelsPerTable", 1)
+		h.m = h.restart()
+		h.api.statusCalls, h.api.opened = nil, nil
+		requireCommitted(t, h.poll(b))
+		require.ElementsMatch(t, []statusCall{
+			{pipe: "TRACKS-STREAMING", channels: []string{laneChannel(0), laneChannel(1), laneChannel(2)}},
+			{pipe: "PAGES-STREAMING", channels: []string{laneChannel(0)}},
+		}, h.api.statusCalls)
+		require.Empty(t, h.api.opened, "nothing reopened")
+	})
+
+	t.Run("the number of lanes can change between batches: imports in flight are polled on their recorded channels", func(t *testing.T) {
+		h := newLaneTest(t, 3, nil)
+		next := int64(1)
+		for _, lanes := range []int{3, 5, 3, 5} {
+			h.conf.Set("SnowpipeStreaming.HP.channelsPerTable", lanes)
+			b := h.send(tracks(next, next+49)...)
+			ranges := lo.Times(lanes, func(k int) [2]int64 { // 50 events in lanes of as many as can be, in order
+				return [2]int64{next + int64(50*k/lanes), next + int64(50*(k+1)/lanes) - 1}
+			})
+			requireLanes(t, b.infos, "TRACKS", ranges)
+			next += 50
+
+			h.conf.Set("SnowpipeStreaming.HP.channelsPerTable", 8-lanes) // changed while the batch is in flight
+			h.api.statusCalls = nil
+			require.True(t, h.poll(b).InProgress)
+			require.True(t, h.poll(b).InProgress, "each lane's rows are pending: neither committed nor lost")
+			for _, call := range h.api.statusCalls {
+				require.Equal(t, channelIDs(b.infos), call.channels)
+			}
+			h.api.commit()
+			requireCommitted(t, h.poll(b))
+		}
+		require.Len(t, h.api.opened, 5, "each lane's channel is opened once, at its first use, and kept")
+		require.Zero(t, h.api.dropped)
+		require.Len(t, h.api.committedTracks(), 200)
+	})
+
+	t.Run("a lane reopened with the committed offset of an earlier batch waits for its own rows", func(t *testing.T) {
+		h := newLaneTest(t, 2, nil)
+		b := h.send(tracks(1, 20)...)
+		h.api.commit()
+		require.False(t, h.poll(b).HasFailed)
+
+		// A restarted pod reopens lane 1, whose committed offset is the end of the earlier batch's range.
+		h.m = h.restart()
+		b = h.send(tracks(21, 40)...)
+		requireLanes(t, b.infos, "TRACKS", [][2]int64{{21, 30}, {31, 40}})
+		require.Equal(t, "20", h.m.state.channels[channelKey{table: "TRACKS", channel: laneChannel(1)}].committedOffset)
+
+		require.True(t, h.poll(b).InProgress)
+		require.True(t, h.poll(b).InProgress, "the old offset is neither the import's nor within it")
+		h.api.commit()
+		requireCommitted(t, h.poll(b))
+	})
+
+	t.Run("a lane no longer used is still recovered, then forgotten once idle", func(t *testing.T) {
+		h := newLaneTest(t, 3, nil)
+		b := h.send(tracks(1, 30)...)
+		h.api.commitLane(0, -1)
+		h.api.commitLane(1, -1) // lane 2's rows never commit
+
+		h.conf.Set("SnowpipeStreaming.HP.channelsPerTable", 1)
+		h.m = h.restart()
+		h.api.statusCalls, h.api.opened = nil, nil
+		res := h.poll(b)
+		require.True(t, res.Complete)
+		require.True(t, res.HasFailed)
+		require.Equal(t, []string{laneChannel(2)}, lo.Map(h.api.opened, func(ref restapi.ChannelRef, _ int) string { return ref.Channel }), "only the failed lane is reopened, though one lane is used now")
+		lane2 := channelKey{table: "TRACKS", channel: laneChannel(2)}
+		require.Contains(t, h.m.state.channels, lane2)
+		b.requireOutcome(t, h.m, res, jobIDRange(1, 20), jobIDRange(21, 30), nil)
+
+		for jobID := range int64(laneIdleBatches + 1) {
+			require.Contains(t, h.m.state.channels, lane2, "kept for laneIdleBatches uploads")
+			b := h.send(track(100 + jobID))
+			h.api.commit()
+			require.False(t, h.poll(b).HasFailed)
+		}
+		require.NotContains(t, h.m.state.channels, lane2, "forgotten once unused for longer")
+		require.Contains(t, h.m.state.channels, firstLane("TRACKS"), "the first lane is always kept")
+	})
+}
+
+func TestManagerV2GetUploadStatsByLane(t *testing.T) {
+	m := newHPTest(t, nil).m
+	file, jobIDs := writeBatch(t, track(1), track(2), track(3), track(4), track(9))
+	for _, tc := range []struct {
+		name                          string
+		params                        string
+		succeeded, failed, aborted    []int64
+		failedReasons, abortedReasons map[int64]string
+	}{
+		{
+			name: "each job is settled by the import of its table whose range holds it, and a job of no lane fails",
+			params: `[
+				{"channelId":"dest-1-rudder-0","offset":"2","table":"TRACKS","count":2,"version":2},
+				{"channelId":"dest-1-rudder-0-1","offset":"3","table":"TRACKS","failed":true,"aborted":true,"reason":"rejected","count":1,"version":2},
+				{"channelId":"dest-1-rudder-0-2","offset":"4","table":"TRACKS","failed":true,"reason":"lost","count":1,"version":2}
+			]`,
+			succeeded: []int64{1, 2}, failed: []int64{4, 9}, aborted: []int64{3},
+			failedReasons: map[int64]string{4: "lost", 9: errNoImport}, abortedReasons: map[int64]string{3: "rejected"},
+		},
+		{
+			name:      "a job of no import fails without aborted imports too",
+			params:    `[{"channelId":"dest-1-rudder-0","offset":"4","table":"TRACKS","count":4,"version":2}]`,
+			succeeded: []int64{1, 2, 3, 4}, failed: []int64{9},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := uploadStats(t, m, file, jobIDs, tc.params)
+			require.Equal(t, http.StatusOK, st.StatusCode)
+			require.Equal(t, tc.succeeded, st.Metadata.SucceededKeys)
+			require.Equal(t, tc.failed, st.Metadata.FailedKeys)
+			require.Equal(t, tc.aborted, st.Metadata.AbortedKeys)
+			for jobID, reason := range tc.failedReasons {
+				require.Equal(t, reason, st.Metadata.FailedReasons[jobID], "job %d", jobID)
+			}
+			for jobID, reason := range tc.abortedReasons {
+				require.Equal(t, reason, st.Metadata.AbortedReasons[jobID], "job %d", jobID)
+			}
+		})
+	}
+}
+
+func TestSplitLanes(t *testing.T) {
+	ids := func(lanes [][]*hpEvent) [][]int64 {
+		return lo.Map(lanes, func(lane []*hpEvent, _ int) []int64 {
+			return lo.Map(lane, func(e *hpEvent, _ int) int64 { return e.jobID })
+		})
+	}
+	events := func(ids ...int64) []*hpEvent {
+		return lo.Map(ids, func(id int64, _ int) *hpEvent { return newTestDataEvent(id, nil) })
+	}
+	require.Equal(t, [][]int64{{1, 2, 3}, {4, 5, 6}, {7, 8, 9, 10}}, ids(splitLanes(events(jobIDRange(1, 10)...), 3)))
+	require.Equal(t, [][]int64{{1, 2, 3, 4}}, ids(splitLanes(events(1, 2, 3, 4), 1)))
+	require.Equal(t, [][]int64{{1}, {2}}, ids(splitLanes(events(1, 2), 5)), "no more lanes than events")
+	require.Equal(t, [][]int64{{1, 2, 2}, {3}}, ids(splitLanes(events(1, 2, 2, 3), 2)), "a job ID stays in one lane")
+	require.Equal(t, [][]int64{{1, 1, 1, 1, 1, 1, 1}, {2, 3}}, ids(splitLanes(events(1, 1, 1, 1, 1, 1, 1, 2, 3), 3)),
+		"a job ID running past the next lane's boundary")
+	require.Empty(t, splitLanes(nil, 3))
+
+	t.Run("appending to a lane never writes into the next", func(t *testing.T) {
+		lanes := splitLanes(events(1, 2, 3, 4), 2)
+		_ = append(lanes[0], newTestDataEvent(99, nil))
+		require.Equal(t, int64(3), lanes[1][0].jobID)
+	})
+}
+
+func TestManagerV2_laneCount(t *testing.T) {
+	m := newTestManagerV2(t, newFakeHP(), newFakeWarehouse(), stats.NOP, nil, withLaneChunkBytes(1000))
+	info := func(events, rawBytes int) *uploadInfo {
+		return &uploadInfo{hpEvents: make([]*hpEvent, events), rawBytes: rawBytes}
+	}
+	require.Equal(t, 1, m.laneCount(4, info(100, 1000), 0), "fits a chunk")
+	require.Equal(t, 2, m.laneCount(4, info(100, 1001), 0))
+	require.Equal(t, 4, m.laneCount(4, info(100, 10_000), 0), "at most channelsPerTable")
+	require.Equal(t, 1, m.laneCount(1, info(100, 10_000), 0))
+	require.Equal(t, 1, m.laneCount(4, info(1, 10_000), 0), "one event")
 }
 
 func TestResolveImport(t *testing.T) {
@@ -1726,7 +2031,7 @@ func TestManagerV2_Poll_unreadableStatuses(t *testing.T) {
 	unreopenable := func(status int) func(h *hpTest) {
 		return func(h *hpTest) {
 			h.api.loseUncommitted()
-			h.m.state.channels[tableKey("TRACKS")].appendedOffset = ""
+			h.m.state.channels[firstLane("TRACKS")].appendedOffset = ""
 			h.api.openErr = func(restapi.ChannelRef) error {
 				return &restapi.APIError{StatusCode: status, Code: "390144", Message: "JWT token is invalid: 'secret'"}
 			}
@@ -2603,6 +2908,7 @@ func TestReadBatch(t *testing.T) {
 		require.Equal(t, []int64{1, 2, 3}, lo.Map(events, func(e *hpEvent, _ int) int64 { return e.jobID }))
 		require.Equal(t, []string{"T", "U", "T"}, lo.Map(events, func(e *hpEvent, _ int) string { return e.table }))
 		require.Equal(t, `{"A":1}`, string(events[0].data))
+		require.Len(t, hpLine("T", `{"A":"int"}`, `{"A":1}`, 1), events[0].lineBytes, "without the \\r")
 		require.Same(t, events[0].columns, events[2].columns, "the same columns are shared")
 		require.Nil(t, events[1].columns)
 		require.Nil(t, events[2].data)
@@ -2622,6 +2928,7 @@ func TestReadBatch(t *testing.T) {
 		require.Len(t, events, len(lines))
 		for i, e := range events {
 			require.Equal(t, int64(i), e.jobID)
+			require.Len(t, lines[i], e.lineBytes)
 		}
 		require.Len(t, events[7].data, len(big)+8)
 	})
