@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"strings"
 	"testing"
 
@@ -116,9 +117,15 @@ func TestGetTemporaryS3CredIntegration(t *testing.T) {
 
 	ctx := context.Background()
 	prefix := "test-s3-policy/" + RandHex()
-	table := prefix + "/rudder-warehouse-load-objects/tracks"
-	ownKey, otherKey := table+"/source1/load1-tracks/1.csv.gz", table+"/source2/load1-tracks/1.csv.gz"
-	for _, key := range []string{ownKey, otherKey} {
+	loadFile := prefix + "/rudder-warehouse-load-objects/tracks/source1/load1-tracks/1.csv.gz"
+	manifest := prefix + "/rudder-redshift-manifests/source1/2026-12-18/tracks/manifest1"
+	otherKeys := []string{
+		prefix + "/rudder-warehouse-load-objects/tracks/source2/load1-tracks/1.csv.gz",
+		prefix + "/rudder-warehouse-load-objects/tracks/source10/load1-tracks/1.csv.gz", // source1 is a prefix of source10
+		prefix + "/rudder-warehouse-load-objects/users/source1/load1-users/1.csv.gz",
+		prefix + "/rudder-redshift-manifests/source2/2026-12-18/tracks/manifest1",
+	}
+	for _, key := range append([]string{loadFile, manifest}, otherKeys...) {
 		_, err := owner.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("data")})
 		require.NoError(t, err)
 		t.Cleanup(func() {
@@ -155,38 +162,43 @@ func TestGetTemporaryS3CredIntegration(t *testing.T) {
 	}
 	mint := func(t *testing.T, destinationConfig map[string]any) *s3v2.Client {
 		t.Helper()
+		location := fmt.Sprintf("https://%s.s3.%s.amazonaws.com/", testCredentials.Bucket, testCredentials.Region)
 		accessKeyID, accessKey, sessionToken, err := GetTemporaryS3Cred(
-			&backendconfig.DestinationT{Config: destinationConfig},
-			fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", testCredentials.Bucket, testCredentials.Region, ownKey),
+			&backendconfig.DestinationT{Config: destinationConfig}, location+loadFile, location+manifest,
 		)
 		require.NoError(t, err)
 		require.NotEmpty(t, sessionToken)
 		return newClient(accessKeyID, accessKey, sessionToken)
 	}
 
-	t.Run("scoped copy user credentials only read the source's folder", func(t *testing.T) {
+	t.Run("scoped copy user credentials only read the source's folders", func(t *testing.T) {
 		setScopeS3Credentials(t, true)
 		scoped := mint(t, copyUser)
 
-		require.NoError(t, get(scoped, ownKey))
-		require.NoError(t, list(scoped, table+"/source1/load1-tracks/"))
+		for _, key := range []string{loadFile, manifest} {
+			require.NoError(t, get(scoped, key), key)
+			require.NoError(t, list(scoped, path.Dir(key)+"/"), key)
 
-		requireDenied(t, get(scoped, otherKey))
-		requireDenied(t, list(scoped, table+"/source2/"))
+			_, err := scoped.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("changed")})
+			requireDenied(t, err)
+			_, err = scoped.DeleteObject(ctx, &s3v2.DeleteObjectInput{Bucket: bucket, Key: aws.String(key)})
+			requireDenied(t, err)
+		}
+		for _, key := range otherKeys {
+			requireDenied(t, get(scoped, key))
+			requireDenied(t, list(scoped, path.Dir(key)+"/"))
+		}
 		requireDenied(t, list(scoped, prefix+"/"))
-		_, err := scoped.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(ownKey), Body: strings.NewReader("changed")})
-		requireDenied(t, err)
-		_, err = scoped.DeleteObject(ctx, &s3v2.DeleteObjectInput{Bucket: bucket, Key: aws.String(ownKey)})
-		requireDenied(t, err)
+		requireDenied(t, list(scoped, "")) // the whole bucket
 	})
 
 	t.Run("the customer's own keys are never scoped", func(t *testing.T) {
 		setScopeS3Credentials(t, true)
-		require.NoError(t, get(mint(t, customerKeys), otherKey))
+		require.NoError(t, get(mint(t, customerKeys), otherKeys[0]))
 	})
 
 	t.Run("nothing is scoped while the setting is off", func(t *testing.T) {
 		setScopeS3Credentials(t, false)
-		require.NoError(t, get(mint(t, copyUser), otherKey))
+		require.NoError(t, get(mint(t, copyUser), otherKeys[0]))
 	})
 }
