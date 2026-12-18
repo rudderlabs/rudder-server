@@ -267,13 +267,20 @@ func TestReconstructingJSONForServerSideSDK(t *testing.T) {
 		                {"anonymousId":"anon_id_2","event":"event_2_2"},
 		                {"anonymousId":"anon_id_1","event":"event_1_3"}
 		            ]}`
-				response, payloadError := getUsersPayload([]byte(testValidBody))
+				response, payloadError := getUsersPayload([]byte(testValidBody), 200)
 				key, err := kituuid.GetMD5UUID(tc.inputKey)
 				require.Equal(t, tc.value, string(response[key.String()]))
 				require.NoError(t, err)
 				require.NoError(t, payloadError)
 			})
 		}
+	})
+
+	t.Run("should reject payloads nested deeper than the limit", func(t *testing.T) {
+		_, err := getUsersPayload(nestedRequestBody("import", 201), 200)
+		require.EqualError(t, err, response.RequestBodyTooDeep)
+		_, err = getUsersPayload(nestedRequestBody("import", 200), 200)
+		require.NoError(t, err)
 	})
 }
 
@@ -1255,6 +1262,23 @@ func TestGateway(t *testing.T) {
 			)
 		})
 
+		t.Run("should accept requests nested up to the configured limit", func(t *testing.T) {
+			f := newValidRequestsFixture(t)
+			f.mockJobsDB.EXPECT().WithStoreSafeTx(gomock.Any(), gomock.Any()).AnyTimes().Do(func(
+				ctx context.Context,
+				fn func(jobsdb.StoreSafeTx) error,
+			) {
+				_ = fn(jobsdb.EmptyStoreSafeTx())
+			}).Return(nil)
+			f.mockJobsDB.EXPECT().StoreInTx(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+			maxDepth := f.gateway.conf.maxReqNestingDepth.Load()
+			for handlerType, handler := range allHandlers(f.gateway) {
+				body := nestedRequestBody(handlerType, maxDepth)
+				expectHandlerResponse(t, handler, authorizedRequest(WriteKeyEnabled, bytes.NewReader(body)), http.StatusOK, "ok", handlerType)
+			}
+		})
+
 		t.Run("should accept requests with both userId and anonymousId absent in case of extract events", func(t *testing.T) {
 			f := newValidRequestsFixture(t)
 			extractHandlers := map[string]http.HandlerFunc{
@@ -1700,6 +1724,40 @@ func TestGateway(t *testing.T) {
 				invalidBody := "not-a-valid-json"
 				expectHandlerResponse(t, handler, authorizedRequest(WriteKeyEnabled, bytes.NewBufferString(invalidBody)), http.StatusBadRequest, response.InvalidJSON+"\n", handlerType)
 			}
+		})
+
+		t.Run("should reject requests nested deeper than the configured limit", func(t *testing.T) {
+			f := newInvalidRequestsFixture(t)
+			maxDepth := f.gateway.conf.maxReqNestingDepth.Load()
+			for handlerType, handler := range allHandlers(f.gateway) {
+				body := nestedRequestBody(handlerType, maxDepth+1)
+				expectHandlerResponse(t, handler, authorizedRequest(WriteKeyEnabled, bytes.NewReader(body)), http.StatusBadRequest, response.RequestBodyTooDeep+"\n", handlerType)
+			}
+			body := nestedRequestBody("replay", maxDepth+1)
+			expectHandlerResponse(t, f.gateway.webReplayHandler(), authorizedReplayRequest(ReplaySourceID, bytes.NewReader(body)), http.StatusBadRequest, response.RequestBodyTooDeep+"\n", "replay")
+			body = nestedRequestBody("retl", maxDepth+1)
+			expectHandlerResponse(t, f.gateway.webRetlHandler(), authorizedRETLRequest(RETLSourceID, bytes.NewReader(body)), http.StatusBadRequest, response.RequestBodyTooDeep+"\n", "retl")
+
+			require.Eventually(t,
+				func() bool {
+					stat := f.statsStore.Get(
+						"gateway.write_key_failed_requests",
+						map[string]string{
+							"source":        rCtxEnabled.SourceTag(),
+							"sourceID":      rCtxEnabled.SourceID,
+							"workspaceId":   rCtxEnabled.WorkspaceID,
+							"writeKey":      rCtxEnabled.WriteKey,
+							"reqType":       "track",
+							"reason":        response.RequestBodyTooDeep,
+							"sourceType":    rCtxEnabled.SourceCategory,
+							"sdkVersion":    "",
+							"sourceDefName": rCtxEnabled.SourceDefName,
+						},
+					)
+					return stat != nil && stat.LastValue() == float64(1)
+				},
+				time.Second, 10*time.Millisecond,
+			)
 		})
 
 		t.Run("should reject requests with request bodies larger than configured limit", func(t *testing.T) {
@@ -2869,6 +2927,25 @@ func endpointsToVerify() ([]string, []string, []string) {
 		"/internal/v2/job-status/123/failed-records",
 	}
 	return getEndpoints, postEndpoints, deleteEndpoints
+}
+
+// nestedRequestBody returns a request body for handlerType that nests depth levels deep, counting the batch envelope of
+// the handlers that take one. The event also holds a string full of brackets, which must not count towards the depth.
+func nestedRequestBody(handlerType string, depth int) []byte {
+	batch := handlerType == "batch" || handlerType == "import" || handlerType == "replay" || handlerType == "retl"
+	eventDepth := depth
+	if batch {
+		eventDepth -= 2 // the body object and the batch array
+	}
+	arrays := eventDepth - 1 // the event object
+	event := fmt.Sprintf(`{"userId":"dummyId","type":"track","event":"e","properties":{"text":%q,"nested":%s}}`,
+		strings.Repeat("[{", depth),
+		strings.Repeat("[", arrays-1)+strings.Repeat("]", arrays-1),
+	)
+	if batch {
+		return fmt.Appendf(nil, `{"batch":[%s]}`, event)
+	}
+	return []byte(event)
 }
 
 func allHandlers(gw *Handle) map[string]http.HandlerFunc {
