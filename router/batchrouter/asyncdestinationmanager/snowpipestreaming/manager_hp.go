@@ -1,16 +1,19 @@
 package snowpipestreaming
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
+	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
@@ -198,8 +201,14 @@ func (m *ManagerV2) ensureAPI(destConf *destConfig) error {
 	return nil
 }
 
+// Transform copies the payload as stored into the classic line format: decoding and encoding it again costs most
+// of a batch's build time and memory. Payloads that aren't a one-line JSON object take the classic path.
 func (m *ManagerV2) Transform(job *jobsdb.JobT) (string, error) {
-	return m.base.Transform(job)
+	payload := bytes.TrimSpace(job.EventPayload)
+	if len(payload) == 0 || payload[0] != '{' || bytes.ContainsAny(payload, "\r\n") || !jsonrs.Valid(payload) {
+		return m.base.Transform(job)
+	}
+	return `{"message":` + string(payload) + `,"metadata":{"job_id":` + strconv.FormatInt(job.JobID, 10) + `}}`, nil
 }
 
 // Not via the warehouse factory: its stats decorator hides the connection SHOW COLUMNS needs.
