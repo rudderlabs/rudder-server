@@ -122,6 +122,34 @@ func TestWebhookMaxRequestSize(t *testing.T) {
 	require.Equal(t, http.StatusRequestEntityTooLarge, resp.Result().StatusCode)
 }
 
+func TestWebhookRequestHandlerRejectsBlankBodyImmediately(t *testing.T) {
+	initWebhook()
+
+	ctrl := gomock.NewController(t)
+	mockGW := mockWebhook.NewMockGateway(ctrl)
+	// A rejected request must never reach the batcher, so the transformer
+	// response metrics are not tracked for it.
+	mockGW.EXPECT().TrackRequestMetrics(gomock.Any()).Times(0)
+
+	webhookHandler := Setup(mockGW, transformer.NewNoOpService(), stats.NOP, config.Default, newSourceStatReporter)
+	t.Cleanup(func() {
+		_ = webhookHandler.Shutdown()
+	})
+	webhookHandler.Register(sourceDefName)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/webhook", http.NoBody)
+	resp := httptest.NewRecorder()
+
+	reqCtx := context.WithValue(req.Context(), gwtypes.CtxParamCallType, "webhook")
+	reqCtx = context.WithValue(reqCtx, gwtypes.CtxParamAuthRequestContext, &gwtypes.AuthRequestContext{
+		SourceDefName: sourceDefName,
+	})
+
+	webhookHandler.RequestHandler(resp, req.WithContext(reqCtx))
+	require.Equal(t, http.StatusBadRequest, resp.Result().StatusCode)
+	require.Contains(t, resp.Body.String(), response.RequestBodyNil)
+}
+
 func newSourceStatReporter(_ *gwtypes.AuthRequestContext, _ string) gwtypes.StatReporter {
 	return &gwStats.SourceStat{}
 }
