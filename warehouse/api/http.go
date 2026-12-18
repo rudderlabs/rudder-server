@@ -187,6 +187,7 @@ func (a *Api) addMasterEndpoints(ctx context.Context, r chi.Router) {
 		SchemaSnapshotHandler: schemaSnapshotHandler,
 		Connections:           a.bcManager,
 		AuthToken:             a.conf.GetStringVar("", "Warehouse.apiToken"),
+		EnforceAuth:           a.conf.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"),
 	}).Handler())
 
 	if a.config.internalEndpointsEnabled {

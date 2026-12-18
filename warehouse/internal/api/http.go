@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
@@ -69,7 +70,8 @@ type WarehouseAPI struct {
 	Multitenant           *multitenant.Manager
 	SchemaSnapshotHandler *StagingFileSchemaSnapshotHandler
 	Connections           connectionsGetter
-	AuthToken             string // Warehouse.apiToken; requests must carry it as a bearer token when set
+	AuthToken             string                   // Warehouse.apiToken; requests should carry it as a bearer token when set
+	EnforceAuth           config.ValueLoader[bool] // Warehouse.apiTokenEnforce; mismatches are rejected only while it is on
 }
 
 type destinationSchema struct {
@@ -165,20 +167,21 @@ func validLocation(location string) bool {
 // - POST /v1/process
 func (api *WarehouseAPI) Handler() http.Handler {
 	srvMux := chi.NewRouter()
-	srvMux.With(RequireToken(api.AuthToken)).Post("/v1/process", api.processHandler)
+	srvMux.With(RequireToken(api.AuthToken, api.EnforceAuth)).Post("/v1/process", api.processHandler)
 	return srvMux
 }
 
-// RequireToken returns middleware for internal warehouse routes that rejects requests without
-// "Authorization: Bearer <token>". An empty token disables the check.
-func RequireToken(token string) func(http.Handler) http.Handler {
-	if token == "" {
+// RequireToken returns middleware for internal warehouse routes that checks for "Authorization: Bearer <token>".
+// An empty token disables the check, and mismatches are rejected only while enforce is on, so callers can be
+// rolled out before enforcement.
+func RequireToken(token string, enforce config.ValueLoader[bool]) func(http.Handler) http.Handler {
+	if token == "" || enforce == nil {
 		return func(next http.Handler) http.Handler { return next }
 	}
 	expected := []byte("Bearer " + token)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expected) != 1 {
+			if enforce.Load() && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expected) != 1 {
 				http.Error(w, ierrors.ErrUnauthorized.Error(), http.StatusUnauthorized)
 				return
 			}

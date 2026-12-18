@@ -134,6 +134,7 @@ func TestAPI_Process(t *testing.T) {
 		storeErr             error
 		connections          *fakeConnections
 		authToken            string
+		enforceAuth          bool
 		reqAuthHeader        string
 
 		storage []model.StagingFileWithSchema
@@ -223,9 +224,10 @@ func TestAPI_Process(t *testing.T) {
 			expectedTotalEvents: 2,
 		},
 		{
-			name:      "request without a token when one is configured",
-			reqBody:   body,
-			authToken: "secret",
+			name:        "request without a token when one is configured",
+			reqBody:     body,
+			authToken:   "secret",
+			enforceAuth: true,
 
 			expectedRespCode: http.StatusUnauthorized,
 			expectedRespBody: "unauthorized\n",
@@ -234,10 +236,34 @@ func TestAPI_Process(t *testing.T) {
 			name:          "request with a wrong token",
 			reqBody:       body,
 			authToken:     "secret",
+			enforceAuth:   true,
 			reqAuthHeader: "Bearer other",
 
 			expectedRespCode: http.StatusUnauthorized,
 			expectedRespBody: "unauthorized\n",
+		},
+		{
+			name:      "request without a token is accepted while not enforced",
+			reqBody:   body,
+			authToken: "secret",
+
+			storage: []model.StagingFileWithSchema{expectedStagingFile},
+
+			expectedRespCode:    http.StatusOK,
+			expectedSchemaSize:  1003,
+			expectedTotalEvents: 2,
+		},
+		{
+			name:          "request with a wrong token is accepted while not enforced",
+			reqBody:       body,
+			authToken:     "secret",
+			reqAuthHeader: "Bearer other",
+
+			storage: []model.StagingFileWithSchema{expectedStagingFile},
+
+			expectedRespCode:    http.StatusOK,
+			expectedSchemaSize:  1003,
+			expectedTotalEvents: 2,
 		},
 		{
 			name:        "connection is not configured",
@@ -311,6 +337,7 @@ func TestAPI_Process(t *testing.T) {
 				Multitenant: m,
 				Connections: connections,
 				AuthToken:   tc.authToken,
+				EnforceAuth: config.SingleValueLoader(tc.enforceAuth),
 				SchemaSnapshotHandler: &api.StagingFileSchemaSnapshotHandler{
 					Snapshots: &mockStagingFileSchemaSnapshotGetter{
 						getFunc: func(ctx context.Context, sourceID, destinationID, workspaceID string, schemaBytes json.RawMessage) (*model.StagingFileSchemaSnapshot, error) {
@@ -356,6 +383,37 @@ func TestAPI_Process(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRequireToken(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	serve := func(h http.Handler, authHeader string) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/process", nil)
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		return resp.Code
+	}
+
+	t.Run("no token configured lets every request through", func(t *testing.T) {
+		h := api.RequireToken("", config.SingleValueLoader(true))(ok)
+		require.Equal(t, http.StatusOK, serve(h, ""))
+	})
+
+	t.Run("enforcement follows the reloadable setting", func(t *testing.T) {
+		c := config.New()
+		enforce := c.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce")
+		h := api.RequireToken("secret", enforce)(ok)
+
+		require.Equal(t, http.StatusOK, serve(h, ""))
+		c.Set("Warehouse.apiTokenEnforce", true)
+		require.Equal(t, http.StatusUnauthorized, serve(h, ""))
+		require.Equal(t, http.StatusOK, serve(h, "Bearer secret"))
+		c.Set("Warehouse.apiTokenEnforce", false)
+		require.Equal(t, http.StatusOK, serve(h, "Bearer other"))
+	})
 }
 
 func TestAPI_Process_WithSchemaPatch(t *testing.T) {
