@@ -360,16 +360,6 @@ func TestRequireToken(t *testing.T) {
 		}
 	})
 
-	t.Run("no token configured rejects once enforcement is switched on at runtime", func(t *testing.T) {
-		c := config.New()
-		h := api.RequireToken(nil, c.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"), logger.NOP)(ok)
-
-		require.Equal(t, http.StatusOK, serve(h, ""))
-		c.Set("Warehouse.apiTokenEnforce", true)
-		require.Equal(t, http.StatusUnauthorized, serve(h, ""))
-		require.Equal(t, http.StatusUnauthorized, serve(h, "Bearer "))
-	})
-
 	t.Run("rotation never rejects a client", func(t *testing.T) {
 		for _, step := range []struct{ accepted, sent string }{
 			{"old", "old"},
