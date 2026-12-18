@@ -397,15 +397,32 @@ func TestRequireToken(t *testing.T) {
 		return resp.Code
 	}
 
-	t.Run("no token configured lets every request through", func(t *testing.T) {
-		h := api.RequireToken("", config.SingleValueLoader(true))(ok)
+	t.Run("no token configured and not enforced lets every request through", func(t *testing.T) {
+		h := api.RequireToken("", config.SingleValueLoader(false), logger.NOP)(ok)
 		require.Equal(t, http.StatusOK, serve(h, ""))
+	})
+
+	t.Run("no token configured but enforced rejects every request", func(t *testing.T) {
+		h := api.RequireToken("", config.SingleValueLoader(true), logger.NOP)(ok)
+		for _, authHeader := range []string{"", "Bearer ", "Bearer other"} {
+			require.Equal(t, http.StatusUnauthorized, serve(h, authHeader))
+		}
+	})
+
+	t.Run("no token configured rejects once enforcement is switched on at runtime", func(t *testing.T) {
+		c := config.New()
+		h := api.RequireToken("", c.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"), logger.NOP)(ok)
+
+		require.Equal(t, http.StatusOK, serve(h, ""))
+		c.Set("Warehouse.apiTokenEnforce", true)
+		require.Equal(t, http.StatusUnauthorized, serve(h, ""))
+		require.Equal(t, http.StatusUnauthorized, serve(h, "Bearer "))
 	})
 
 	t.Run("enforcement follows the reloadable setting", func(t *testing.T) {
 		c := config.New()
 		enforce := c.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce")
-		h := api.RequireToken("secret", enforce)(ok)
+		h := api.RequireToken("secret", enforce, logger.NOP)(ok)
 
 		require.Equal(t, http.StatusOK, serve(h, ""))
 		c.Set("Warehouse.apiTokenEnforce", true)
@@ -590,6 +607,7 @@ func TestAPI_Process_WithSchemaPatch(t *testing.T) {
 				Stats:       statsStore,
 				Multitenant: m,
 				Connections: newFakeConnections("279L3V7FSpx43LaNJ0nIs9KRaNC", "279L3gEKqwruBoKGsXZtSVX7vIy"),
+				EnforceAuth: config.SingleValueLoader(false),
 				SchemaSnapshotHandler: &api.StagingFileSchemaSnapshotHandler{
 					Snapshots: &mockStagingFileSchemaSnapshotGetter{
 						getFunc: tc.getSnapshotFunc,

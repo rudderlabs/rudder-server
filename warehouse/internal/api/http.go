@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/time/rate"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -70,8 +71,8 @@ type WarehouseAPI struct {
 	Multitenant           *multitenant.Manager
 	SchemaSnapshotHandler *StagingFileSchemaSnapshotHandler
 	Connections           connectionsGetter
-	AuthToken             string                   // Warehouse.apiToken; requests should carry it as a bearer token when set
-	EnforceAuth           config.ValueLoader[bool] // Warehouse.apiTokenEnforce; mismatches are rejected only while it is on
+	AuthToken             string                   // Warehouse.apiToken; requests should carry it as a bearer token
+	EnforceAuth           config.ValueLoader[bool] // Warehouse.apiTokenEnforce, required; mismatches are rejected only while it is on
 }
 
 type destinationSchema struct {
@@ -167,21 +168,24 @@ func validLocation(location string) bool {
 // - POST /v1/process
 func (api *WarehouseAPI) Handler() http.Handler {
 	srvMux := chi.NewRouter()
-	srvMux.With(RequireToken(api.AuthToken, api.EnforceAuth)).Post("/v1/process", api.processHandler)
+	srvMux.With(RequireToken(api.AuthToken, api.EnforceAuth, api.Logger)).Post("/v1/process", api.processHandler)
 	return srvMux
 }
 
 // RequireToken returns middleware for internal warehouse routes that checks for "Authorization: Bearer <token>".
-// An empty token disables the check, and mismatches are rejected only while enforce is on, so callers can be
-// rolled out before enforcement.
-func RequireToken(token string, enforce config.ValueLoader[bool]) func(http.Handler) http.Handler {
-	if token == "" || enforce == nil {
-		return func(next http.Handler) http.Handler { return next }
-	}
+// Mismatches are rejected only while enforce is on, so callers can be rolled out before enforcement.
+// Enforcing without a token rejects every request rather than leaving the route open.
+func RequireToken(token string, enforce config.ValueLoader[bool], log logger.Logger) func(http.Handler) http.Handler {
 	expected := []byte("Bearer " + token)
+	missingTokenLog := &rate.Sometimes{Interval: time.Minute}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if enforce.Load() && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expected) != 1 {
+			if enforce.Load() && (token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expected) != 1) {
+				if token == "" {
+					missingTokenLog.Do(func() {
+						log.Errorn("rejecting requests: Warehouse.apiTokenEnforce is on but Warehouse.apiToken is not set")
+					})
+				}
 				http.Error(w, ierrors.ErrUnauthorized.Error(), http.StatusUnauthorized)
 				return
 			}
