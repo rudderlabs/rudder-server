@@ -74,6 +74,29 @@ var credentialRejections = []int{
 	394306, // JWT_TOKEN_INVALID_FORMAT
 }
 
+// SQLSTATE classes a retry can't fix: 42 (syntax, access, missing object), 22 (data), 0A (unsupported feature).
+var permanentSQLStateClasses = []string{"42", "22", "0A"}
+
+// A failed login may be throttling and is retried; refused credentials are caught by [isConnectionRejected].
+func isPermanentSQLError(err error) bool {
+	sfErr, ok := errors.AsType[*gosnowflake.SnowflakeError](err)
+	if !ok {
+		return false
+	}
+	if sfErr.Number == gosnowflake.ErrRoleNotExist || sfErr.Number == gosnowflake.ErrObjectNotExistOrAuthorized {
+		return true
+	}
+	return slices.ContainsFunc(permanentSQLStateClasses, func(class string) bool { return strings.HasPrefix(sfErr.SQLState, class) })
+}
+
+// Errors a retry can't fix abort the table's jobs; others fail them for a retry.
+func abortIfPermanent(err error) error {
+	if errors.Is(err, errAbort) || !isPermanentSQLError(err) {
+		return err
+	}
+	return fmt.Errorf("%w, %w", errAbort, err)
+}
+
 // Not by SQL state: gosnowflake sets 08004 also on a login's 429 or 500, and 08001 on its 502, 503 or 504: https://github.com/snowflakedb/gosnowflake/blob/v2.3.0/auth.go#L206-L236
 func isConnectionRejected(err error) bool {
 	sfErr, ok := errors.AsType[*gosnowflake.SnowflakeError](err)
@@ -369,7 +392,7 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 		}
 		// Another pod may have added the same columns at the same time: what matters is that they exist now.
 		if addErr != nil && len(findNewColumns(eventSchema, schema)) > 0 {
-			return nil, fmt.Errorf("adding columns to %s: %w, %w", table, errAbort, addErr)
+			return nil, fmt.Errorf("adding columns to %s: %w", table, abortIfPermanent(addErr))
 		}
 	}
 
@@ -427,14 +450,14 @@ func (m *ManagerV2) createTable(ctx context.Context, session warehouseSession, t
 		return nil
 	}
 	if !isObjectNotFound(err) { // only a missing schema is fixed by creating it
-		return fmt.Errorf("creating table %s: %w, %w", table, errAbort, err)
+		return fmt.Errorf("creating table %s: %w", table, abortIfPermanent(err))
 	}
 	m.logger.Infon("Schema missing, creating it", logger.NewStringField("table", table))
 	if err := session.CreateSchema(ctx); err != nil {
-		return fmt.Errorf("creating schema: %w, %w", errAbort, err)
+		return fmt.Errorf("creating schema: %w", abortIfPermanent(err))
 	}
 	if err := session.CreateTable(ctx, table, eventSchema); err != nil {
-		return fmt.Errorf("creating table %s: %w, %w", table, errAbort, err)
+		return fmt.Errorf("creating table %s: %w", table, abortIfPermanent(err))
 	}
 	return nil
 }

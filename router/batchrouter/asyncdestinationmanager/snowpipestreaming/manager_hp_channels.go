@@ -51,7 +51,7 @@ func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, 
 		ch, err = m.openChannel(ctx, ref)
 	}
 	if err != nil {
-		if isAuthError(err) {
+		if isChannelOpenRefused(err) {
 			return nil, fmt.Errorf("%w: %w", errAbort, err)
 		}
 		return nil, err
