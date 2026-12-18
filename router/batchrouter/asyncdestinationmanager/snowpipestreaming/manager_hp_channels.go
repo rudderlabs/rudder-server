@@ -147,3 +147,7 @@ func (m *ManagerV2) channelFor(info *importInfo) *hpChannel {
 	}
 	return ch
 }
+
+func (ch *hpChannel) rejection() rejection {
+	return rejection{rows: ch.rejectedRows, lastOffset: ch.lastRejectedOffset}
+}

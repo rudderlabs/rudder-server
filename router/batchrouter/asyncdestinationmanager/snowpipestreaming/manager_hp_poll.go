@@ -226,8 +226,10 @@ func (m *ManagerV2) resolve(info *importInfo, res statusResult) importState {
 
 	committed, appended := res.status.CommittedOffset(), ""
 	ch := m.channelFor(info)
+	var rej rejection
 	if ch != nil {
 		m.recordRowErrors(log, ch, res.status)
+		rej = ch.rejection()
 		appended = ch.appendedOffset
 		if committed == "" && ch.committedOffset != "" {
 			// The channel lost its committed offset: its table was replaced, maybe with other columns.
@@ -235,11 +237,12 @@ func (m *ManagerV2) resolve(info *importInfo, res statusResult) importState {
 		}
 		ch.committedOffset = committed
 	}
+	// After a restart, rejections since the upload are lost: Snowflake reports only a running count, so those jobs succeed.
 
 	state, failedRange, err := resolveImport(committed, appended, info.Offset)
 	switch state {
 	case importCommitted:
-		if ch != nil && m.abortIfRejected(log, ch, info) {
+		if m.abortIfRejected(log, rej, info) {
 			return importFailed
 		}
 		m.state.polled[importKey(info)] = info
@@ -257,6 +260,7 @@ func (m *ManagerV2) resolve(info *importInfo, res statusResult) importState {
 			obskit.Error(err),
 		)
 		m.markFailed(info, failedRange, err.Error())
+		m.abortIfRejectedCommitted(log, rej, info, failedRange)
 	}
 	return state
 }
@@ -265,8 +269,9 @@ func pipeOf(info *importInfo, database string) restapi.PipeRef {
 	return restapi.DefaultPipe(lo.CoalesceOrEmpty(info.Database, database), info.Schema, info.Table)
 }
 
-func (m *ManagerV2) markAborted(info *importInfo, reason string) {
-	info.Failed, info.Aborted, info.FailedJobIds, info.Reason = true, true, nil, reason
+// markAborted aborts the import's jobs in range, or all if nil; the others succeed, as their rows landed.
+func (m *ManagerV2) markAborted(info *importInfo, aborted *failedJobIds, reason string) {
+	info.Failed, info.Aborted, info.AbortedJobIds, info.FailedJobIds, info.Reason = true, true, aborted, nil, reason
 	m.state.polled[importKey(info)] = info
 }
 
@@ -276,7 +281,7 @@ func (m *ManagerV2) markFailed(info *importInfo, failedRange *failedJobIds, reas
 }
 
 func clearFailure(info *importInfo) {
-	info.Failed, info.Aborted, info.FailedJobIds, info.Reason = false, false, nil, ""
+	info.Failed, info.Aborted, info.AbortedJobIds, info.FailedJobIds, info.Reason = false, false, nil, nil, ""
 }
 
 // Also runs before each upload, in case a poll exited early.
@@ -285,14 +290,14 @@ func (m *ManagerV2) resetPolling() {
 	m.state.polled = make(map[channelKey]*importInfo)
 }
 
-// updateJobStatistics skips the discards import, which holds no job.
+// updateJobStatistics skips the discards import, which holds no job, and aborted imports, counted by GetUploadStats.
 func (m *ManagerV2) updateJobStatistics(infos []*importInfo) {
-	var succeeded, failed, aborted int
+	var succeeded, failed int
 	for _, info := range infos {
 		switch {
 		case info.Table == discardsTable():
 		case info.Aborted:
-			aborted += info.Count
+			// Counted by GetUploadStats: the import holds only the range of its aborted ones.
 		case info.Failed:
 			failed += info.Count
 		default:
@@ -301,5 +306,4 @@ func (m *ManagerV2) updateJobStatistics(infos []*importInfo) {
 	}
 	m.stats.jobsSucceeded.Count(succeeded)
 	m.stats.jobsFailed.Count(failed)
-	m.stats.jobsAborted.Count(aborted)
 }
