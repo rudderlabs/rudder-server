@@ -61,6 +61,8 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 	ctx := context.Background() // see Upload
+	start := time.Now()
+	defer func() { m.stats.pollStep("total").Since(start) }()
 
 	var infos []*importInfo
 	if err := jsonrs.Unmarshal([]byte(pollInput.ImportId), &infos); err != nil {
@@ -95,6 +97,7 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 		}
 		pending = append(pending, info)
 	}
+	m.stats.pollImports.Observe(float64(len(pending)))
 	inProgress := m.checkImports(ctx, destConf.Database, pending)
 	if len(inProgress) > 0 {
 		m.stats.pollingInProgress.Increment()
@@ -123,7 +126,10 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 func (m *ManagerV2) settle(ctx context.Context, database string, infos []*importInfo) common.PollStatusResponse {
 	results := lo.Map(infos, func(info *importInfo, _ int) *importInfo { return m.state.polled[importKey(info)] })
 	isFailed := func(info *importInfo, _ int) bool { return info.Failed }
-	if deferred := m.recoverFailedImports(ctx, database, lo.Filter(results, isFailed)); len(deferred) > 0 {
+	recoverStart := time.Now()
+	deferred := m.recoverFailedImports(ctx, database, lo.Filter(results, isFailed))
+	m.stats.pollStep("recover_failed").Since(recoverStart)
+	if len(deferred) > 0 {
 		// Settled by the next poll; the other imports' outcomes are kept until then.
 		for _, info := range deferred {
 			m.requeue(info)
@@ -158,13 +164,16 @@ type statusResult struct {
 }
 
 func (m *ManagerV2) checkImports(ctx context.Context, database string, infos []*importInfo) []*importInfo {
+	steps := newStepTimer(m.stats.pollStep)
 	statuses := m.fetchStatuses(ctx, database, infos)
+	steps.done("fetch_statuses")
 	var inProgress []*importInfo
 	for _, info := range infos {
 		if m.resolve(info, statuses[info]) == importInProgress {
 			inProgress = append(inProgress, info)
 		}
 	}
+	steps.done("resolve")
 	return inProgress
 }
 
@@ -262,6 +271,9 @@ func (m *ManagerV2) resolve(info *importInfo, res statusResult) importState {
 	case importCommitted:
 		if m.abortIfRejected(log, rej, info) {
 			return importFailed
+		}
+		if ch != nil && ch.appendedOffset == info.Offset && !ch.appendedAt.IsZero() {
+			m.stats.commitLatency.Since(ch.appendedAt)
 		}
 		m.state.polled[importKey(info)] = info
 	case importFailed:

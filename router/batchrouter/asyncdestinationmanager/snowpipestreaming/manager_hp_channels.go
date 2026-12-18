@@ -25,6 +25,7 @@ type hpChannel struct {
 	continuationToken string
 	// appendedOffset is empty after an open, which discards uncommitted rows.
 	appendedOffset    string
+	appendedAt        time.Time // when appendedOffset was accepted, to time its commit
 	committedOffset   string
 	rowsErrorBaseline int64
 	// Counted since the last upload: errors can show up after the import commits.
@@ -170,8 +171,9 @@ func (m *ManagerV2) appendChunk(ctx context.Context, ch *hpChannel, chunk restap
 	if err != nil {
 		return err
 	}
+	m.stats.uncompressedBytes.Count(chunk.RawBytes) // HP bills per uncompressed GB
 	ch.continuationToken = res.NextContinuationToken
-	ch.appendedOffset = endOffset
+	ch.appendedOffset, ch.appendedAt = endOffset, time.Now()
 	return nil
 }
 
