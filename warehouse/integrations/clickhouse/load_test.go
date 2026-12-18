@@ -25,7 +25,7 @@ import (
 // minio never does.
 func TestCredentialsV2(t *testing.T) {
 	errMinting := errors.New("sts unreachable")
-	const loadFile = "https://rudder-warehouse-storage.s3.amazonaws.com/ns/rudder-warehouse-load-objects/tracks/src/gen-tracks/1.csv.gz"
+	const loadFile = "https://bucket.s3.amazonaws.com/load-file.csv.gz"
 
 	newCH := func(objectStorage string, destConfig map[string]any) *Clickhouse {
 		ch := New(config.New(), logger.NOP, stats.NOP)
