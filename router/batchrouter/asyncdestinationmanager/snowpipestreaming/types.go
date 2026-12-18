@@ -84,8 +84,6 @@ type (
 			JobID int64 `json:"job_id"`
 		}
 		MessageDataByteSize int64 `json:"-"` // Added to track the size of message.data field in bytes
-		// set on HP when data can't be decoded: only this event is aborted
-		dataErr error
 	}
 
 	destConfig struct {
@@ -152,6 +150,11 @@ type (
 		eventsSchema           whutils.ModelTableSchema
 		discardChannelResponse *model.ChannelResponse
 		latestJobID            int64
+		// hpEvents are the table's events on the high-performance path, which events is nil on, and rows builds their
+		// rows once the table is prepared. uuidTS is the time the batch was read, which uuid_ts is set to.
+		hpEvents []*hpEvent
+		rows     *hpRows
+		uuidTS   string
 	}
 
 	api interface {
