@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
+	"time"
 
 	"github.com/samber/lo"
 
@@ -151,3 +153,48 @@ func (m *ManagerV2) channelFor(info *importInfo) *hpChannel {
 func (ch *hpChannel) rejection() rejection {
 	return rejection{rows: ch.rejectedRows, lastOffset: ch.lastRejectedOffset}
 }
+
+// awaitPendingCommits waits until the committed offset is one of offsets, up to pendingCommitWait, as Snowflake asks
+// before a reopen. It gives up once the channel is gone, unhealthy or unreadable, and returns the last status read.
+func (m *ManagerV2) awaitPendingCommits(ctx context.Context, ref restapi.ChannelRef, offsets []string) (last *restapi.ChannelStatus) {
+	limit := m.config.pendingCommitWait.Load()
+	if limit <= 0 || len(offsets) == 0 {
+		return nil
+	}
+	start := time.Now()
+	outcome := "timeout"
+	defer func() { m.stats.pendingCommitWait(outcome).Since(start) }()
+	interval := max(m.config.pendingCommitPoll.Load(), minPendingCommitPoll)
+	for {
+		statuses, err := m.channelStatuses(ctx, ref.PipeRef, []string{ref.Channel})
+		if err != nil {
+			outcome = "status_error"
+			return last
+		}
+		status, ok := statuses[ref.Channel]
+		if ok {
+			last = &status
+		}
+		switch {
+		case !ok:
+			outcome = "channel_gone"
+			return last
+		case !status.Healthy():
+			outcome = "unhealthy"
+			return last
+		case slices.Contains(offsets, status.CommittedOffset()):
+			outcome = "committed"
+			return last
+		case time.Since(start)+interval > limit:
+			return last
+		}
+		select {
+		case <-ctx.Done():
+			outcome = "cancelled"
+			return last
+		case <-time.After(interval):
+		}
+	}
+}
+
+const minPendingCommitPoll = 100 * time.Millisecond

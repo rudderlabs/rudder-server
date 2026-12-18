@@ -121,7 +121,11 @@ func (m *ManagerV2) Poll(_ context.Context, pollInput common.AsyncPoll) common.P
 func (m *ManagerV2) settle(ctx context.Context, database string, infos []*importInfo) common.PollStatusResponse {
 	results := lo.Map(infos, func(info *importInfo, _ int) *importInfo { return m.state.polled[importKey(info)] })
 	isFailed := func(info *importInfo, _ int) bool { return info.Failed }
-	if !m.recoverFailedImports(ctx, database, lo.Filter(results, isFailed)) {
+	if deferred := m.recoverFailedImports(ctx, database, lo.Filter(results, isFailed)); len(deferred) > 0 {
+		// Settled by the next poll; the other imports' outcomes are kept until then.
+		for _, info := range deferred {
+			m.requeue(info)
+		}
 		m.startPollingTimer()
 		return common.PollStatusResponse{InProgress: true}
 	}

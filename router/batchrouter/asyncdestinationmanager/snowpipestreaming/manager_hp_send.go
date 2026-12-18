@@ -114,6 +114,13 @@ func (m *ManagerV2) compressionLevel() zstd.EncoderLevel {
 func (m *ManagerV2) settleFailedAppend(ctx context.Context, ch *hpChannel, table string, chunks []restapi.Chunk, failed int, jobIDs []int64, log logger.Logger) (importing, failedJobs []int64, reopened *hpChannel) {
 	// The table may have been dropped or replaced: read its columns again next time.
 	m.forgetTableSchema(ch.ref.Schema, table)
+	if failed > 0 {
+		// Wait for the chunks accepted before the failure, so the reopen doesn't discard them.
+		m.awaitPendingCommits(ctx, ch.ref, []string{
+			strconv.FormatInt(jobIDs[chunks[failed-1].Last], 10),
+			strconv.FormatInt(jobIDs[chunks[failed].Last], 10),
+		})
+	}
 	reopened, err := m.openChannel(ctx, ch.ref)
 	if err != nil {
 		warnAPIError(log, "Failed to reopen channel after a failed append, its rows are left for poll to settle", err)
