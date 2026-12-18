@@ -60,10 +60,11 @@ func TestWHSchemas_Concurrency(t *testing.T) {
 		}
 	}
 
+	conf := config.New()
+	conf.Set("Warehouse.enableTableLevelSchema", true)
+
 	setup := func(t *testing.T) (*sqlmiddleware.DB, *repo.WHSchema) {
 		t.Helper()
-		conf := config.New()
-		conf.Set("Warehouse.enableTableLevelSchema", true)
 		db := setupDBWithConfig(t, conf)
 		r := repo.NewWHSchemas(db, conf, logger.NOP)
 
@@ -89,6 +90,7 @@ func TestWHSchemas_Concurrency(t *testing.T) {
 		// in for the time a save of a few thousand tables takes in production.
 		lockTx, err := db.BeginTx(ctx, &sql.TxOptions{})
 		require.NoError(t, err)
+		defer func() { _ = lockTx.Rollback() }()
 		_, err = lockTx.ExecContext(ctx,
 			`SELECT 1 FROM wh_schemas WHERE source_id = $1 AND table_name = 'a' FOR UPDATE`, srcD)
 		require.NoError(t, err)
@@ -96,33 +98,22 @@ func TestWHSchemas_Concurrency(t *testing.T) {
 		// B: saves its out-of-date copy {a} (no T), and blocks on the held row lock.
 		bDone := make(chan error, 1)
 		go func() { bDone <- r.Insert(ctx, wh(srcB, withoutT)) }()
-		waitForLockWaiters(t, db, 1)
+		waitForRowLockWaiter(t, db)
 
-		// D: reads the schema while B is open. It must wait for B's save instead of
-		// backfilling T rows underneath it. Wait until D either blocks or returns.
+		// D: reads the schema while B is open, through its own WHSchema like a separate upload.
+		// It must wait for B's save instead of backfilling T rows underneath it.
+		rD := repo.NewWHSchemas(db, conf, logger.NOP)
 		dDone := make(chan error, 1)
 		go func() {
-			_, err := r.GetForNamespace(ctx, destID, ns)
+			_, err := rD.GetForNamespace(ctx, destID, ns)
 			dDone <- err
 		}()
-		var dErr error
-		dReturned := false
-		require.Eventually(t, func() bool {
-			select {
-			case dErr = <-dDone:
-				dReturned = true
-				return true
-			default:
-				return lockWaiters(t, db) >= 2
-			}
-		}, 10*time.Second, 20*time.Millisecond, "D's read neither blocked nor returned")
+		require.Never(t, func() bool { return len(dDone) > 0 },
+			time.Second, 20*time.Millisecond, "D's read must wait for B's save")
 
 		require.NoError(t, lockTx.Rollback())
 		require.NoError(t, <-bDone)
-		if !dReturned {
-			dErr = <-dDone
-		}
-		require.NoError(t, dErr, "D's read")
+		require.NoError(t, <-dDone, "D's read")
 
 		// B's save is a whole-schema save, so it wins, and parents and table-level rows agree.
 		// Without the lock, every read from here on fails with "parent schema does not match".
@@ -133,7 +124,6 @@ func TestWHSchemas_Concurrency(t *testing.T) {
 		}
 		require.Equal(t, map[string][]string{srcA: {"a"}, srcB: {"a"}, srcD: {"a"}}, parentTables(t, db, destID, ns))
 		require.Empty(t, tableLevelSources(t, db, destID, ns, "T"))
-		require.False(t, dReturned, "D's read must wait for B's save")
 	})
 
 	t.Run("InsertTable keeps tables another source added", func(t *testing.T) {
@@ -223,26 +213,16 @@ func TestWHSchemas_Concurrency(t *testing.T) {
 	})
 }
 
-// waitForLockWaiters waits until at least n sessions are waiting on a lock (row or advisory).
-func waitForLockWaiters(t *testing.T, db *sqlmiddleware.DB, n int) {
+// waitForRowLockWaiter waits until a session is blocked on a Postgres lock.
+func waitForRowLockWaiter(t *testing.T, db *sqlmiddleware.DB) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		return lockWaiters(t, db) >= n
-	}, 10*time.Second, 20*time.Millisecond, "expected %d sessions waiting on a lock", n)
-}
-
-// lockWaiters returns the number of sessions waiting on a lock (row or advisory), or -1 if
-// the count can't be read. It's called inside require.Eventually, so it must not fail the test.
-func lockWaiters(t *testing.T, db *sqlmiddleware.DB) int {
-	t.Helper()
-	var waiting int
-	err := db.QueryRowContext(context.Background(),
-		`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()`,
-	).Scan(&waiting)
-	if err != nil {
-		return -1
-	}
-	return waiting
+		var waiting int
+		err := db.QueryRowContext(context.Background(),
+			`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()`,
+		).Scan(&waiting)
+		return err == nil && waiting > 0
+	}, 10*time.Second, 20*time.Millisecond, "no session is waiting on a lock")
 }
 
 func parentTables(t *testing.T, db *sqlmiddleware.DB, destID, ns string) map[string][]string {

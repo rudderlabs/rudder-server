@@ -17,6 +17,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	kitsync "github.com/rudderlabs/rudder-go-kit/sync"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
@@ -29,6 +30,12 @@ const whSchemaTableName = warehouseutils.WarehouseSchemasTable
 
 // maxSchemaDiffLogSize caps the schema diff included in the mismatch warning.
 const maxSchemaDiffLogSize = 4 << 10
+
+// schemaLocks serializes schema reads and writes per destination + namespace. Sources sharing a
+// destination upload in parallel, and interleaved saves or backfills leave the parent and
+// table-level rows disagreeing. Package-level because every upload creates its own WHSchema;
+// in-process is enough because only the single warehouse master writes schemas.
+var schemaLocks = kitsync.NewPartitionLocker()
 
 const whSchemaTableColumns = `
 	id,
@@ -78,17 +85,15 @@ func (sh *WHSchema) Insert(ctx context.Context, whSchema *model.WHSchema) error 
 		"destType": whSchema.DestinationType,
 	})()
 
-	now := sh.now()
-
 	schemaPayload, err := jsonrs.Marshal(whSchema.Schema)
 	if err != nil {
 		return fmt.Errorf("marshaling schema: %w", err)
 	}
 
+	defer lockNamespace(whSchema.DestinationID, whSchema.Namespace)()
+	now := sh.now()
+
 	return sh.WithTx(ctx, func(tx *sqlmiddleware.Tx) error {
-		if err := lockNamespace(ctx, tx, whSchema.DestinationID, whSchema.Namespace); err != nil {
-			return err
-		}
 		if err := sh.upsertParentsWithTx(ctx, tx, whSchema, schemaPayload, now); err != nil {
 			return err
 		}
@@ -139,12 +144,10 @@ func (sh *WHSchema) InsertTable(ctx context.Context, whSchema *model.WHSchema, t
 		"destType": whSchema.DestinationType,
 	})()
 
+	defer lockNamespace(whSchema.DestinationID, whSchema.Namespace)()
 	now := sh.now()
 
 	return sh.WithTx(ctx, func(tx *sqlmiddleware.Tx) error {
-		if err := lockNamespace(ctx, tx, whSchema.DestinationID, whSchema.Namespace); err != nil {
-			return err
-		}
 		stored, err := getForNamespace(ctx, tx, whSchema.DestinationID, whSchema.Namespace)
 		if err != nil {
 			return fmt.Errorf("getting stored schema: %w", err)
@@ -174,19 +177,12 @@ func (sh *WHSchema) InsertTable(ctx context.Context, whSchema *model.WHSchema, t
 	})
 }
 
-// lockNamespace serializes schema reads and writes for a destination + namespace until the
-// transaction ends. Sources sharing a destination upload in parallel and each save rewrites
-// every source's rows. Without the lock, a save can interleave with another save, or with the
-// table-level backfill in GetForNamespace, and leave the parent and table-level rows disagreeing.
-func lockNamespace(ctx context.Context, tx *sqlmiddleware.Tx, destID, namespace string) error {
-	_, err := tx.ExecContext(ctx,
-		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0));`,
-		whSchemaTableName+":"+destID+":"+namespace,
-	)
-	if err != nil {
-		return fmt.Errorf("locking schema for destination %s namespace %s: %w", destID, namespace, err)
-	}
-	return nil
+// lockNamespace locks the schema of a destination + namespace and returns its unlock function.
+// Take it before opening the transaction, so waiters don't hold a connection, and release it after commit.
+func lockNamespace(destID, namespace string) func() {
+	key := destID + ":" + namespace
+	schemaLocks.Lock(key)
+	return func() { schemaLocks.Unlock(key) }
 }
 
 // upsertParentsWithTx writes schemaPayload as the parent (table_name = ”) schema of every
@@ -336,6 +332,8 @@ func (sh *WHSchema) GetForNamespace(ctx context.Context, destID, namespace strin
 		return getForNamespace(ctx, sh.db, destID, namespace)
 	}
 
+	defer lockNamespace(destID, namespace)()
+
 	var (
 		originalSchema    model.WHSchema
 		tableLevelSchemas model.Schema
@@ -343,9 +341,6 @@ func (sh *WHSchema) GetForNamespace(ctx context.Context, destID, namespace strin
 	// Read the parent, backfill and read the table-level rows under the namespace lock, so no
 	// save can commit in between, and no save misses the rows the backfill inserts.
 	err := sh.WithTx(ctx, func(tx *sqlmiddleware.Tx) error {
-		if err := lockNamespace(ctx, tx, destID, namespace); err != nil {
-			return err
-		}
 		var err error
 		originalSchema, err = getForNamespace(ctx, tx, destID, namespace)
 		if err != nil {
