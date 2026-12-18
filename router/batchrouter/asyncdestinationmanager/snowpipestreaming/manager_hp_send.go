@@ -7,6 +7,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -14,17 +15,26 @@ import (
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/restapi"
 )
 
+// sendRows sends each table as its own stream of appends, up to uploadConcurrency at a time. Tables share nothing.
 func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sentRows {
 	results := make([]sentRows, len(sends))
+	var g errgroup.Group
+	g.SetLimit(concurrencyLimit(m.config.uploadConcurrency))
 	for i, send := range sends {
-		res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, send.info.events, send.log)
-		send.log().Debugn("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
-		results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
+		g.Go(func() error {
+			res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, send.info.events, send.log)
+			send.info.events = nil // each event was released as it was sent
+			send.log().Debugn("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
+			results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
+			return nil
+		})
 	}
+	_ = g.Wait()
 	return results
 }
 
-// After a failed append the rest is still chunked, so rows to abort are aborted rather than retried.
+// Events are released once marshalled, so about one chunk is held at a time. After a failed append the rest is
+// still chunked, so rows to abort are aborted rather than retried.
 func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string, events []*event, log func() logger.Logger) (res tableResult, reopened *hpChannel) {
 	var (
 		jobIDs                   = make([]int64, 0, len(events)) // by row number
@@ -55,7 +65,8 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 		handled = row + 1
 		oversized = append(oversized, jobIDs[row])
 	})
-	for _, e := range events {
+	for i, e := range events {
+		events[i] = nil
 		if e.dataErr != nil {
 			unmarshalable, marshalErr = append(unmarshalable, e.Metadata.JobID), e.dataErr
 			continue

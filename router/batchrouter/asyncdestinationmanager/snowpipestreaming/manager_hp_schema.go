@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/snowflakedb/gosnowflake/v2"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -23,7 +24,7 @@ import (
 
 var errTableNotFound = errors.New("table not found")
 
-// None of these queries resume the customer's warehouse.
+// None of these queries resume the customer's warehouse. Safe for concurrent use on different tables.
 type warehouseSession interface {
 	Columns(ctx context.Context, table string) (whutils.ModelTableSchema, error)
 	// truncated is set when SHOW hit its row limit.
@@ -39,7 +40,7 @@ type sqlWarehouseSession struct {
 	namespace string
 	connect   func(ctx context.Context) (*snowflake.Snowflake, error)
 
-	mu  sync.Mutex
+	mu  sync.Mutex // the first table prepared connects
 	mgr *snowflake.Snowflake
 }
 
@@ -303,6 +304,7 @@ func isObjectNotFound(err error) bool {
 	return ok && sfErr.Number == sqlCodeObjectDoesNotExist
 }
 
+// Locked: tables are prepared in parallel.
 type hpSchemas struct {
 	mu         sync.Mutex
 	cache      map[string]cachedSchema // by namespace + "." + table
@@ -430,17 +432,28 @@ func (m *ManagerV2) readNamespace(ctx context.Context, session warehouseSession,
 }
 
 func (m *ManagerV2) readTables(ctx context.Context, session warehouseSession, tables []string) map[string]whutils.ModelTableSchema {
-	read := make(map[string]whutils.ModelTableSchema, len(tables))
+	var (
+		mu   sync.Mutex
+		read = make(map[string]whutils.ModelTableSchema, len(tables))
+		g    errgroup.Group
+	)
+	g.SetLimit(concurrencyLimit(m.config.prepareConcurrency))
 	for _, table := range tables {
-		schema, err := session.Columns(ctx, table)
-		if err != nil {
-			if !errors.Is(err, errTableNotFound) {
-				m.logger.Warnn("Failed to read a table's columns", logger.NewStringField("table", table), obskit.Error(err))
+		g.Go(func() error {
+			schema, err := session.Columns(ctx, table)
+			if err != nil {
+				if !errors.Is(err, errTableNotFound) {
+					m.logger.Warnn("Failed to read a table's columns", logger.NewStringField("table", table), obskit.Error(err))
+				}
+				return nil
 			}
-			continue // read again by ensureSchema
-		}
-		read[table] = schema
+			mu.Lock()
+			read[table] = schema
+			mu.Unlock()
+			return nil
+		})
 	}
+	_ = g.Wait() // tables not read are read again by ensureSchema
 	return read
 }
 

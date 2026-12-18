@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -43,18 +44,19 @@ import (
 
 // A stale continuation token gets 200 but its rows are dropped, so tests catch a stale token however Snowflake answers it.
 type fakeHP struct {
-	mu          sync.Mutex
-	channels    map[string]*fakeHPChannel // by pipe + "/" + channel
-	opened      []restapi.ChannelRef      // every open, failed or not
-	openErr     func(ref restapi.ChannelRef) error
-	openStatus  func(ref restapi.ChannelRef) string       // the channel status code an open answers with; SUCCESS if empty
-	appendErr   func(ref restapi.ChannelRef, n int) error // n counts appends, from 1
-	appends     int
-	statusErr   error
-	onStatus    func(f *fakeHP, n int) // runs before each status read is answered, n counting reads from 1
-	statusReads int
-	dropped     int      // appends made with a stale token
-	order       []string // pipes of the accepted appends, in order
+	mu                   sync.Mutex
+	channels             map[string]*fakeHPChannel // by pipe + "/" + channel
+	opened               []restapi.ChannelRef      // every open, failed or not
+	openErr              func(ref restapi.ChannelRef) error
+	openStatus           func(ref restapi.ChannelRef) string       // the channel status code an open answers with; SUCCESS if empty
+	appendErr            func(ref restapi.ChannelRef, n int) error // n counts appends, from 1
+	appends              int
+	statusErr            error
+	onStatus             func(f *fakeHP, n int) // runs before each status read is answered, n counting reads from 1
+	statusReads          int
+	dropped              int              // appends made with a stale token
+	order                []string         // pipes of the accepted appends, in order
+	appendGate, openGate *concurrencyGate // if set, gate the appends and the opens
 }
 
 type fakeHPChannel struct {
@@ -91,6 +93,9 @@ func (f *fakeHP) status(ref restapi.ChannelRef, ch *fakeHPChannel) restapi.Chann
 }
 
 func (f *fakeHP) OpenChannel(_ context.Context, ref restapi.ChannelRef) (*restapi.OpenChannelResponse, error) {
+	if f.openGate != nil {
+		defer f.openGate.enter()()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.opened = append(f.opened, ref)
@@ -116,6 +121,9 @@ func (f *fakeHP) OpenChannel(_ context.Context, ref restapi.ChannelRef) (*restap
 }
 
 func (f *fakeHP) AppendRows(_ context.Context, ref restapi.ChannelRef, req restapi.AppendRowsRequest) (*restapi.AppendRowsResponse, error) {
+	if f.appendGate != nil {
+		defer f.appendGate.enter()()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.appends++
@@ -260,7 +268,7 @@ func decodeNDJSON(body []byte) []map[string]any {
 }
 
 type fakeWarehouse struct {
-	mu                sync.Mutex
+	mu                sync.Mutex // tables are prepared in parallel
 	tables            map[string]whutils.ModelTableSchema
 	columnReads       int
 	namespaceReads    int
@@ -271,8 +279,9 @@ type fakeWarehouse struct {
 	addColumnsErr     error
 	schemaMissing     bool // CreateTable fails as Snowflake does until CreateSchema runs
 	schemasCreated    int
-	// createSchemaErr and createTableErr fail CREATE SCHEMA and CREATE TABLE.
+	// createSchemaErr and createTableErr fail CREATE SCHEMA and CREATE TABLE; createGate, if set, gates the latter.
 	createSchemaErr, createTableErr error
+	createGate                      *concurrencyGate
 }
 
 func newFakeWarehouse() *fakeWarehouse {
@@ -319,6 +328,9 @@ func (w *fakeWarehouse) CreateSchema(context.Context) error {
 }
 
 func (w *fakeWarehouse) CreateTable(_ context.Context, table string, schema whutils.ModelTableSchema) error {
+	if w.createGate != nil {
+		defer w.createGate.enter()()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	switch {
@@ -595,7 +607,7 @@ func confWith(settings map[string]any) *config.Config {
 	return conf
 }
 
-var tracksKey = channelKey{table: "TRACKS", channel: "dest-1-rudder-0"}
+func tableKey(table string) channelKey { return channelKey{table: table, channel: "dest-1-rudder-0"} }
 
 func hpTestTags(extra stats.Tags) stats.Tags {
 	return lo.Assign(stats.Tags{"module": "batch_router", "workspaceId": "ws-1", "destType": "SNOWPIPE_STREAMING", "destinationId": "dest-1", "version": "2"}, extra)
@@ -793,7 +805,7 @@ func TestManagerV2(t *testing.T) {
 			h.send(track(1))
 			// The table is dropped externally while its schema is cached and its channel broken.
 			delete(h.wh.tables, "TRACKS")
-			h.m.state.channels[tracksKey].isBroken = true
+			h.m.state.channels[tableKey("TRACKS")].isBroken = true
 			gone(h)
 			b := h.send(track(2))
 			require.Equal(t, []int64{2}, b.out.ImportingJobIDs)
@@ -804,7 +816,7 @@ func TestManagerV2(t *testing.T) {
 	t.Run("a channel opened with another status code fails the jobs without recreating the table", func(t *testing.T) {
 		h := newHPTest(t, nil)
 		h.send(track(1))
-		h.m.state.channels[tracksKey].isBroken = true
+		h.m.state.channels[tableKey("TRACKS")].isBroken = true
 		h.api.openStatus = func(restapi.ChannelRef) string { return "ERR_CHANNEL_MUST_BE_REOPENED" }
 		opens := len(h.api.opened)
 		b := h.send(track(2))
@@ -882,7 +894,7 @@ func TestManagerV2(t *testing.T) {
 		require.Equal(t, []int64{1, 2}, b.out.ImportingJobIDs, "chunk 2 may still land: nothing discarded it")
 		require.Equal(t, []int64{3}, b.out.FailedJobIDs, "chunk 3 was never sent")
 		require.Equal(t, "2", b.infos[0].Offset)
-		require.True(t, h.m.state.channels[tracksKey].isBroken, "the channel is reopened before its next append")
+		require.True(t, h.m.state.channels[tableKey("TRACKS")].isBroken, "the channel is reopened before its next append")
 
 		h.api.openErr = nil
 		require.True(t, h.poll(b).InProgress, "chunk 1 isn't committed yet")
@@ -1212,6 +1224,7 @@ func TestManagerV2AwaitsPendingCommits(t *testing.T) {
 	t.Run("once recovery runs out of time, the imports left are still in progress", func(t *testing.T) {
 		conf := waiting("5s")
 		conf.Set("SnowpipeStreaming.HP.recoveryTimeout", "50ms")
+		conf.Set("SnowpipeStreaming.HP.pollConcurrency", 1) // one channel at a time, so the second waits its turn
 		h := newHPTest(t, conf)
 		b := h.send(track(1), tableEvent("PAGES", 2))
 
@@ -1266,20 +1279,126 @@ func uploadTo(t *testing.T, m *ManagerV2, destination *backendconfig.Destination
 	require.Equal(t, jobIDs, out.ImportingJobIDs, out.FailedReason+out.AbortReason)
 }
 
-func TestUploadSession(t *testing.T) {
+func newSessionTest(t *testing.T, conf *config.Config) (*countedSessions, *ManagerV2) {
+	t.Helper()
 	sessions := &countedSessions{wh: newFakeWarehouse()}
-	m := newHPTest(t, nil, withWarehouseSession(sessions.open)).m
-	uploadTo(t, m, testHPDestination, "TRACKS", 1)
-	rotated := *testHPDestination
-	rotated.Config = maps.Clone(testHPDestination.Config)
-	rotated.Config["privateKey"] = "a rotated key"
-	uploadTo(t, m, &rotated, "PAGES", 2)
+	return sessions, newHPTest(t, conf, withWarehouseSession(sessions.open)).m
+}
 
-	opened := sessions.opened()
-	require.Len(t, opened, 2, "each upload opens its own session")
-	require.EqualValues(t, 1, opened[0].closed.Load(), "and closes it once done")
-	require.EqualValues(t, 1, opened[1].closed.Load())
-	require.Equal(t, "a rotated key", opened[1].conf.PrivateKey, "with the upload's credentials")
+func TestSharedSession(t *testing.T) {
+	// Each case uploads to TRACKS, then makes a second upload: closed is how many times each session opened was closed.
+	pages := func(t *testing.T, _ *countedSessions, m *ManagerV2) { uploadTo(t, m, testHPDestination, "PAGES", 2) }
+	for _, tc := range []struct {
+		name   string
+		conf   *config.Config
+		second func(t *testing.T, sessions *countedSessions, m *ManagerV2)
+		closed []int32
+	}{
+		{name: "is reused across uploads", second: pages, closed: []int32{0}},
+		{name: "is closed after every upload when the idle timeout is zero", conf: confWith(map[string]any{"SnowpipeStreaming.HP.sessionIdleTimeout": "0s"}), second: pages, closed: []int32{1, 1}},
+		{
+			name: "isn't reused once the credentials change: the session with the old ones is closed", closed: []int32{1, 0},
+			second: func(t *testing.T, sessions *countedSessions, m *ManagerV2) {
+				rotated := *testHPDestination
+				rotated.Config = maps.Clone(testHPDestination.Config)
+				rotated.Config["privateKey"] = "a rotated key"
+				uploadTo(t, m, &rotated, "PAGES", 2)
+				require.Equal(t, "a rotated key", sessions.opened()[1].conf.PrivateKey)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions, m := newSessionTest(t, tc.conf)
+			uploadTo(t, m, testHPDestination, "TRACKS", 1)
+			tc.second(t, sessions, m)
+			closed := lo.Map(sessions.opened(), func(s *countedSession, _ int) int32 { return s.closed.Load() })
+			require.Equal(t, tc.closed, closed)
+		})
+	}
+
+	t.Run("is closed once idle, and opened again by the next upload", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const idle = 5 * time.Minute
+			sessions, m := newSessionTest(t, nil)
+			uploadTo(t, m, testHPDestination, "TRACKS", 1)
+
+			time.Sleep(idle - time.Second)
+			uploadTo(t, m, testHPDestination, "PAGES", 2) // a use restarts the idle time
+			time.Sleep(idle - time.Second)
+			synctest.Wait()
+			require.Zero(t, sessions.opened()[0].closed.Load(), "not idle for long enough since its last use")
+
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			require.EqualValues(t, 1, sessions.opened()[0].closed.Load(), "closed once idle")
+			m.state.mu.Lock()
+			require.Nil(t, m.state.session)
+			m.state.mu.Unlock()
+
+			uploadTo(t, m, testHPDestination, "SCREENS", 3)
+			require.Len(t, sessions.opened(), 2, "a new session once the idle one is closed")
+		})
+	})
+
+	t.Run("is replaced once older than its max age, however busy", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sessions, m := newSessionTest(t, nil) // 1h by default
+			uploadTo(t, m, testHPDestination, "TRACKS", 1)
+
+			// Uploads every 4 minutes never let the session go idle for 5.
+			jobID := int64(2)
+			for elapsed := 4 * time.Minute; elapsed < time.Hour; elapsed += 4 * time.Minute {
+				time.Sleep(4 * time.Minute)
+				uploadTo(t, m, testHPDestination, "T"+strconv.FormatInt(jobID, 10), jobID)
+				jobID++
+			}
+			require.Len(t, sessions.opened(), 1, "reused while younger than an hour")
+
+			time.Sleep(4 * time.Minute) // an hour and 4 minutes since it was opened
+			uploadTo(t, m, testHPDestination, "PAGES", jobID)
+			opened := sessions.opened()
+			require.Len(t, opened, 2, "replaced at the first upload past its max age")
+			require.EqualValues(t, 1, opened[0].closed.Load(), "the old session is closed")
+			require.Zero(t, opened[1].closed.Load())
+		})
+	})
+
+	t.Run("has no max age when it is zero", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sessions, m := newSessionTest(t, confWith(map[string]any{"SnowpipeStreaming.HP.sessionMaxAge": "0s", "SnowpipeStreaming.HP.sessionIdleTimeout": "24h"}))
+			uploadTo(t, m, testHPDestination, "TRACKS", 1)
+			time.Sleep(3 * time.Hour)
+			uploadTo(t, m, testHPDestination, "PAGES", 2)
+			require.Len(t, sessions.opened(), 1)
+		})
+	})
+}
+
+type concurrencyGate struct {
+	want          int64
+	inflight, max atomic.Int64
+	full          chan struct{}
+	once          sync.Once
+}
+
+func newConcurrencyGate(want int) *concurrencyGate {
+	return &concurrencyGate{want: int64(want), full: make(chan struct{})}
+}
+
+func (g *concurrencyGate) enter() (leave func()) {
+	n := g.inflight.Add(1)
+	for m := g.max.Load(); n > m && !g.max.CompareAndSwap(m, n); m = g.max.Load() {
+	}
+	if g.want > 0 {
+		if n >= g.want {
+			g.once.Do(func() { close(g.full) })
+		}
+		select {
+		case <-g.full:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return func() { g.inflight.Add(-1) }
 }
 
 func TestManagerV2UploadTables(t *testing.T) {
@@ -1288,10 +1407,35 @@ func TestManagerV2UploadTables(t *testing.T) {
 		return lo.Map(tables, func(table string, i int) testEvent { return tableEvent(table, first+int64(i)) })
 	}
 
-	t.Run("tables are sent each on its own channel, in the tables' order", func(t *testing.T) {
-		h := newHPTest(t, nil)
+	t.Run("a concurrency of 0 is taken as 1", func(t *testing.T) {
+		h := newHPTest(t, confWith(map[string]any{
+			"SnowpipeStreaming.HP.uploadConcurrency": 0, "SnowpipeStreaming.HP.prepareConcurrency": 0, "SnowpipeStreaming.HP.pollConcurrency": 0,
+		}))
+		done := make(chan struct{})
+		var (
+			b   *sentBatch
+			res common.PollStatusResponse
+		)
+		go func() {
+			defer close(done)
+			b = h.send(tableEvent("TRACKS", 1), tableEvent("PAGES", 2))
+			res = h.poll(b)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("an upload or poll with a concurrency of 0 never completes")
+		}
+		require.ElementsMatch(t, b.jobIDs, b.out.ImportingJobIDs)
+		require.False(t, res.HasFailed)
+	})
+
+	t.Run("up to uploadConcurrency tables append at the same time, each on its own channel", func(t *testing.T) {
+		h := newHPTest(t, confWith(map[string]any{"SnowpipeStreaming.HP.uploadConcurrency": len(tables)}))
+		h.api.appendGate = newConcurrencyGate(len(tables))
 		b := h.send(append(perTable(1), perTable(11)...)...)
 		requireUpload(t, b.out, b.jobIDs, nil, nil)
+		require.EqualValues(t, len(tables), h.api.appendGate.max.Load(), "every table's first append was in flight at once")
 		require.Len(t, b.infos, len(tables))
 		for i, table := range tables {
 			appends := h.api.appendsOf(table)
@@ -1325,6 +1469,17 @@ func TestManagerV2UploadTables(t *testing.T) {
 		})...)
 		requireUpload(t, b.out, b.jobIDs, nil, nil) // nothing is left for the next batch
 		require.Greater(t, len(h.api.appendsOf("TRACKS")), 1, "split across appends")
+	})
+
+	t.Run("new tables are created at the same time, and the channels opened in parallel recorded", func(t *testing.T) {
+		h := newHPTest(t, nil)
+		h.wh.createGate = newConcurrencyGate(len(tables))
+		b := h.send(perTable(1)...)
+		requireUpload(t, b.out, b.jobIDs, nil, nil)
+		require.EqualValues(t, len(tables), h.wh.createGate.max.Load())
+		for _, table := range tables {
+			require.NotNil(t, h.m.state.channels[tableKey(table)], table)
+		}
 	})
 
 	// TRACKS and PAGES have discards, SCREENS doesn't.
@@ -1490,7 +1645,8 @@ func TestCommittedRejectedRange(t *testing.T) {
 
 // T0-T1 can't be reopened, T2-T3 commit just before their reopen, T4-T5 have nothing committed.
 func TestManagerV2_recoverFailedImports(t *testing.T) {
-	h := newHPTest(t, nil)
+	const concurrency = 4
+	h := newHPTest(t, confWith(map[string]any{"SnowpipeStreaming.HP.pollConcurrency": concurrency}))
 	b := h.send(lo.Times(6, func(i int) testEvent { return tableEvent(fmt.Sprintf("T%d", i), int64(i+1)) })...)
 
 	opens := map[string]int{} // by pipe; openErr runs under the fake's lock
@@ -1506,8 +1662,10 @@ func TestManagerV2_recoverFailedImports(t *testing.T) {
 		}
 		return nil
 	}
+	h.api.openGate = newConcurrencyGate(concurrency)
 	h.m = h.restart()
 	require.True(t, h.poll(b).InProgress, "the imports of the channels that couldn't be reopened may still commit")
+	require.EqualValues(t, concurrency, h.api.openGate.max.Load(), "up to pollConcurrency reopens at a time")
 	kept := lo.Map(lo.Keys(h.m.state.channels), func(key channelKey, _ int) string { return key.table })
 	require.ElementsMatch(t, []string{"T2", "T3", "T4", "T5"}, kept, "channels reopened are kept; those that couldn't be are forgotten")
 
@@ -1546,7 +1704,7 @@ func TestManagerV2_Poll_unreadableStatuses(t *testing.T) {
 	unreopenable := func(status int) func(h *hpTest) {
 		return func(h *hpTest) {
 			h.api.loseUncommitted()
-			h.m.state.channels[tracksKey].appendedOffset = ""
+			h.m.state.channels[tableKey("TRACKS")].appendedOffset = ""
 			h.api.openErr = func(restapi.ChannelRef) error {
 				return &restapi.APIError{StatusCode: status, Code: "390144", Message: "JWT token is invalid: 'secret'"}
 			}

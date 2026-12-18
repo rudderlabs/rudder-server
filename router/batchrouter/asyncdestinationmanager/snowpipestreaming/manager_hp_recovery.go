@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
@@ -15,11 +16,13 @@ import (
 )
 
 type reopening struct {
-	ref     restapi.ChannelRef
-	table   string
-	imports []*importInfo
-	ch      *hpChannel
-	err     error
+	ref        restapi.ChannelRef
+	table      string
+	imports    []*importInfo
+	ch         *hpChannel
+	err        error
+	lastStatus *restapi.ChannelStatus
+	skipped    bool // recovery ran out of time before reopening the channel
 }
 
 // Reopening stops retried jobs from also committing later; the committed offset at reopen is final. Returns the
@@ -28,23 +31,34 @@ func (m *ManagerV2) recoverFailedImports(ctx context.Context, database string, f
 	reopenings := m.channelsToReopen(database, failed)
 	budget, cancel := context.WithTimeout(ctx, m.config.recoveryTimeout.Load())
 	defer cancel()
-	for i, r := range reopenings {
-		if budget.Err() != nil {
-			for _, left := range reopenings[i:] {
-				deferred = append(deferred, left.imports...)
-			}
-			reopenings = reopenings[:i]
-			break
-		}
-		// Wait so the reopen doesn't discard rows about to land; rejections counted then still abort, except after a restart.
-		status := m.awaitPendingCommits(budget, r.ref, lo.Map(r.imports, func(info *importInfo, _ int) string { return info.Offset }))
-		if previous := m.channelFor(r.imports[0]); status != nil && previous != nil {
-			m.recordRowErrors(m.logger.Withn(logger.NewStringField("table", r.table), logger.NewStringField("channel", r.ref.Channel)), previous, status)
-		}
-		r.ch, r.err = m.openChannel(ctx, r.ref)
-	}
+	var g errgroup.Group
+	g.SetLimit(concurrencyLimit(m.config.pollConcurrency))
 	for _, r := range reopenings {
-		if !m.recordReopening(r) {
+		g.Go(func() error {
+			select {
+			case <-budget.Done():
+				r.skipped = true
+				return nil
+			default:
+			}
+			// Wait so the reopen doesn't discard rows about to land.
+			r.lastStatus = m.awaitPendingCommits(budget, r.ref, lo.Map(r.imports, func(info *importInfo, _ int) string { return info.Offset }))
+			r.ch, r.err = m.openChannel(ctx, r.ref)
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for _, r := range reopenings {
+		if r.skipped {
+			deferred = append(deferred, r.imports...)
+			continue
+		}
+		// Rejections counted while waiting still abort, except after a restart.
+		previous := m.channelFor(r.imports[0])
+		if r.lastStatus != nil && previous != nil {
+			m.recordRowErrors(m.logger.Withn(logger.NewStringField("table", r.table), logger.NewStringField("channel", r.ref.Channel)), previous, r.lastStatus)
+		}
+		if !m.recordReopening(r, previous) {
 			deferred = append(deferred, r.imports...)
 		}
 	}
@@ -77,8 +91,9 @@ func (m *ManagerV2) channelsToReopen(database string, failed []*importInfo) []*r
 	return reopenings
 }
 
-// A failed reopen sends imports back in progress, unless the table is gone or recovery timed out.
-func (m *ManagerV2) recordReopening(r *reopening) bool {
+// A failed reopen sends imports back in progress, unless the table is gone or recovery timed out. previous is the
+// channel before the reopen, nil if unknown.
+func (m *ManagerV2) recordReopening(r *reopening, previous *hpChannel) bool {
 	log := m.logger.Withn(logger.NewStringField("table", r.table), logger.NewStringField("channel", r.ref.Channel))
 	if r.err != nil {
 		warnAPIError(log, "Failed to reopen channel of failed import", r.err, logger.NewIntField("imports", int64(len(r.imports))))
@@ -99,7 +114,6 @@ func (m *ManagerV2) recordReopening(r *reopening) bool {
 		}
 		return false
 	}
-	previous := m.channelFor(r.imports[0])
 	if previous != nil {
 		// Reopening doesn't undo the channel's rejections.
 		r.ch.rejectedRows, r.ch.lastRejectedOffset = previous.rejectedRows, previous.lastRejectedOffset

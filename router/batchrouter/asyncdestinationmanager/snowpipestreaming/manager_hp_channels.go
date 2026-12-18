@@ -37,6 +37,7 @@ func (ch *hpChannel) writesTo(database, schema string) bool {
 }
 
 // New columns don't need a reopen, unlike the classic path, as TestManagerV2Integration's new column subtest shows.
+// The channel isn't recorded here, so tables can be prepared in parallel.
 func (m *ManagerV2) tableChannel(ctx context.Context, session warehouseSession, destConf *destConfig, table string, eventSchema whutils.ModelTableSchema, existing *hpChannel) (*hpChannel, error) {
 	if existing != nil && !existing.isBroken && existing.writesTo(destConf.Database, destConf.Namespace) {
 		return existing, nil
