@@ -28,7 +28,7 @@ require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.52.0
 	github.com/DATA-DOG/go-sqlmock v1.5.2
 	github.com/ProtonMail/go-crypto v1.5.2
-	github.com/RoaringBitmap/roaring/v2 v2.32.1
+	github.com/RoaringBitmap/roaring/v2 v2.33.3
 	github.com/alexeyco/simpletable v1.2.1
 	github.com/aliyun/aliyun-odps-go-sdk v1.0.0
 	github.com/aliyun/credentials-go v1.4.14
@@ -44,7 +44,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/lambda v1.118.3
 	github.com/aws/aws-sdk-go-v2/service/personalizeevents v1.40.16
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.2
-	github.com/aws/aws-sdk-go-v2/service/sts v1.56.0
+	github.com/aws/aws-sdk-go-v2/service/sts v1.56.1
 	github.com/aws/smithy-go v1.29.0
 	github.com/bufbuild/httplb v0.4.1
 	github.com/cenkalti/backoff/v5 v5.0.3
@@ -98,7 +98,7 @@ require (
 	github.com/rudderlabs/rudder-go-kit v0.91.2
 	github.com/rudderlabs/rudder-observability-kit v0.0.8
 	github.com/rudderlabs/rudder-schemas v0.12.1
-	github.com/rudderlabs/rudder-transformer/go v1.174.0
+	github.com/rudderlabs/rudder-transformer/go v1.176.2
 	github.com/rudderlabs/sqlconnect-go v1.38.4
 	github.com/samber/lo v1.53.0
 	github.com/segmentio/go-hll v1.0.1
