@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -154,15 +153,6 @@ func (api *WarehouseAPI) Handler() http.Handler {
 	srvMux := chi.NewRouter()
 	srvMux.With(RequireToken(api.AuthTokens, api.EnforceAuth, api.Logger)).Post("/v1/process", api.processHandler)
 	return srvMux
-}
-
-// AcceptedTokens returns the token clients send plus the comma-separated extra ones, without blanks.
-// The extra ones let a rotation accept the old and the new token while clients switch over.
-func AcceptedTokens(token, extra string) []string {
-	return lo.Uniq(lo.FilterMap(append([]string{token}, strings.Split(extra, ",")...), func(t string, _ int) (string, bool) {
-		t = strings.TrimSpace(t)
-		return t, t != ""
-	}))
 }
 
 // RequireToken returns middleware for internal warehouse routes that checks for "Authorization: Bearer <token>",

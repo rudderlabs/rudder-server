@@ -25,6 +25,7 @@ import (
 	"github.com/rudderlabs/rudder-server/services/notifier"
 	"github.com/rudderlabs/rudder-server/utils/crash"
 	"github.com/rudderlabs/rudder-server/warehouse/bcm"
+	"github.com/rudderlabs/rudder-server/warehouse/client"
 	sqlmw "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/api"
 	ierrors "github.com/rudderlabs/rudder-server/warehouse/internal/errors"
@@ -187,11 +188,8 @@ func (a *Api) addMasterEndpoints(ctx context.Context, r chi.Router) {
 		Multitenant:           a.tenantManager,
 		SchemaSnapshotHandler: schemaSnapshotHandler,
 		Connections:           a.bcManager,
-		AuthTokens: api.AcceptedTokens(
-			a.conf.GetStringVar("", "RS_INTERNAL_API_TOKEN"),
-			a.conf.GetStringVar("", "RS_INTERNAL_API_ACCEPTED_TOKENS"),
-		),
-		EnforceAuth: a.conf.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"),
+		AuthTokens:            client.ParseAuthTokens(a.conf.GetStringVar("", "RS_INTERNAL_API_TOKEN")),
+		EnforceAuth:           a.conf.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"),
 	}).Handler())
 
 	if a.config.internalEndpointsEnabled {
