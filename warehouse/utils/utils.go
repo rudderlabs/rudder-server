@@ -680,8 +680,7 @@ func CreateAWSSessionConfig(destination *backendconfig.DestinationT, serviceName
 
 // GetTemporaryS3Cred returns the short-lived credentials a warehouse COPY reads readLocations with. They are
 // written into SQL that goes to a host the workspace chooses, so while Warehouse.scopeS3Credentials is on,
-// credentials of RudderStack's own identities read nothing but the folders of readLocations (see s3ReadPolicy).
-// Credentials of the customer's own role or keys are never limited.
+// credentials for rudder storage read nothing but the folders of readLocations (see s3ReadPolicy).
 func GetTemporaryS3Cred(destination *backendconfig.DestinationT, readLocations ...string) (string, string, string, error) {
 	sessionConfig, err := CreateAWSSessionConfig(destination, s3v2.ServiceID)
 	if err != nil {
@@ -706,16 +705,11 @@ func GetTemporaryS3Cred(destination *backendconfig.DestinationT, readLocations .
 	}
 
 	rudderStorage := misc.IsConfiguredToUseRudderObjectStorage(destination.Config)
-	// without a role or keys of its own, a destination uses the S3 copy user
-	copyUser := !rudderStorage && !misc.HasAWSRoleARNInConfig(destination.Config) && !misc.HasAWSKeysInConfig(destination.Config)
-	var policy string
-	if scopeS3Credentials.Load() && (rudderStorage || copyUser) {
-		if policy, err = s3ReadPolicy(readLocations...); err != nil {
+	if rudderStorage && scopeS3Credentials.Load() {
+		// creating the config fails for anything but IRSA, which cannot be limited this way
+		if sessionConfig.SessionPolicy, err = s3ReadPolicy(readLocations...); err != nil {
 			return "", "", "", err
 		}
-	}
-	if rudderStorage {
-		sessionConfig.SessionPolicy = policy // fails for anything but IRSA, which cannot be limited this way
 	}
 
 	awsConfig, err := awsutil.CreateAWSConfig(context.Background(), sessionConfig)
@@ -736,17 +730,6 @@ func GetTemporaryS3Cred(destination *backendconfig.DestinationT, readLocations .
 	}
 	client := stsv2.NewFromConfig(awsConfig)
 	expiryInSec := awsCredsExpiryInS.Load()
-	if policy != "" { // GetSessionToken does not take a policy
-		output, err := client.GetFederationToken(context.Background(), &stsv2.GetFederationTokenInput{
-			Name:            aws.String("rudder-warehouse"),
-			Policy:          aws.String(policy),
-			DurationSeconds: aws.Int32(int32(expiryInSec)),
-		})
-		if err != nil {
-			return "", "", "", fmt.Errorf("getting federation token: %w", err)
-		}
-		return *output.Credentials.AccessKeyId, *output.Credentials.SecretAccessKey, *output.Credentials.SessionToken, nil
-	}
 	input := &stsv2.GetSessionTokenInput{
 		DurationSeconds: aws.Int32(int32(expiryInSec)),
 	}

@@ -4,14 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	s3v2 "github.com/aws/aws-sdk-go-v2/service/s3"
+	stsv2 "github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/require"
 
@@ -94,7 +98,44 @@ func TestGetTemporaryS3CredRefusesToScopeWithoutIRSA(t *testing.T) {
 	require.ErrorIs(t, err, awsutil.ErrSessionPolicyNotApplied)
 }
 
-func TestGetTemporaryS3CredIntegration(t *testing.T) {
+func TestGetTemporaryS3CredLimitsRudderStorage(t *testing.T) {
+	var policy string // of the last web identity exchange
+	sts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		policy = r.FormValue("Policy")
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult>
+<Credentials><AccessKeyId>id</AccessKeyId><SecretAccessKey>secret</SecretAccessKey><SessionToken>token</SessionToken>
+<Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`))
+	}))
+	t.Cleanup(sts.Close)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("token"), 0o600))
+	for k, v := range map[string]string{ // a pod with IRSA
+		"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/pod",
+		"AWS_WEB_IDENTITY_TOKEN_FILE": tokenFile,
+		"AWS_ENDPOINT_URL_STS":        sts.URL,
+		"AWS_ACCESS_KEY_ID":           "",
+		"AWS_SECRET_ACCESS_KEY":       "",
+		"AWS_PROFILE":                 "",
+	} {
+		t.Setenv(k, v)
+	}
+	limited, err := s3ReadPolicy(testLoadFile)
+	require.NoError(t, err)
+
+	for on, want := range map[bool]string{true: limited, false: ""} {
+		setScopeS3Credentials(t, on)
+		_, _, sessionToken, err := GetTemporaryS3Cred(&backendconfig.DestinationT{Config: map[string]any{"useRudderStorage": true}}, testLoadFile)
+		require.NoError(t, err)
+		require.Equal(t, "token", sessionToken)
+		require.Equal(t, want, policy, "scopeS3Credentials=%t", on)
+	}
+}
+
+type s3TestCredentials struct{ AccessKeyID, AccessKey, Region, Bucket string }
+
+func getS3TestCredentials(t *testing.T) (c s3TestCredentials) {
+	t.Helper()
 	const credentialsEnv = "TEST_S3_DATALAKE_CREDENTIALS"
 	credentialsStr := os.Getenv(credentialsEnv)
 	if credentialsStr == "" {
@@ -103,27 +144,31 @@ func TestGetTemporaryS3CredIntegration(t *testing.T) {
 		}
 		t.Skipf("Skipping %s as %s is not set", t.Name(), credentialsEnv)
 	}
-	var testCredentials struct{ AccessKeyID, AccessKey, Region, Bucket string }
-	require.NoError(t, jsonrs.Unmarshal([]byte(credentialsStr), &testCredentials))
-	bucket := aws.String(testCredentials.Bucket)
+	require.NoError(t, jsonrs.Unmarshal([]byte(credentialsStr), &c))
+	return c
+}
 
-	newClient := func(accessKeyID, accessKey, sessionToken string) *s3v2.Client {
-		return s3v2.New(s3v2.Options{
-			Region:      testCredentials.Region,
-			Credentials: credentials.NewStaticCredentialsProvider(accessKeyID, accessKey, sessionToken),
-		})
-	}
-	owner := newClient(testCredentials.AccessKeyID, testCredentials.AccessKey, "")
+func (c s3TestCredentials) client(accessKeyID, accessKey, sessionToken string) *s3v2.Client {
+	return s3v2.New(s3v2.Options{
+		Region:      c.Region,
+		Credentials: credentials.NewStaticCredentialsProvider(accessKeyID, accessKey, sessionToken),
+	})
+}
 
-	ctx := context.Background()
+// AWS enforces the policy: the credentials read the objects of the COPY, and nothing else of the bucket.
+func TestS3ReadPolicyIntegration(t *testing.T) {
+	c := getS3TestCredentials(t)
+	ctx, bucket := context.Background(), aws.String(c.Bucket)
+	owner := c.client(c.AccessKeyID, c.AccessKey, "")
+
 	prefix := "test-s3-policy/" + RandHex()
 	loadFile := prefix + "/rudder-warehouse-load-objects/tracks/source1/load1-tracks/1.csv.gz"
-	manifest := prefix + "/rudder-redshift-manifests/source1/2026-12-18/tracks/manifest1"
+	manifest := prefix + "/rudder-redshift-manifests/source1/destination1/12-18-2026/tracks/u1/u2"
 	otherKeys := []string{
 		prefix + "/rudder-warehouse-load-objects/tracks/source2/load1-tracks/1.csv.gz",
 		prefix + "/rudder-warehouse-load-objects/tracks/source10/load1-tracks/1.csv.gz", // source1 is a prefix of source10
 		prefix + "/rudder-warehouse-load-objects/users/source1/load1-users/1.csv.gz",
-		prefix + "/rudder-redshift-manifests/source2/2026-12-18/tracks/manifest1",
+		prefix + "/rudder-redshift-manifests/source2/destination1/12-18-2026/tracks/u1/u2",
 	}
 	for _, key := range append([]string{loadFile, manifest}, otherKeys...) {
 		_, err := owner.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("data")})
@@ -134,71 +179,71 @@ func TestGetTemporaryS3CredIntegration(t *testing.T) {
 		})
 	}
 
-	get := func(c *s3v2.Client, key string) error {
-		output, err := c.GetObject(ctx, &s3v2.GetObjectInput{Bucket: bucket, Key: aws.String(key)})
+	location := fmt.Sprintf("https://%s.s3.%s.amazonaws.com/", c.Bucket, c.Region)
+	policy, err := s3ReadPolicy(location+loadFile, location+manifest)
+	require.NoError(t, err)
+	// CI has no IRSA: GetFederationToken applies the policy to the test user as the web identity exchange does to a role.
+	sts := stsv2.New(stsv2.Options{Region: c.Region, Credentials: credentials.NewStaticCredentialsProvider(c.AccessKeyID, c.AccessKey, "")})
+	output, err := sts.GetFederationToken(ctx, &stsv2.GetFederationTokenInput{
+		Name: aws.String("rudder-warehouse"), Policy: aws.String(policy), DurationSeconds: aws.Int32(900),
+	})
+	require.NoError(t, err)
+	limited := c.client(*output.Credentials.AccessKeyId, *output.Credentials.SecretAccessKey, *output.Credentials.SessionToken)
+
+	get := func(key string) error {
+		output, err := limited.GetObject(ctx, &s3v2.GetObjectInput{Bucket: bucket, Key: aws.String(key)})
 		if err == nil {
 			_ = output.Body.Close()
 		}
 		return err
 	}
-	list := func(c *s3v2.Client, prefix string) error {
-		_, err := c.ListObjectsV2(ctx, &s3v2.ListObjectsV2Input{Bucket: bucket, Prefix: aws.String(prefix)})
+	list := func(prefix string) error {
+		_, err := limited.ListObjectsV2(ctx, &s3v2.ListObjectsV2Input{Bucket: bucket, Prefix: aws.String(prefix)})
 		return err
 	}
-	requireDenied := func(t *testing.T, err error) {
+	requireDenied := func(err error, action string) {
 		t.Helper()
 		apiErr, ok := errors.AsType[smithy.APIError](err)
-		require.True(t, ok, "expected an API error, got %v", err)
-		require.Equal(t, "AccessDenied", apiErr.ErrorCode())
+		require.True(t, ok, "%s: expected an API error, got %v", action, err)
+		require.Equal(t, "AccessDenied", apiErr.ErrorCode(), action)
 	}
 
-	// The test user stands in for the copy user: the destination has neither a role nor keys.
-	t.Setenv("RUDDER_AWS_S3_COPY_USER_ACCESS_KEY_ID", testCredentials.AccessKeyID)
-	t.Setenv("RUDDER_AWS_S3_COPY_USER_ACCESS_KEY", testCredentials.AccessKey)
-	copyUser := map[string]any{"bucketName": testCredentials.Bucket, "region": testCredentials.Region}
-	customerKeys := map[string]any{
-		"bucketName": testCredentials.Bucket, "region": testCredentials.Region,
-		"accessKeyID": testCredentials.AccessKeyID, "accessKey": testCredentials.AccessKey,
+	for _, key := range []string{loadFile, manifest} {
+		require.NoError(t, get(key), key)
+		require.NoError(t, list(path.Dir(key)+"/"), key)
+
+		_, err := limited.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("changed")})
+		requireDenied(err, "put "+key)
+		_, err = limited.DeleteObject(ctx, &s3v2.DeleteObjectInput{Bucket: bucket, Key: aws.String(key)})
+		requireDenied(err, "delete "+key)
 	}
-	mint := func(t *testing.T, destinationConfig map[string]any) *s3v2.Client {
-		t.Helper()
-		location := fmt.Sprintf("https://%s.s3.%s.amazonaws.com/", testCredentials.Bucket, testCredentials.Region)
-		accessKeyID, accessKey, sessionToken, err := GetTemporaryS3Cred(
-			&backendconfig.DestinationT{Config: destinationConfig}, location+loadFile, location+manifest,
-		)
-		require.NoError(t, err)
-		require.NotEmpty(t, sessionToken)
-		return newClient(accessKeyID, accessKey, sessionToken)
+	for _, key := range otherKeys {
+		requireDenied(get(key), "get "+key)
+		requireDenied(list(path.Dir(key)+"/"), "list "+key)
 	}
+	requireDenied(list(prefix+"/"), "list the prefix")
+	requireDenied(list(""), "list the bucket")
+}
 
-	t.Run("scoped copy user credentials only read the source's folders", func(t *testing.T) {
-		setScopeS3Credentials(t, true)
-		scoped := mint(t, copyUser)
+// Customer buckets are not limited, whether accessed with the customer's keys or RudderStack's copy user.
+func TestGetTemporaryS3CredIntegration(t *testing.T) {
+	c := getS3TestCredentials(t)
+	t.Setenv("RUDDER_AWS_S3_COPY_USER_ACCESS_KEY_ID", c.AccessKeyID)
+	t.Setenv("RUDDER_AWS_S3_COPY_USER_ACCESS_KEY", c.AccessKey)
+	setScopeS3Credentials(t, true)
 
-		for _, key := range []string{loadFile, manifest} {
-			require.NoError(t, get(scoped, key), key)
-			require.NoError(t, list(scoped, path.Dir(key)+"/"), key)
+	for name, destinationConfig := range map[string]map[string]any{
+		"copy user":     {},
+		"customer keys": {"accessKeyID": c.AccessKeyID, "accessKey": c.AccessKey},
+	} {
+		t.Run(name, func(t *testing.T) {
+			destinationConfig["bucketName"], destinationConfig["region"] = c.Bucket, c.Region
+			accessKeyID, accessKey, sessionToken, err := GetTemporaryS3Cred(&backendconfig.DestinationT{Config: destinationConfig}, testLoadFile)
+			require.NoError(t, err)
+			require.NotEmpty(t, sessionToken)
 
-			_, err := scoped.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("changed")})
-			requireDenied(t, err)
-			_, err = scoped.DeleteObject(ctx, &s3v2.DeleteObjectInput{Bucket: bucket, Key: aws.String(key)})
-			requireDenied(t, err)
-		}
-		for _, key := range otherKeys {
-			requireDenied(t, get(scoped, key))
-			requireDenied(t, list(scoped, path.Dir(key)+"/"))
-		}
-		requireDenied(t, list(scoped, prefix+"/"))
-		requireDenied(t, list(scoped, "")) // the whole bucket
-	})
-
-	t.Run("the customer's own keys are never scoped", func(t *testing.T) {
-		setScopeS3Credentials(t, true)
-		require.NoError(t, get(mint(t, customerKeys), otherKeys[0]))
-	})
-
-	t.Run("nothing is scoped while the setting is off", func(t *testing.T) {
-		setScopeS3Credentials(t, false)
-		require.NoError(t, get(mint(t, copyUser), otherKeys[0]))
-	})
+			_, err = c.client(accessKeyID, accessKey, sessionToken).ListObjectsV2(t.Context(), &s3v2.ListObjectsV2Input{Bucket: aws.String(c.Bucket), MaxKeys: aws.Int32(1)})
+			require.NoError(t, err, "lists the whole bucket")
+		})
+	}
 }
