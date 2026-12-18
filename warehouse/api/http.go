@@ -168,6 +168,13 @@ func (a *Api) addMasterEndpoints(ctx context.Context, r chi.Router) {
 
 	a.bcConfig.WaitForConfig(ctx)
 
+	// the process API needs the connections, which are built from the config after it is fetched
+	select {
+	case <-ctx.Done():
+		return
+	case <-a.bcManager.InitialConfigFetched:
+	}
+
 	stagingFileSchemaSnapshotTTL := a.conf.GetDurationVar(3, time.Hour, "Warehouse.stagingFileSchemaSnapshotTTL")
 	stagingFileSchemaSnapshots := snapshots.NewStagingFileSchema(
 		a.conf,

@@ -131,7 +131,7 @@ func TestUploads(t *testing.T) {
 					},
 				}
 				stagingFile.Location = prepareStagingFileWithFileName(t, ctx, minioResource, eventsPayload, "staging1.json").ObjectName
-				processStagingFile(t, ctx, whClient, stagingFile)
+				require.NoError(t, whClient.Process(ctx, stagingFile))
 
 				// Create a new eventsPayload with different IDs for the second staging file
 				eventsPayload2 := strings.Join(lo.RepeatBy(events, func(int) string {
@@ -141,7 +141,7 @@ func TestUploads(t *testing.T) {
 					)
 				}), "\n")
 				stagingFile.Location = prepareStagingFileWithFileName(t, ctx, minioResource, eventsPayload2, "staging2.json").ObjectName
-				processStagingFile(t, ctx, whClient, stagingFile)
+				require.NoError(t, whClient.Process(ctx, stagingFile))
 				requireStagingFileEventsCount(t, ctx, db, 2*events, defaultTimeout, []lo.Tuple2[string, any]{
 					{A: "source_id", B: sourceID},
 					{A: "destination_id", B: destinationID},
@@ -177,7 +177,7 @@ func TestUploads(t *testing.T) {
 		})
 		eventsPayload := strings.Join(append(append([]string{}, userEvents...), identifyEvents...), "\n")
 
-		processStagingFile(t, ctx, whClient, whclient.StagingFile{
+		require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 			WorkspaceID:           workspaceID,
 			SourceID:              sourceID,
 			DestinationID:         destinationID,
@@ -198,7 +198,7 @@ func TestUploads(t *testing.T) {
 					"received_at": "datetime",
 				},
 			},
-		})
+		}))
 		requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 			{A: "source_id", B: sourceID},
 			{A: "destination_id", B: destinationID},
@@ -234,7 +234,7 @@ func TestUploads(t *testing.T) {
 					uuid.New().String(),
 				)
 			}), "\n")
-			processStagingFile(t, ctx, whClient, whclient.StagingFile{
+			require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 				WorkspaceID:           workspaceID,
 				SourceID:              sourceID,
 				DestinationID:         destinationID,
@@ -251,7 +251,7 @@ func TestUploads(t *testing.T) {
 						"received_at": "datetime",
 					},
 				},
-			})
+			}))
 			requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -280,7 +280,7 @@ func TestUploads(t *testing.T) {
 					rand.Intn(1000),
 				)
 			}), "\n")
-			processStagingFile(t, ctx, whClient, whclient.StagingFile{
+			require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 				WorkspaceID:           workspaceID,
 				SourceID:              sourceID,
 				DestinationID:         destinationID,
@@ -299,7 +299,7 @@ func TestUploads(t *testing.T) {
 						"new_property_int":    "int",
 					},
 				},
-			})
+			}))
 			requireStagingFileEventsCount(t, ctx, db, events*2, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -407,7 +407,7 @@ func TestUploads(t *testing.T) {
 
 		health.WaitUntilReady(ctx, t, serverURL+"/health", time.Second*30, 100*time.Millisecond, t.Name())
 
-		processStagingFile(t, ctx, whclient.NewWarehouse(serverURL, stats.NOP), whclient.StagingFile{
+		require.NoError(t, whclient.NewWarehouse(serverURL, stats.NOP).Process(ctx, whclient.StagingFile{
 			WorkspaceID:           workspaceID,
 			SourceID:              sourceID,
 			DestinationID:         destinationID,
@@ -424,7 +424,7 @@ func TestUploads(t *testing.T) {
 					"received_at": "datetime",
 				},
 			},
-		})
+		}))
 		requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 			{A: "source_id", B: sourceID},
 			{A: "destination_id", B: destinationID},
@@ -559,7 +559,7 @@ func TestUploads(t *testing.T) {
 			)
 		}), "\n")
 
-		processStagingFile(t, ctx, whClient, whclient.StagingFile{
+		require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 			WorkspaceID:           workspaceID,
 			SourceID:              sourceID,
 			DestinationID:         destinationID,
@@ -576,7 +576,7 @@ func TestUploads(t *testing.T) {
 					"received_at": "datetime",
 				},
 			},
-		})
+		}))
 		requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 			{A: "source_id", B: sourceID},
 			{A: "destination_id", B: destinationID},
@@ -631,7 +631,7 @@ func TestUploads(t *testing.T) {
 				)
 			}), "\n")
 
-			processStagingFile(t, ctx, whClient, whclient.StagingFile{
+			require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 				WorkspaceID:           workspaceID,
 				SourceID:              sourceID,
 				DestinationID:         destinationID,
@@ -648,7 +648,7 @@ func TestUploads(t *testing.T) {
 						"received_at": "datetime",
 					},
 				},
-			})
+			}))
 			requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -704,7 +704,7 @@ func TestUploads(t *testing.T) {
 				)
 			}), "\n")
 
-			processStagingFile(t, ctx, whClient, whclient.StagingFile{
+			require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 				WorkspaceID:           workspaceID,
 				SourceID:              sourceID,
 				DestinationID:         destinationID,
@@ -721,7 +721,7 @@ func TestUploads(t *testing.T) {
 						"received_at": "datetime",
 					},
 				},
-			})
+			}))
 			requireUploadJobsCount(t, ctx, db, jobs, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -776,7 +776,7 @@ func TestUploads(t *testing.T) {
 			)
 		}), "\n")
 
-		processStagingFile(t, ctx, whClient, whclient.StagingFile{
+		require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 			WorkspaceID:           workspaceID,
 			SourceID:              sourceID,
 			DestinationID:         destinationID,
@@ -793,7 +793,7 @@ func TestUploads(t *testing.T) {
 					"received_at": "datetime",
 				},
 			},
-		})
+		}))
 		requireUploadJobsCount(t, ctx, db, jobs, defaultTimeout, []lo.Tuple2[string, any]{
 			{A: "source_id", B: sourceID},
 			{A: "destination_id", B: destinationID},
@@ -828,7 +828,7 @@ func TestUploads(t *testing.T) {
 		})
 		eventsPayload := strings.Join(append(append([]string{}, goodEvents...), badEvents...), "\n")
 
-		processStagingFile(t, ctx, whClient, whclient.StagingFile{
+		require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 			WorkspaceID:           workspaceID,
 			SourceID:              sourceID,
 			DestinationID:         destinationID,
@@ -845,7 +845,7 @@ func TestUploads(t *testing.T) {
 					"received_at": "datetime",
 				},
 			},
-		})
+		}))
 		requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 			{A: "source_id", B: sourceID},
 			{A: "destination_id", B: destinationID},
@@ -894,7 +894,7 @@ func TestUploads(t *testing.T) {
 			)
 		}), "\n")
 
-		processStagingFile(t, ctx, whClient, whclient.StagingFile{
+		require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 			WorkspaceID:           workspaceID,
 			SourceID:              sourceID,
 			DestinationID:         destinationID,
@@ -911,7 +911,7 @@ func TestUploads(t *testing.T) {
 					"received_at": "datetime",
 				},
 			},
-		})
+		}))
 		requireTableUploadEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 			{A: "status", B: exportedData},
 			{A: "wh_uploads.source_id", B: sourceID},
@@ -967,7 +967,7 @@ func TestUploads(t *testing.T) {
 			}
 
 			t.Logf("first sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -988,7 +988,7 @@ func TestUploads(t *testing.T) {
 			requireDownstreamEventsCount(t, ctx, db, fmt.Sprintf("%s.%s", namespace, "tracks"), events, defaultTimeout)
 
 			t.Logf("second sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events*2, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1048,7 +1048,7 @@ func TestUploads(t *testing.T) {
 			}
 
 			t.Logf("first sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1069,7 +1069,7 @@ func TestUploads(t *testing.T) {
 			requireDownstreamEventsCount(t, ctx, db, fmt.Sprintf("%s.%s", namespace, "tracks"), events, defaultTimeout)
 
 			t.Logf("second sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events*2, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1129,7 +1129,7 @@ func TestUploads(t *testing.T) {
 			}
 
 			t.Logf("first sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1150,7 +1150,7 @@ func TestUploads(t *testing.T) {
 			requireDownstreamEventsCount(t, ctx, db, fmt.Sprintf("%s.%s", namespace, "tracks"), events, defaultTimeout)
 
 			t.Logf("second sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events*2, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1210,7 +1210,7 @@ func TestUploads(t *testing.T) {
 			}
 
 			t.Logf("first sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1231,7 +1231,7 @@ func TestUploads(t *testing.T) {
 			requireDownstreamEventsCount(t, ctx, db, fmt.Sprintf("%s.%s", namespace, "tracks"), events, defaultTimeout)
 
 			t.Logf("second sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events*2, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1294,7 +1294,7 @@ func TestUploads(t *testing.T) {
 			}
 
 			t.Logf("first sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1315,7 +1315,7 @@ func TestUploads(t *testing.T) {
 			requireDownstreamEventsCount(t, ctx, db, fmt.Sprintf("%s.%s", namespace, "tracks"), events, defaultTimeout)
 
 			t.Logf("second sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events*2, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1378,7 +1378,7 @@ func TestUploads(t *testing.T) {
 			}
 
 			t.Logf("first sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1399,7 +1399,7 @@ func TestUploads(t *testing.T) {
 			requireDownstreamEventsCount(t, ctx, db, fmt.Sprintf("%s.%s", namespace, "tracks"), events, defaultTimeout)
 
 			t.Logf("second sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events*2, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1462,7 +1462,7 @@ func TestUploads(t *testing.T) {
 			}
 
 			t.Logf("first sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1483,7 +1483,7 @@ func TestUploads(t *testing.T) {
 			requireDownstreamEventsCount(t, ctx, db, fmt.Sprintf("%s.%s", namespace, "tracks"), events, defaultTimeout)
 
 			t.Logf("second sync")
-			processStagingFile(t, ctx, whClient, stagingFile)
+			require.NoError(t, whClient.Process(ctx, stagingFile))
 			requireStagingFileEventsCount(t, ctx, db, events*2, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -1532,7 +1532,7 @@ func TestUploads(t *testing.T) {
 
 		eventsPayload := strings.Join(append(append(append([]string{}, mergeRuleEvents...), emailMappingEvents...), phoneMappingEvents...), "\n")
 
-		processStagingFile(t, ctx, whClient, whclient.StagingFile{
+		require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 			WorkspaceID:           workspaceID,
 			SourceID:              sourceID,
 			DestinationID:         destinationID,
@@ -1556,7 +1556,7 @@ func TestUploads(t *testing.T) {
 					"merge_property_2_value": "string",
 				},
 			},
-		})
+		}))
 		requireStagingFileEventsCount(t, ctx, db, events*3, defaultTimeout, []lo.Tuple2[string, any]{
 			{A: "source_id", B: sourceID},
 			{A: "destination_id", B: destinationID},
@@ -1706,7 +1706,7 @@ func TestCleanupObjectStorageFiles(t *testing.T) {
 					uuid.New().String(),
 				)
 			}), "\n")
-			processStagingFile(t, ctx, whClient, whclient.StagingFile{
+			require.NoError(t, whClient.Process(ctx, whclient.StagingFile{
 				WorkspaceID:           workspaceID,
 				SourceID:              sourceID,
 				DestinationID:         destinationID,
@@ -1723,7 +1723,7 @@ func TestCleanupObjectStorageFiles(t *testing.T) {
 						"received_at": "datetime",
 					},
 				},
-			})
+			}))
 			requireStagingFileEventsCount(t, ctx, db, events, defaultTimeout, []lo.Tuple2[string, any]{
 				{A: "source_id", B: sourceID},
 				{A: "destination_id", B: destinationID},
@@ -2390,18 +2390,6 @@ func prepareStagingFileWithFileName(
 }
 
 // nolint:unparam
-// processStagingFile retries while the warehouse is still loading its backend config, which /health doesn't wait for.
-func processStagingFile(t testing.TB, ctx context.Context, client *whclient.Warehouse, stagingFile whclient.StagingFile) {
-	t.Helper()
-
-	var err error
-	require.Eventually(t, func() bool {
-		err = client.Process(ctx, stagingFile)
-		return err == nil || !strings.Contains(err.Error(), "backend config not ready")
-	}, 30*time.Second, 100*time.Millisecond, "backend config should be loaded")
-	require.NoError(t, err)
-}
-
 func requireStagingFileEventsCount(
 	t testing.TB,
 	ctx context.Context,
