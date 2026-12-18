@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.97.1](https://github.com/rudderlabs/rudder-server/compare/v1.97.0...v1.97.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **batchrouter:** read salesforce bulk instance URL from account options ([#7754](https://github.com/rudderlabs/rudder-server/issues/7754)) ([a5e0d2a](https://github.com/rudderlabs/rudder-server/commit/a5e0d2a724ddbb95adbc4b19ad2ac770d2e847c3))
+* **gateway:** request bodies of unbounded nesting depth are accepted ([#7775](https://github.com/rudderlabs/rudder-server/issues/7775)) ([4d845b5](https://github.com/rudderlabs/rudder-server/commit/4d845b5d47b2ae2bb3c22fa70682645367205d18))
+* idle etcd watches fail with "required revision has been compacted" after a reconnect ([#7766](https://github.com/rudderlabs/rudder-server/issues/7766)) ([c6d8928](https://github.com/rudderlabs/rudder-server/commit/c6d8928ef96e9d16bfc7557abae0f9a9f2b80f53))
+* reporting misses the first backend config after shutdown starts ([#7765](https://github.com/rudderlabs/rudder-server/issues/7765)) ([ec0898e](https://github.com/rudderlabs/rudder-server/commit/ec0898e84bf3513749f171f15d36581ae2629d78))
+* validate warehouse local file paths ([#7760](https://github.com/rudderlabs/rudder-server/issues/7760)) ([be08a15](https://github.com/rudderlabs/rudder-server/commit/be08a1555337179fc2dc051ad3fc2ce03c0f9b3c))
+* **warehouse:** authenticate the staging file API ([#7772](https://github.com/rudderlabs/rudder-server/issues/7772)) ([d7c448b](https://github.com/rudderlabs/rudder-server/commit/d7c448b13b75a4b3c7ba4f0fecc1dddc112be4d9))
+* **warehouse:** clean up leftover slave temp files and release table locks on error ([#7769](https://github.com/rudderlabs/rudder-server/issues/7769)) ([e6bc10d](https://github.com/rudderlabs/rudder-server/commit/e6bc10d4680e0e44b3f1b35984e4b60e007bb12f))
+* **warehouse:** keep datalake load file names the same across retries ([#7774](https://github.com/rudderlabs/rudder-server/issues/7774)) ([ae121ce](https://github.com/rudderlabs/rudder-server/commit/ae121ce23b3e74a7dd42ec4045894ac823cc8a37))
+* **warehouse:** stop losing rows when a slave job or load file close fails ([#7771](https://github.com/rudderlabs/rudder-server/issues/7771)) ([147179e](https://github.com/rudderlabs/rudder-server/commit/147179eea9a0f4cd45c0f7ebde23d808ea361533))
+
+
+### Miscellaneous
+
+* bump bing-ads-go-sdk to v0.3.2 ([#7755](https://github.com/rudderlabs/rudder-server/issues/7755)) ([cf8de0f](https://github.com/rudderlabs/rudder-server/commit/cf8de0f6b1184c608e958058b8c0895c6826d462))
+* **deps:** bump github.com/aliyun/aliyun-odps-go-sdk from 0.4.26 to 1.0.0 ([#7723](https://github.com/rudderlabs/rudder-server/issues/7723)) ([edba1ad](https://github.com/rudderlabs/rudder-server/commit/edba1ad3059b6d518ad2f12f769b08fc1b01def5))
+* **deps:** bump the docker-deps group across 3 directories with 3 updates ([#7756](https://github.com/rudderlabs/rudder-server/issues/7756)) ([49ec832](https://github.com/rudderlabs/rudder-server/commit/49ec83293cd907931770574bfda290284d57670d))
+* **gateway:** webhook test expects rudderId from an untrimmed userId ([#7768](https://github.com/rudderlabs/rudder-server/issues/7768)) ([d6e09fa](https://github.com/rudderlabs/rudder-server/commit/d6e09fa90493ba86dbbd460632a65903512795ac))
+
 ## [1.97.0](https://github.com/rudderlabs/rudder-server/compare/v1.96.0...v1.97.0) (2026-12-15)
 
 
