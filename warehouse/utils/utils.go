@@ -132,6 +132,7 @@ var (
 
 	TimeWindowDestinations = []string{S3Datalake, GCSDatalake, AzureDatalake}
 	awsCredsExpiryInS      config.ValueLoader[int64]
+	scopeS3Credentials     config.ValueLoader[bool]
 
 	WarehouseDestinations     = []string{RS, BQ, SNOWFLAKE, POSTGRES, CLICKHOUSE, MSSQL, AzureSynapse, MicrosoftFabric, MAXCOMPUTE, S3Datalake, GCSDatalake, AzureDatalake, DELTALAKE}
 	StreamDestinations        = []string{SnowpipeStreaming, BQStreamAllEvents}
@@ -204,6 +205,7 @@ func Init() {
 func loadConfig() {
 	enableIDResolution = config.GetBoolVar(false, "Warehouse.enableIDResolution")
 	awsCredsExpiryInS = config.GetReloadableInt64Var(3600, 1, "Warehouse.awsCredsExpiryInS")
+	scopeS3Credentials = config.GetReloadableBoolVar(false, "Warehouse.scopeS3Credentials")
 }
 
 type DeleteByMetaData struct {
@@ -676,7 +678,10 @@ func CreateAWSSessionConfig(destination *backendconfig.DestinationT, serviceName
 	}, nil
 }
 
-func GetTemporaryS3Cred(destination *backendconfig.DestinationT) (string, string, string, error) {
+// GetTemporaryS3Cred returns the short-lived credentials a warehouse COPY reads readLocations with. They are
+// written into SQL that goes to a host the workspace chooses, so while Warehouse.scopeS3Credentials is on,
+// credentials for rudder storage read nothing but the folders of readLocations (see s3ReadPolicy).
+func GetTemporaryS3Cred(destination *backendconfig.DestinationT, readLocations ...string) (string, string, string, error) {
 	sessionConfig, err := CreateAWSSessionConfig(destination, s3v2.ServiceID)
 	if err != nil {
 		return "", "", "", err
@@ -699,6 +704,14 @@ func GetTemporaryS3Cred(destination *backendconfig.DestinationT) (string, string
 		sessionConfig.Region = region
 	}
 
+	rudderStorage := misc.IsConfiguredToUseRudderObjectStorage(destination.Config)
+	if rudderStorage && scopeS3Credentials.Load() {
+		// creating the config fails for anything but IRSA, which cannot be limited this way
+		if sessionConfig.SessionPolicy, err = s3ReadPolicy(readLocations...); err != nil {
+			return "", "", "", err
+		}
+	}
+
 	awsConfig, err := awsutil.CreateAWSConfig(context.Background(), sessionConfig)
 	if err != nil {
 		return "", "", "", err
@@ -708,7 +721,7 @@ func GetTemporaryS3Cred(destination *backendconfig.DestinationT) (string, string
 	// AWS SDK default credential chain / pod identity) already yield temporary
 	// credentials that include a session token — retrieve them directly. Only
 	// long-term static keys need an explicit GetSessionToken.
-	if sessionConfig.RoleBasedAuth || misc.IsConfiguredToUseRudderObjectStorage(destination.Config) {
+	if sessionConfig.RoleBasedAuth || rudderStorage {
 		creds, err := awsConfig.Credentials.Retrieve(context.Background())
 		if err != nil {
 			return "", "", "", fmt.Errorf("retrieving temporary credentials: %w", err)

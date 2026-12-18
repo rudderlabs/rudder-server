@@ -374,18 +374,7 @@ func (rs *Redshift) createSchema(ctx context.Context) (err error) {
 	return err
 }
 
-func (rs *Redshift) generateManifest(ctx context.Context, tableName string) (string, error) {
-	metadata, err := rs.Uploader.GetLoadFilesMetadata(
-		ctx,
-		warehouseutils.GetLoadFilesOptions{
-			Table: tableName,
-		},
-	)
-	if err != nil {
-		return "", err
-	}
-	loadFiles := warehouseutils.GetS3Locations(metadata)
-
+func (rs *Redshift) generateManifest(ctx context.Context, tableName string, loadFiles []warehouseutils.LoadFile) (string, error) {
 	entries := lo.Map(loadFiles, func(loadFile warehouseutils.LoadFile, index int) s3ManifestEntry {
 		manifestEntry := s3ManifestEntry{
 			Url:       loadFile.Location,
@@ -617,19 +606,14 @@ func (rs *Redshift) copyIntoLoadTable(
 	stagingTableName string,
 	strKeys []string,
 ) error {
-	var tempAccessKeyId, tempSecretAccessKey, token string
-	var err error
-	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination)
-	if err != nil {
-		return fmt.Errorf("getting temporary s3 credentials: %w", err)
-	}
-
 	var manifestSQL, s3Location, region string
+	var readLocations []string
 	if rs.config.loadByFolderPath {
 		objectLocation, err := rs.Uploader.GetSampleLoadFileLocation(ctx, tableName)
 		if err != nil {
 			return fmt.Errorf("getting sample load file location: %w", err)
 		}
+		readLocations = []string{objectLocation}
 
 		s3Location, region = warehouseutils.GetS3Location(objectLocation)
 		if region == "" {
@@ -639,14 +623,27 @@ func (rs *Redshift) copyIntoLoadTable(
 	} else {
 		manifestSQL = "MANIFEST"
 
-		manifestLocation, err := rs.generateManifest(ctx, tableName)
+		metadata, err := rs.Uploader.GetLoadFilesMetadata(ctx, warehouseutils.GetLoadFilesOptions{Table: tableName})
+		if err != nil {
+			return fmt.Errorf("getting load files metadata: %w", err)
+		}
+		loadFiles := warehouseutils.GetS3Locations(metadata)
+		manifestLocation, err := rs.generateManifest(ctx, tableName, loadFiles)
 		if err != nil {
 			return fmt.Errorf("generating manifest: %w", err)
 		}
+		readLocations = append(lo.Map(loadFiles, func(loadFile warehouseutils.LoadFile, _ int) string {
+			return loadFile.Location
+		}), manifestLocation)
 		s3Location, region = warehouseutils.GetS3Location(manifestLocation)
 		if region == "" {
 			region = "us-east-1"
 		}
+	}
+
+	tempAccessKeyId, tempSecretAccessKey, token, err := warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination, readLocations...)
+	if err != nil {
+		return fmt.Errorf("getting temporary s3 credentials: %w", err)
 	}
 
 	sortedColumnNames := warehouseutils.JoinWithFormatting(strKeys, func(_ int, name string) string {
@@ -1437,7 +1434,7 @@ func (rs *Redshift) Connect(ctx context.Context, warehouse model.Warehouse) (cli
 
 func (rs *Redshift) TestLoadTable(ctx context.Context, location, tableName string, _ map[string]any, format string) (err error) {
 	var tempAccessKeyId, tempSecretAccessKey, token string
-	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination)
+	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination, location)
 	if err != nil {
 		rs.logger.Errorn("RS: Failed to create temp credentials before copying",
 			logger.NewStringField(logfield.TableName, tableName),

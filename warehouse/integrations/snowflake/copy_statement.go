@@ -66,10 +66,11 @@ func (c copyStatement) queryContext(ctx context.Context, db *sqlmw.DB) (*sqlmw.R
 
 // newCopyStatement builds a copyStatement with this destination's auth clause.
 // It is the only place the auth clause is built, so the credentials never exist
-// outside a copyStatement.
-func (sf *Snowflake) newCopyStatement(build func(authClause string) string) (copyStatement, error) {
+// outside a copyStatement. readLocation is an object the statement reads, see
+// GetTemporaryS3Cred.
+func (sf *Snowflake) newCopyStatement(readLocation string, build func(authClause string) string) (copyStatement, error) {
 	if misc.IsConfiguredToUseRudderObjectStorage(sf.Warehouse.Destination.Config) || (sf.CloudProvider == "AWS" && sf.Warehouse.GetStringDestinationConfig(sf.conf, model.StorageIntegrationSetting) == "") {
-		tempAccessKeyId, tempSecretAccessKey, token, err := whutils.GetTemporaryS3Cred(&sf.Warehouse.Destination)
+		tempAccessKeyId, tempSecretAccessKey, token, err := whutils.GetTemporaryS3Cred(&sf.Warehouse.Destination, readLocation)
 		if err != nil {
 			return copyStatement{}, fmt.Errorf("getting temporary s3 credentials: %w", err)
 		}

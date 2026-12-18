@@ -1093,7 +1093,7 @@ func TestIntegration(t *testing.T) {
 					// of the same shape for its own users and validates the
 					// token on the way back in, so the fourth argument of the s3
 					// table function is covered without leaving the compose.
-					chv2.TemporaryS3Cred = func(*backendconfig.DestinationT) (string, string, string, error) {
+					chv2.TemporaryS3Cred = func(*backendconfig.DestinationT, ...string) (string, string, string, error) {
 						return minioTemporaryCredentials()
 					}
 				}
