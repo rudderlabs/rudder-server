@@ -1,15 +1,19 @@
 package tunnelling
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 
 	stunnel "github.com/rudderlabs/rudder-go-kit/sqltunnels/driver/ssh"
 
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/warehouse/integrations/egress"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -49,12 +53,25 @@ func ExtractTunnelInfoFromDestinationConfig(config Config) *TunnelInfo {
 	}
 }
 
-// Connect establishes a database connection over an SSH tunnel.
-func Connect(dsn string, config Config) (*sql.DB, error) {
+// Connect establishes a database connection over an SSH tunnel. dialer checks the SSH host only: the warehouse host
+// is reached from the customer's network.
+func Connect(dsn string, config Config, dialer *egress.Dialer) (*sql.DB, error) {
 	tunnelConfig, err := extractTunnelConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("reading ssh tunnel config: %w", err)
 	}
+
+	sshAddr, err := dialer.Resolve(context.Background(), tunnelConfig.Host)
+	if errors.Is(err, privateip.ErrDenied) {
+		return nil, fmt.Errorf("checking ssh host: %w", err)
+	}
+	if err != nil {
+		return nil, classifyTunnelError(err)
+	}
+	if ip, parseErr := netip.ParseAddr(sshAddr); parseErr == nil && ip.Is6() {
+		sshAddr = "[" + sshAddr + "]" // EncodeWithDSN joins host and port without brackets
+	}
+	tunnelConfig.Host = sshAddr
 
 	// Do not wrap these errors: they can contain credentials.
 	encodedDSN, err := tunnelConfig.EncodeWithDSN(dsn)

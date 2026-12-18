@@ -21,6 +21,7 @@ import (
 
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/warehouse/client"
+	"github.com/rudderlabs/rudder-server/warehouse/integrations/egress"
 	sqlmw "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/types"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
@@ -126,7 +127,12 @@ func (f *MicrosoftFabric) connectionConfig() sqlconnectconfig.Fabric {
 }
 
 func (f *MicrosoftFabric) connect() (*sqlmw.DB, error) {
-	credentialsJSON, err := jsonrs.Marshal(f.connectionConfig())
+	connConfig := f.connectionConfig()
+	// sqlconnect takes no dialer, so the host is checked before connecting.
+	if _, err := egress.NewDialer(f.conf, f.stats, f.logger, &f.warehouse).Resolve(context.Background(), connConfig.Host); err != nil {
+		return nil, fmt.Errorf("checking fabric host: %w", err)
+	}
+	credentialsJSON, err := jsonrs.Marshal(connConfig)
 	if err != nil {
 		return nil, fmt.Errorf("marshalling credentials: %w", err)
 	}

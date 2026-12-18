@@ -100,6 +100,21 @@ func NewFileManagerDialer(conf *config.Config, provider string) *net.Dialer {
 	return &net.Dialer{Control: Control(ranges)}
 }
 
+// NewWarehouseDialer is NewClientDialer for warehouse connections. Private IPs are blocked for destType when
+// Warehouse.<destType>.blockPrivateIPs, then Warehouse.blockPrivateIPs, is set; the Router settings don't
+// apply. The blocked ranges are read from Warehouse.<destType>.privateIPRanges, then privateIPRanges.
+func NewWarehouseDialer(conf *config.Config, destType string) *net.Dialer {
+	if !conf.GetBoolVar(false, "Warehouse."+destType+".blockPrivateIPs", "Warehouse.blockPrivateIPs") {
+		return nil
+	}
+	ranges, err := parseRanges(conf.GetStringVar(netutil.DefaultPrivateIPRanges, "Warehouse."+destType+".privateIPRanges", "privateIPRanges"))
+	if err != nil {
+		logInvalidRanges(logger.NewStringField("destType", destType), err)
+		return nil
+	}
+	return &net.Dialer{Control: Control(ranges)}
+}
+
 // NewTransport returns a clone of http.DefaultTransport that dials with NewDialer.
 func NewTransport(conf *config.Config, destType string) (*http.Transport, error) {
 	defaultTransport, ok := http.DefaultTransport.(*http.Transport)

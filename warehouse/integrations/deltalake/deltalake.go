@@ -23,6 +23,7 @@ import (
 
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	warehouseclient "github.com/rudderlabs/rudder-server/warehouse/client"
+	"github.com/rudderlabs/rudder-server/warehouse/integrations/egress"
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/types"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
@@ -226,6 +227,11 @@ func (d *Deltalake) connect() (*sqlmiddleware.DB, error) {
 		RetryAttempts:    d.config.maxRetries,
 		MinRetryWaitTime: d.config.retryMinWait,
 		MaxRetryWaitTime: d.config.retryMaxWait,
+	}
+
+	// sqlconnect takes no dialer, so the host is checked before connecting.
+	if _, err := egress.NewDialer(d.conf, d.stats, d.logger, &d.Warehouse).Resolve(context.Background(), host); err != nil {
+		return nil, fmt.Errorf("checking databricks host: %w", err)
 	}
 
 	credentialsJSON, err := jsonrs.Marshal(data)

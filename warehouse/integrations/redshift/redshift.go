@@ -30,6 +30,7 @@ import (
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/warehouse/client"
+	"github.com/rudderlabs/rudder-server/warehouse/integrations/egress"
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/tunnelling"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/types"
@@ -1027,7 +1028,7 @@ func (rs *Redshift) connect(ctx context.Context) (*sqlmiddleware.DB, error) {
 
 	_, err = db.ExecContext(ctx, `SET query_group to 'RudderStack'`)
 	if err != nil {
-		return nil, fmt.Errorf("redshift set query_group error : %v", err)
+		return nil, fmt.Errorf("redshift set query_group error : %w", err)
 	}
 	middleware := sqlmiddleware.New(
 		db,
@@ -1125,12 +1126,13 @@ func (rs *Redshift) connectUsingPassword() (*sql.DB, error) {
 
 	dsn.RawQuery = params.Encode()
 
+	dialer := egress.NewDialer(rs.conf, rs.stats, rs.logger, &rs.Warehouse)
 	if tunnelInfo != nil {
-		if db, err = tunnelling.Connect(dsn.String(), tunnelInfo.Config); err != nil {
+		if db, err = tunnelling.Connect(dsn.String(), tunnelInfo.Config, dialer); err != nil {
 			return nil, fmt.Errorf("connectUsingPassword: connecting to redshift through tunnel: %w", err)
 		}
 	} else {
-		if db, err = sql.Open("postgres", dsn.String()); err != nil {
+		if db, err = dialer.OpenPostgres(dsn.String()); err != nil {
 			return nil, fmt.Errorf("connectUsingPassword: connecting to redshift: %w", err)
 		}
 	}
