@@ -32,6 +32,7 @@ type hpAPI interface {
 	OpenChannel(ctx context.Context, ref restapi.ChannelRef) (*restapi.OpenChannelResponse, error)
 	AppendRows(ctx context.Context, ref restapi.ChannelRef, req restapi.AppendRowsRequest) (*restapi.AppendRowsResponse, error)
 	BulkChannelStatus(ctx context.Context, pipe restapi.PipeRef, channelNames []string) (map[string]restapi.ChannelStatus, error)
+	Authenticate(ctx context.Context) error
 }
 
 type hpCredentials struct {
@@ -188,14 +189,19 @@ func (m *ManagerV2) newRESTClient(creds hpCredentials) (hpAPI, error) {
 	)
 }
 
-func (m *ManagerV2) ensureAPI(destConf *destConfig) error {
-	creds := hpCredentials{
+func credentialsOf(destConf *destConfig) hpCredentials {
+	return hpCredentials{
 		account:    destConf.Account,
 		user:       destConf.User,
 		role:       destConf.Role,
 		privateKey: destConf.PrivateKey,
 		passphrase: destConf.PrivateKeyPassphrase,
 	}
+}
+
+// ensureAPI rebuilds the REST client when the credentials change.
+func (m *ManagerV2) ensureAPI(destConf *destConfig) error {
+	creds := credentialsOf(destConf)
 	if m.api != nil && m.apiCreds == creds {
 		return nil
 	}
@@ -345,7 +351,7 @@ func warnAPIError(log logger.Logger, msg string, err error, fields ...logger.Fie
 }
 
 // A 401 or 403 left after one token refresh can't be fixed by a retry: abort, as on the classic path.
-func isChannelOpenRefused(err error) bool {
+func isAccessRefused(err error) bool {
 	apiErr, ok := errors.AsType[*restapi.APIError](err)
 	return ok && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden)
 }

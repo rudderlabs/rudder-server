@@ -1,6 +1,7 @@
 package restapi
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -51,6 +52,12 @@ func (e *APIError) retryable() bool {
 		return true
 	}
 	return false
+}
+
+// Snowflake failing rather than refusing.
+func IsRetryable(err error) bool {
+	apiErr, ok := errors.AsType[*APIError](err)
+	return ok && apiErr.retryable()
 }
 
 const maxErrorMessageBytes = 512
