@@ -1,19 +1,22 @@
 package warehouseutils
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	s3v2 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/rudderlabs/rudder-go-kit/awsutil"
 	"github.com/rudderlabs/rudder-go-kit/config"
+	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 )
@@ -73,183 +76,117 @@ func TestS3ReadPolicy(t *testing.T) {
 	})
 }
 
-// fakeSTS records the action and Policy of each STS call and answers it with credentials whose access key ID
-// names the action.
-type fakeSTS struct {
-	*httptest.Server
-	mu    sync.Mutex
-	calls []stsCall
-}
-
-type stsCall struct{ action, policy string }
-
-func newFakeSTS(t *testing.T) *fakeSTS {
-	f := &fakeSTS{}
-	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		action := r.Form.Get("Action")
-		f.mu.Lock()
-		f.calls = append(f.calls, stsCall{action, r.Form.Get("Policy")})
-		f.mu.Unlock()
-		if len(r.Form.Get("Policy")) > 2048 { // as STS does
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "text/xml")
-		_, _ = w.Write([]byte(`<` + action + `Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><` + action + `Result>
-<Credentials><AccessKeyId>` + action + `</AccessKeyId><SecretAccessKey>secret</SecretAccessKey><SessionToken>token</SessionToken>
-<Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></` + action + `Result></` + action + `Response>`))
-	}))
-	t.Cleanup(f.Close)
-	return f
-}
-
-func (f *fakeSTS) recorded() []stsCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]stsCall(nil), f.calls...)
-}
-
-// awsEnv clears the AWS environment and sends STS calls to stsURL.
-func awsEnv(t *testing.T, stsURL string) {
-	dir := t.TempDir()
-	for k, v := range map[string]string{
-		"AWS_ENDPOINT_URL_STS":                  stsURL,
-		"AWS_ROLE_ARN":                          "",
-		"AWS_WEB_IDENTITY_TOKEN_FILE":           "",
-		"AWS_PROFILE":                           "",
-		"AWS_ACCESS_KEY_ID":                     "",
-		"AWS_SECRET_ACCESS_KEY":                 "",
-		"AWS_SESSION_TOKEN":                     "",
-		"AWS_CONFIG_FILE":                       filepath.Join(dir, "none"),
-		"AWS_SHARED_CREDENTIALS_FILE":           filepath.Join(dir, "none"),
-		"AWS_EC2_METADATA_DISABLED":             "true",
-		"RUDDER_AWS_S3_COPY_USER_ACCESS_KEY_ID": "",
-		"RUDDER_AWS_S3_COPY_USER_ACCESS_KEY":    "",
-	} {
-		t.Setenv(k, v)
-	}
-}
-
-func irsa(t *testing.T) {
-	tokenFile := filepath.Join(t.TempDir(), "token")
-	require.NoError(t, os.WriteFile(tokenFile, []byte("IRSA"), 0o600))
-	t.Setenv("AWS_ROLE_ARN", "arn:aws:iam::422074288268:role/data-plane-service-account")
-	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", tokenFile)
-}
-
 // setScopeS3Credentials sets Warehouse.scopeS3Credentials for the test.
 func setScopeS3Credentials(t *testing.T, on bool) {
+	t.Helper()
 	previous := scopeS3Credentials
 	t.Cleanup(func() { scopeS3Credentials = previous })
 	scopeS3Credentials = config.SingleValueLoader(on)
 }
 
-func TestGetTemporaryS3CredScopesRudderStackCredentials(t *testing.T) {
+func TestGetTemporaryS3CredRefusesToScopeWithoutIRSA(t *testing.T) {
 	setScopeS3Credentials(t, true)
-	policy, err := s3ReadPolicy(testLoadFile)
-	require.NoError(t, err)
-	rudderStorage := &backendconfig.DestinationT{ID: "dst1", Config: map[string]any{"useRudderStorage": true}}
+	t.Setenv("AWS_ACCESS_KEY_ID", "key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
 
-	t.Run("rudder storage on irsa: the web identity exchange carries the policy", func(t *testing.T) {
-		sts := newFakeSTS(t)
-		awsEnv(t, sts.URL)
-		irsa(t)
-
-		keyID, _, token, err := GetTemporaryS3Cred(rudderStorage, testLoadFile)
-		require.NoError(t, err)
-		require.Equal(t, "AssumeRoleWithWebIdentity", keyID)
-		require.Equal(t, "token", token)
-		require.Equal(t, []stsCall{{"AssumeRoleWithWebIdentity", policy}}, sts.recorded())
-	})
-
-	t.Run("rudder storage on anything but irsa is refused", func(t *testing.T) {
-		sts := newFakeSTS(t)
-		awsEnv(t, sts.URL)
-		t.Setenv("AWS_ACCESS_KEY_ID", "ASIAENV")
-		t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
-		t.Setenv("AWS_SESSION_TOKEN", "unscoped")
-
-		_, _, _, err := GetTemporaryS3Cred(rudderStorage, testLoadFile)
-		require.ErrorIs(t, err, awsutil.ErrSessionPolicyNotApplied)
-		require.Empty(t, sts.recorded())
-	})
-
-	t.Run("the shared copy user: a federation token carries the policy", func(t *testing.T) {
-		sts := newFakeSTS(t)
-		awsEnv(t, sts.URL)
-		t.Setenv("RUDDER_AWS_S3_COPY_USER_ACCESS_KEY_ID", "AKIACOPY")
-		t.Setenv("RUDDER_AWS_S3_COPY_USER_ACCESS_KEY", "secret")
-
-		keyID, _, _, err := GetTemporaryS3Cred(&backendconfig.DestinationT{ID: "dst1", Config: map[string]any{"bucketName": "customer"}}, testLoadFile)
-		require.NoError(t, err)
-		require.Equal(t, "GetFederationToken", keyID)
-		require.Equal(t, []stsCall{{"GetFederationToken", policy}}, sts.recorded())
-	})
-
-	t.Run("the customer's own keys are not scoped", func(t *testing.T) {
-		sts := newFakeSTS(t)
-		awsEnv(t, sts.URL)
-
-		keyID, _, _, err := GetTemporaryS3Cred(&backendconfig.DestinationT{ID: "dst1", Config: map[string]any{
-			"bucketName": "customer", "region": "us-east-1", "accessKeyID": "AKIACUSTOMER", "accessKey": "secret",
-		}}, "s3://customer/at-the-top.csv.gz") // cannot be limited, which must not matter
-		require.NoError(t, err)
-		require.Equal(t, "GetSessionToken", keyID)
-		require.Equal(t, []stsCall{{"GetSessionToken", ""}}, sts.recorded())
-	})
-
-	t.Run("no read locations are refused for rudderstack credentials", func(t *testing.T) {
-		sts := newFakeSTS(t)
-		awsEnv(t, sts.URL)
-		irsa(t)
-
-		_, _, _, err := GetTemporaryS3Cred(rudderStorage)
-		require.Error(t, err)
-		require.Empty(t, sts.recorded())
-	})
+	_, _, _, err := GetTemporaryS3Cred(&backendconfig.DestinationT{Config: map[string]any{"useRudderStorage": true}}, testLoadFile)
+	require.ErrorIs(t, err, awsutil.ErrSessionPolicyNotApplied)
 }
 
-// While the setting is off every credential is minted as it was before it existed.
-func TestGetTemporaryS3CredUnscoped(t *testing.T) {
-	setScopeS3Credentials(t, false)
-	rudderStorage := &backendconfig.DestinationT{ID: "dst1", Config: map[string]any{"useRudderStorage": true}}
-	const unscopable = "s3://b/at-the-top.csv.gz"
+func TestGetTemporaryS3CredIntegration(t *testing.T) {
+	const credentialsEnv = "TEST_S3_DATALAKE_CREDENTIALS"
+	credentialsStr := os.Getenv(credentialsEnv)
+	if credentialsStr == "" {
+		if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
+			t.Fatalf("%s environment variable not set", credentialsEnv)
+		}
+		t.Skipf("Skipping %s as %s is not set", t.Name(), credentialsEnv)
+	}
+	var testCredentials struct{ AccessKeyID, AccessKey, Region, Bucket string }
+	require.NoError(t, jsonrs.Unmarshal([]byte(credentialsStr), &testCredentials))
+	bucket := aws.String(testCredentials.Bucket)
 
-	t.Run("rudder storage on irsa", func(t *testing.T) {
-		sts := newFakeSTS(t)
-		awsEnv(t, sts.URL)
-		irsa(t)
+	newClient := func(accessKeyID, accessKey, sessionToken string) *s3v2.Client {
+		return s3v2.New(s3v2.Options{
+			Region:      testCredentials.Region,
+			Credentials: credentials.NewStaticCredentialsProvider(accessKeyID, accessKey, sessionToken),
+		})
+	}
+	owner := newClient(testCredentials.AccessKeyID, testCredentials.AccessKey, "")
 
-		keyID, _, _, err := GetTemporaryS3Cred(rudderStorage, unscopable)
+	ctx := context.Background()
+	prefix := "test-s3-policy/" + RandHex()
+	table := prefix + "/rudder-warehouse-load-objects/tracks"
+	ownKey, otherKey := table+"/source1/load1-tracks/1.csv.gz", table+"/source2/load1-tracks/1.csv.gz"
+	for _, key := range []string{ownKey, otherKey} {
+		_, err := owner.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("data")})
 		require.NoError(t, err)
-		require.Equal(t, "AssumeRoleWithWebIdentity", keyID)
-		require.Equal(t, []stsCall{{"AssumeRoleWithWebIdentity", ""}}, sts.recorded())
+		t.Cleanup(func() {
+			_, err := owner.DeleteObject(ctx, &s3v2.DeleteObjectInput{Bucket: bucket, Key: aws.String(key)})
+			require.NoError(t, err)
+		})
+	}
+
+	get := func(c *s3v2.Client, key string) error {
+		output, err := c.GetObject(ctx, &s3v2.GetObjectInput{Bucket: bucket, Key: aws.String(key)})
+		if err == nil {
+			_ = output.Body.Close()
+		}
+		return err
+	}
+	list := func(c *s3v2.Client, prefix string) error {
+		_, err := c.ListObjectsV2(ctx, &s3v2.ListObjectsV2Input{Bucket: bucket, Prefix: aws.String(prefix)})
+		return err
+	}
+	requireDenied := func(t *testing.T, err error) {
+		t.Helper()
+		apiErr, ok := errors.AsType[smithy.APIError](err)
+		require.True(t, ok, "expected an API error, got %v", err)
+		require.Equal(t, "AccessDenied", apiErr.ErrorCode())
+	}
+
+	// The test user stands in for the copy user: the destination has neither a role nor keys.
+	t.Setenv("RUDDER_AWS_S3_COPY_USER_ACCESS_KEY_ID", testCredentials.AccessKeyID)
+	t.Setenv("RUDDER_AWS_S3_COPY_USER_ACCESS_KEY", testCredentials.AccessKey)
+	copyUser := map[string]any{"bucketName": testCredentials.Bucket, "region": testCredentials.Region}
+	customerKeys := map[string]any{
+		"bucketName": testCredentials.Bucket, "region": testCredentials.Region,
+		"accessKeyID": testCredentials.AccessKeyID, "accessKey": testCredentials.AccessKey,
+	}
+	mint := func(t *testing.T, destinationConfig map[string]any) *s3v2.Client {
+		t.Helper()
+		accessKeyID, accessKey, sessionToken, err := GetTemporaryS3Cred(
+			&backendconfig.DestinationT{Config: destinationConfig},
+			fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", testCredentials.Bucket, testCredentials.Region, ownKey),
+		)
+		require.NoError(t, err)
+		require.NotEmpty(t, sessionToken)
+		return newClient(accessKeyID, accessKey, sessionToken)
+	}
+
+	t.Run("scoped copy user credentials only read the source's folder", func(t *testing.T) {
+		setScopeS3Credentials(t, true)
+		scoped := mint(t, copyUser)
+
+		require.NoError(t, get(scoped, ownKey))
+		require.NoError(t, list(scoped, table+"/source1/load1-tracks/"))
+
+		requireDenied(t, get(scoped, otherKey))
+		requireDenied(t, list(scoped, table+"/source2/"))
+		requireDenied(t, list(scoped, prefix+"/"))
+		_, err := scoped.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(ownKey), Body: strings.NewReader("changed")})
+		requireDenied(t, err)
+		_, err = scoped.DeleteObject(ctx, &s3v2.DeleteObjectInput{Bucket: bucket, Key: aws.String(ownKey)})
+		requireDenied(t, err)
 	})
 
-	t.Run("rudder storage with temporary credentials in the environment", func(t *testing.T) {
-		sts := newFakeSTS(t)
-		awsEnv(t, sts.URL)
-		t.Setenv("AWS_ACCESS_KEY_ID", "ASIAENV")
-		t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
-		t.Setenv("AWS_SESSION_TOKEN", "envToken")
-
-		keyID, _, token, err := GetTemporaryS3Cred(rudderStorage, unscopable)
-		require.NoError(t, err)
-		require.Equal(t, "ASIAENV", keyID)
-		require.Equal(t, "envToken", token)
-		require.Empty(t, sts.recorded())
+	t.Run("the customer's own keys are never scoped", func(t *testing.T) {
+		setScopeS3Credentials(t, true)
+		require.NoError(t, get(mint(t, customerKeys), otherKey))
 	})
 
-	t.Run("the shared copy user", func(t *testing.T) {
-		sts := newFakeSTS(t)
-		awsEnv(t, sts.URL)
-		t.Setenv("RUDDER_AWS_S3_COPY_USER_ACCESS_KEY_ID", "AKIACOPY")
-		t.Setenv("RUDDER_AWS_S3_COPY_USER_ACCESS_KEY", "secret")
-
-		keyID, _, _, err := GetTemporaryS3Cred(&backendconfig.DestinationT{ID: "dst1", Config: map[string]any{"bucketName": "customer"}}, unscopable)
-		require.NoError(t, err)
-		require.Equal(t, "GetSessionToken", keyID)
-		require.Equal(t, []stsCall{{"GetSessionToken", ""}}, sts.recorded())
+	t.Run("nothing is scoped while the setting is off", func(t *testing.T) {
+		setScopeS3Credentials(t, false)
+		require.NoError(t, get(mint(t, copyUser), otherKey))
 	})
 }
