@@ -2,14 +2,19 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/samber/lo"
+	"golang.org/x/time/rate"
 
+	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
@@ -55,12 +60,19 @@ func (h *StagingFileSchemaSnapshotHandler) Apply(ctx context.Context, stagingFil
 	return stagingFile.WithSnapshotIDAndPatch(snapshot.ID, patch), nil
 }
 
+type connectionsGetter interface {
+	ConnectionSourcesMap(destID string) (map[string]model.Warehouse, bool)
+}
+
 type WarehouseAPI struct {
 	Logger                logger.Logger
 	Stats                 stats.Stats
 	Repo                  stagingFilesRepo
 	Multitenant           *multitenant.Manager
 	SchemaSnapshotHandler *StagingFileSchemaSnapshotHandler
+	Connections           connectionsGetter
+	AuthTokens            []string                 // requests should carry one of them as a bearer token
+	EnforceAuth           config.ValueLoader[bool] // Warehouse.apiTokenEnforce, required; token and connection mismatches are rejected only while it is on
 }
 
 type destinationSchema struct {
@@ -140,8 +152,61 @@ func mapStagingFile(payload *stagingFileSchema) (model.StagingFileWithSchema, er
 // - POST /v1/process
 func (api *WarehouseAPI) Handler() http.Handler {
 	srvMux := chi.NewRouter()
-	srvMux.Post("/v1/process", api.processHandler)
+	srvMux.With(RequireToken(api.AuthTokens, api.EnforceAuth, api.Logger)).Post("/v1/process", api.processHandler)
 	return srvMux
+}
+
+// ParseTokens splits a comma-separated list of accepted tokens, dropping whitespace and blanks.
+// Accepting the old and the new token while clients switch over lets a token be rotated without rejections.
+func ParseTokens(value string) []string {
+	return lo.FilterMap(strings.Split(value, ","), func(token string, _ int) (string, bool) {
+		token = strings.TrimSpace(token)
+		return token, token != ""
+	})
+}
+
+// RequireToken returns middleware for internal warehouse routes that checks for "Authorization: Bearer <token>",
+// where the token is any of the given ones. Mismatches are rejected only while enforce is on, so callers can be
+// rolled out before enforcement. Enforcing without tokens rejects every request rather than leaving the route open.
+func RequireToken(tokens []string, enforce config.ValueLoader[bool], log logger.Logger) func(http.Handler) http.Handler {
+	accepted := lo.Map(tokens, func(token string, _ int) []byte { return []byte("Bearer " + token) })
+	missingTokenLog := &rate.Sometimes{Interval: time.Minute}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if enforce.Load() && !matchesAny([]byte(r.Header.Get("Authorization")), accepted) {
+				if len(accepted) == 0 {
+					missingTokenLog.Do(func() {
+						log.Errorn("rejecting requests: Warehouse.apiTokenEnforce is on but RS_INTERNAL_API_TOKENS is not set")
+					})
+				}
+				http.Error(w, ierrors.ErrUnauthorized.Error(), http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// matchesAny compares against every accepted value, so timing doesn't reveal which one matched.
+func matchesAny(got []byte, accepted [][]byte) bool {
+	matched := 0
+	for _, want := range accepted {
+		matched |= subtle.ConstantTimeCompare(got, want)
+	}
+	return matched == 1
+}
+
+// checkConnection verifies that the staging file belongs to a configured warehouse connection of its workspace.
+func (api *WarehouseAPI) checkConnection(stagingFile *model.StagingFileWithSchema) error {
+	sources, _ := api.Connections.ConnectionSourcesMap(stagingFile.DestinationID)
+	warehouse, ok := sources[stagingFile.SourceID]
+	if !ok {
+		return errors.New("unknown warehouse connection")
+	}
+	if warehouse.WorkspaceID != stagingFile.WorkspaceID {
+		return errors.New("workspace does not own the connection")
+	}
+	return nil
 }
 
 func (api *WarehouseAPI) processHandler(w http.ResponseWriter, r *http.Request) {
@@ -166,6 +231,21 @@ func (api *WarehouseAPI) processHandler(w http.ResponseWriter, r *http.Request) 
 		api.Logger.Infon("workspace is degraded for processing staging file", logger.NewStringField(lf.WorkspaceID, stagingFile.WorkspaceID))
 		http.Error(w, ierrors.ErrWorkspaceDegraded.Error(), http.StatusServiceUnavailable)
 		return
+	}
+
+	if err := api.checkConnection(&stagingFile); err != nil {
+		enforce := api.EnforceAuth.Load()
+		api.Logger.Warnn("staging file does not match a configured connection",
+			logger.NewBoolField("rejected", enforce),
+			logger.NewStringField(lf.WorkspaceID, stagingFile.WorkspaceID),
+			logger.NewStringField(lf.SourceID, stagingFile.SourceID),
+			logger.NewStringField(lf.DestinationID, stagingFile.DestinationID),
+			obskit.Error(err),
+		)
+		if enforce {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 
 	schemaBytes, err := jsonrs.Marshal(stagingFile.Schema)

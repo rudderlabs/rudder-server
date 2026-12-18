@@ -33,6 +33,7 @@ import (
 	mocksBackendConfig "github.com/rudderlabs/rudder-server/mocks/backend-config"
 	proto "github.com/rudderlabs/rudder-server/proto/warehouse"
 	migrator "github.com/rudderlabs/rudder-server/services/sql-migrator"
+	"github.com/rudderlabs/rudder-server/testhelper/backendconfigtest"
 	"github.com/rudderlabs/rudder-server/testhelper/health"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/utils/pubsub"
@@ -52,6 +53,13 @@ func (s *reportingSpy) Setup(context.Context, *config.Config, bcConfig.BackendCo
 }
 
 func (s *reportingSpy) Stop() { s.stops.Add(1) }
+
+// emptyBackendConfig delivers one config without workspaces, whereas NOOP never delivers any.
+type emptyBackendConfig struct{ bcConfig.NOOP }
+
+func (*emptyBackendConfig) Subscribe(ctx context.Context, topic bcConfig.Topic) pubsub.DataChannel {
+	return backendconfigtest.NewStaticLibrary(map[string]bcConfig.ConfigT{}).Subscribe(ctx, topic)
+}
 
 func TestApp(t *testing.T) {
 	admin.Init()
@@ -140,7 +148,7 @@ func TestApp(t *testing.T) {
 					c.Set("Warehouse.runningMode", subTC.runningMode)
 					c.Set("Warehouse.webPort", webPort)
 
-					a := New(mockApp, c, logger.NOP, stats.NOP, &bcConfig.NOOP{}, filemanager.New)
+					a := New(mockApp, c, logger.NOP, stats.NOP, &emptyBackendConfig{}, filemanager.New)
 					err = a.Setup(ctx)
 					require.NoError(t, err)
 
@@ -418,7 +426,7 @@ func TestApp(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 
-			a := New(mockApp, c, logger.NOP, stats.NOP, &bcConfig.NOOP{}, filemanager.New)
+			a := New(mockApp, c, logger.NOP, stats.NOP, &emptyBackendConfig{}, filemanager.New)
 			err = a.Setup(ctx)
 			require.NoError(t, err)
 

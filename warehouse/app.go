@@ -200,7 +200,6 @@ func (a *App) Setup(ctx context.Context) error {
 		a.conf,
 		a.logger,
 		a.statsFactory,
-		a.bcConfig,
 		a.db,
 		a.notifier,
 		a.tenantManager,
