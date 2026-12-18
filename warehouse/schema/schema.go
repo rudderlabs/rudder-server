@@ -36,6 +36,7 @@ var deprecatedColumnsRegex = regexp.MustCompile(
 type schemaRepo interface {
 	GetForNamespace(ctx context.Context, destID, namespace string) (model.WHSchema, error)
 	Insert(ctx context.Context, whSchema *model.WHSchema) error
+	InsertTable(ctx context.Context, whSchema *model.WHSchema, tableName string, tableSchema model.TableSchema) error
 }
 
 type stagingFileRepo interface {
@@ -189,11 +190,32 @@ func (sh *schema) UpdateTableSchema(ctx context.Context, tableName string, table
 	sh.cachedSchemaMu.Lock()
 	defer sh.cachedSchemaMu.Unlock()
 	sh.cachedSchema[tableName] = tableSchema
-	err := sh.saveSchema(ctx, sh.cachedSchema, sh.cachedSchemaExpiresAt)
+
+	updatedSchemaInBytes, err := jsonrs.Marshal(sh.cachedSchema)
 	if err != nil {
-		return fmt.Errorf("saving schema: %w", err)
+		return fmt.Errorf("marshaling schema: %w", err)
 	}
+	sh.stats.schemaSize.Observe(float64(len(updatedSchemaInBytes)))
+
+	// Save only this table: the repo merges it into the stored schema, so tables and
+	// columns other uploads of this destination added meanwhile are kept.
+	err = sh.schemaRepo.InsertTable(ctx, sh.whSchema(sh.cachedSchema, sh.cachedSchemaExpiresAt), tableName, tableSchema)
+	if err != nil {
+		return fmt.Errorf("saving table schema: %w", err)
+	}
+	sh.log.Infon("Saved table schema", obskit.DestinationID(sh.warehouse.Destination.ID), obskit.Namespace(sh.warehouse.Namespace), logger.NewStringField(logfield.TableName, tableName))
 	return nil
+}
+
+func (sh *schema) whSchema(s model.Schema, expiresAt time.Time) *model.WHSchema {
+	return &model.WHSchema{
+		SourceID:        sh.warehouse.Source.ID,
+		Namespace:       sh.warehouse.Namespace,
+		DestinationID:   sh.warehouse.Destination.ID,
+		DestinationType: sh.warehouse.Type,
+		Schema:          s,
+		ExpiresAt:       expiresAt,
+	}
 }
 
 func (sh *schema) GetColumnsCount(ctx context.Context, tableName string) (int, error) {
@@ -272,16 +294,7 @@ func (sh *schema) saveSchema(ctx context.Context, updatedSchema model.Schema, ex
 	}
 	sh.stats.schemaSize.Observe(float64(len(updatedSchemaInBytes)))
 
-	err = sh.schemaRepo.Insert(ctx,
-		&model.WHSchema{
-			SourceID:        sh.warehouse.Source.ID,
-			Namespace:       sh.warehouse.Namespace,
-			DestinationID:   sh.warehouse.Destination.ID,
-			DestinationType: sh.warehouse.Type,
-			Schema:          updatedSchema,
-			ExpiresAt:       expiresAt,
-		},
-	)
+	err = sh.schemaRepo.Insert(ctx, sh.whSchema(updatedSchema, expiresAt))
 	if err != nil {
 		return fmt.Errorf("inserting schema: %w", err)
 	}

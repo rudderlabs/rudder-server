@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -67,7 +68,9 @@ func NewWHSchemas(db *sqlmiddleware.DB, conf *config.Config, log logger.Logger, 
 	return r
 }
 
-// Insert inserts a schema row in wh_schemas with the given schema.
+// Insert saves the given schema as the whole schema of its destination + namespace,
+// replacing what is stored. Use it when the schema is authoritative, e.g. after fetching
+// it from the warehouse. To save changes to one table, use InsertTable instead.
 // If Warehouse.enableTableLevelSchema is true in config, it also inserts/updates table-level schemas for each table in the schema.
 func (sh *WHSchema) Insert(ctx context.Context, whSchema *model.WHSchema) error {
 	defer sh.TimerStat("insert", stats.Tags{
@@ -82,80 +85,22 @@ func (sh *WHSchema) Insert(ctx context.Context, whSchema *model.WHSchema) error 
 		return fmt.Errorf("marshaling schema: %w", err)
 	}
 
-	log := sh.log.Withn(
-		obskit.SourceID(whSchema.SourceID),
-		obskit.Namespace(whSchema.Namespace),
-		obskit.DestinationID(whSchema.DestinationID),
-		obskit.DestinationType(whSchema.DestinationType),
-	)
-
-	err = sh.WithTx(ctx, func(tx *sqlmiddleware.Tx) error {
-		// update all schemas with the same destination_id and namespace but different source_id
-		// this is to ensure all the connections for a destination have the same schema copy
-		_, err = tx.ExecContext(ctx, `
-			UPDATE `+whSchemaTableName+`
-			SET
-				schema = $1,
-				updated_at = $2,
-				expires_at = $3
-			WHERE
-				destination_id = $4 AND
-				namespace = $5 AND
-				source_id != $6 AND
-				table_name = '';
-		`,
-			schemaPayload,
-			now.UTC(),
-			whSchema.ExpiresAt,
-			whSchema.DestinationID,
-			whSchema.Namespace,
-			whSchema.SourceID,
-		)
-		if err != nil {
-			log.Errorn("Failed to update related schemas",
-				logger.NewIntField("tables", int64(len(whSchema.Schema))),
-				obskit.Error(err),
-			)
-			return fmt.Errorf("updating related schemas: %w", err)
+	return sh.WithTx(ctx, func(tx *sqlmiddleware.Tx) error {
+		if err := lockNamespace(ctx, tx, whSchema.DestinationID, whSchema.Namespace); err != nil {
+			return err
 		}
-
-		// Then, insert/update the new schema using the unique constraint
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO `+whSchemaTableName+` (
-			  source_id, namespace, destination_id,
-			  destination_type, schema, created_at,
-			  updated_at, expires_at
-			)
-			VALUES
-			  ($1, $2, $3, $4, $5, $6, $7, $8)
-			ON CONFLICT (
-				source_id, destination_id, namespace, table_name
-			) DO
-			UPDATE
-			SET
-			  schema = $5,
-			  updated_at = $7,
-			  expires_at = $8;
-		`,
-			whSchema.SourceID,
-			whSchema.Namespace,
-			whSchema.DestinationID,
-			whSchema.DestinationType,
-			schemaPayload,
-			now.UTC(),
-			now.UTC(),
-			whSchema.ExpiresAt,
-		)
-		if err != nil {
-			return fmt.Errorf("inserting schema: %w", err)
+		if err := sh.upsertParentsWithTx(ctx, tx, whSchema, schemaPayload, now); err != nil {
+			return err
 		}
 
 		// If table-level schema is enabled, insert/update for each table
-		if sh.config.enableTableLevelSchema.Load() {
-			if len(whSchema.Schema) > 0 {
-				// Delete orphaned table-level schemas for the current source_id + destination_id + namespace
-				// This ensures consistency between raw schema and table-level schemas
-				_, err = tx.ExecContext(ctx, `
+		if !sh.config.enableTableLevelSchema.Load() {
+			return nil
+		}
+		if len(whSchema.Schema) > 0 {
+			// Delete orphaned table-level schemas for the current source_id + destination_id + namespace
+			// This ensures consistency between raw schema and table-level schemas
+			_, err := tx.ExecContext(ctx, `
 				DELETE FROM `+whSchemaTableName+`
 				WHERE destination_id = $1
 				  AND namespace = $2
@@ -164,88 +109,223 @@ func (sh *WHSchema) Insert(ctx context.Context, whSchema *model.WHSchema) error 
 					SELECT unnest($3::text[])
 				  );
 			`,
-					whSchema.DestinationID,
-					whSchema.Namespace,
-					pq.Array(lo.Keys(whSchema.Schema)),
-				)
-				if err != nil {
-					return fmt.Errorf("deleting orphaned table-level schemas: %w", err)
-				}
-			}
-
-			for tableName, tableSchema := range whSchema.Schema {
-				tableSchemaPayload, err := jsonrs.Marshal(tableSchema)
-				if err != nil {
-					return fmt.Errorf("marshaling table schema for table %s: %w", tableName, err)
-				}
-
-				_, err = tx.ExecContext(ctx, `
-					UPDATE `+whSchemaTableName+`
-					SET
-						schema = $1,
-						updated_at = $2,
-						expires_at = $3
-					WHERE
-						destination_id = $4 AND
-						namespace = $5 AND
-						source_id != $6 AND
-						table_name = $7;
-	`,
-					tableSchemaPayload,
-					now.UTC(),
-					whSchema.ExpiresAt,
-					whSchema.DestinationID,
-					whSchema.Namespace,
-					whSchema.SourceID,
-					tableName,
-				)
-				if err != nil {
-					log.Errorn("Failed to update table-level related schemas",
-						logger.NewStringField("tableName", tableName),
-						logger.NewIntField("tables", int64(len(whSchema.Schema))),
-						logger.NewIntField("columns", int64(len(tableSchema))),
-						obskit.Error(err),
-					)
-					return fmt.Errorf("updating other table-level schemas for table %s: %w", tableName, err)
-				}
-
-				_, err = tx.ExecContext(ctx, `
-					INSERT INTO `+whSchemaTableName+` (
-					  source_id, namespace, destination_id,
-					  destination_type, schema, created_at,
-					  updated_at, expires_at, table_name
-					)
-					VALUES
-					  ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-					ON CONFLICT (
-						source_id, destination_id, namespace, table_name
-					) DO
-					UPDATE
-					SET
-					  schema = $5,
-					  updated_at = $7,
-					  expires_at = $8;
-	`,
-					whSchema.SourceID,
-					whSchema.Namespace,
-					whSchema.DestinationID,
-					whSchema.DestinationType,
-					tableSchemaPayload,
-					now.UTC(),
-					now.UTC(),
-					whSchema.ExpiresAt,
-					tableName,
-				)
-				if err != nil {
-					return fmt.Errorf("inserting table-level schema: %w", err)
-				}
+				whSchema.DestinationID,
+				whSchema.Namespace,
+				pq.Array(lo.Keys(whSchema.Schema)),
+			)
+			if err != nil {
+				return fmt.Errorf("deleting orphaned table-level schemas: %w", err)
 			}
 		}
-
+		for tableName, tableSchema := range whSchema.Schema {
+			if err := sh.upsertTableWithTx(ctx, tx, whSchema, tableName, tableSchema, now); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
+}
 
-	return err
+// InsertTable saves the schema of one table for the destination + namespace of whSchema.
+//
+// The table is merged into the schema stored for the destination + namespace, under the
+// same lock Insert and GetForNamespace take, instead of replacing the stored schema with the
+// caller's copy. So a concurrent upload of another source can't drop a table or a column this
+// upload doesn't know about. Columns already stored for the table are kept, and tableSchema
+// wins on conflicts. whSchema.Schema is only used as the base when nothing is stored yet.
+func (sh *WHSchema) InsertTable(ctx context.Context, whSchema *model.WHSchema, tableName string, tableSchema model.TableSchema) error {
+	defer sh.TimerStat("insert_table", stats.Tags{
+		"destId":   whSchema.DestinationID,
+		"destType": whSchema.DestinationType,
+	})()
+
+	now := sh.now()
+
+	return sh.WithTx(ctx, func(tx *sqlmiddleware.Tx) error {
+		if err := lockNamespace(ctx, tx, whSchema.DestinationID, whSchema.Namespace); err != nil {
+			return err
+		}
+		stored, err := getForNamespace(ctx, tx, whSchema.DestinationID, whSchema.Namespace)
+		if err != nil {
+			return fmt.Errorf("getting stored schema: %w", err)
+		}
+		base := stored.Schema
+		if base == nil {
+			base = whSchema.Schema
+		}
+		merged := make(model.Schema, len(base)+1)
+		maps.Copy(merged, base)
+		mergedTable := make(model.TableSchema, len(merged[tableName])+len(tableSchema))
+		maps.Copy(mergedTable, merged[tableName])
+		maps.Copy(mergedTable, tableSchema)
+		merged[tableName] = mergedTable
+
+		schemaPayload, err := jsonrs.Marshal(merged)
+		if err != nil {
+			return fmt.Errorf("marshaling schema: %w", err)
+		}
+		if err := sh.upsertParentsWithTx(ctx, tx, whSchema, schemaPayload, now); err != nil {
+			return err
+		}
+		if !sh.config.enableTableLevelSchema.Load() {
+			return nil
+		}
+		return sh.upsertTableWithTx(ctx, tx, whSchema, tableName, mergedTable, now)
+	})
+}
+
+// lockNamespace serializes schema reads and writes for a destination + namespace until the
+// transaction ends. Sources sharing a destination upload in parallel and each save rewrites
+// every source's rows. Without the lock, a save can interleave with another save, or with the
+// table-level backfill in GetForNamespace, and leave the parent and table-level rows disagreeing.
+func lockNamespace(ctx context.Context, tx *sqlmiddleware.Tx, destID, namespace string) error {
+	_, err := tx.ExecContext(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0));`,
+		whSchemaTableName+":"+destID+":"+namespace,
+	)
+	if err != nil {
+		return fmt.Errorf("locking schema for destination %s namespace %s: %w", destID, namespace, err)
+	}
+	return nil
+}
+
+// upsertParentsWithTx writes schemaPayload as the parent (table_name = ”) schema of every
+// source with the same destination_id and namespace, so all of them share one schema copy.
+func (sh *WHSchema) upsertParentsWithTx(ctx context.Context, tx *sqlmiddleware.Tx, whSchema *model.WHSchema, schemaPayload []byte, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE `+whSchemaTableName+`
+		SET
+			schema = $1,
+			updated_at = $2,
+			expires_at = $3
+		WHERE
+			destination_id = $4 AND
+			namespace = $5 AND
+			source_id != $6 AND
+			table_name = '';
+	`,
+		schemaPayload,
+		now.UTC(),
+		whSchema.ExpiresAt,
+		whSchema.DestinationID,
+		whSchema.Namespace,
+		whSchema.SourceID,
+	)
+	if err != nil {
+		sh.log.Errorn("Failed to update related schemas",
+			obskit.SourceID(whSchema.SourceID),
+			obskit.Namespace(whSchema.Namespace),
+			obskit.DestinationID(whSchema.DestinationID),
+			obskit.DestinationType(whSchema.DestinationType),
+			obskit.Error(err),
+		)
+		return fmt.Errorf("updating related schemas: %w", err)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO `+whSchemaTableName+` (
+		  source_id, namespace, destination_id,
+		  destination_type, schema, created_at,
+		  updated_at, expires_at
+		)
+		VALUES
+		  ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (
+			source_id, destination_id, namespace, table_name
+		) DO
+		UPDATE
+		SET
+		  schema = $5,
+		  updated_at = $7,
+		  expires_at = $8;
+	`,
+		whSchema.SourceID,
+		whSchema.Namespace,
+		whSchema.DestinationID,
+		whSchema.DestinationType,
+		schemaPayload,
+		now.UTC(),
+		now.UTC(),
+		whSchema.ExpiresAt,
+	)
+	if err != nil {
+		return fmt.Errorf("inserting schema: %w", err)
+	}
+	return nil
+}
+
+// upsertTableWithTx writes tableSchema as the table-level schema of tableName for every
+// source with the same destination_id and namespace.
+func (sh *WHSchema) upsertTableWithTx(ctx context.Context, tx *sqlmiddleware.Tx, whSchema *model.WHSchema, tableName string, tableSchema model.TableSchema, now time.Time) error {
+	tableSchemaPayload, err := jsonrs.Marshal(tableSchema)
+	if err != nil {
+		return fmt.Errorf("marshaling table schema for table %s: %w", tableName, err)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE `+whSchemaTableName+`
+		SET
+			schema = $1,
+			updated_at = $2,
+			expires_at = $3
+		WHERE
+			destination_id = $4 AND
+			namespace = $5 AND
+			source_id != $6 AND
+			table_name = $7;
+	`,
+		tableSchemaPayload,
+		now.UTC(),
+		whSchema.ExpiresAt,
+		whSchema.DestinationID,
+		whSchema.Namespace,
+		whSchema.SourceID,
+		tableName,
+	)
+	if err != nil {
+		sh.log.Errorn("Failed to update table-level related schemas",
+			obskit.SourceID(whSchema.SourceID),
+			obskit.Namespace(whSchema.Namespace),
+			obskit.DestinationID(whSchema.DestinationID),
+			obskit.DestinationType(whSchema.DestinationType),
+			logger.NewStringField("tableName", tableName),
+			logger.NewIntField("columns", int64(len(tableSchema))),
+			obskit.Error(err),
+		)
+		return fmt.Errorf("updating other table-level schemas for table %s: %w", tableName, err)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO `+whSchemaTableName+` (
+		  source_id, namespace, destination_id,
+		  destination_type, schema, created_at,
+		  updated_at, expires_at, table_name
+		)
+		VALUES
+		  ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		ON CONFLICT (
+			source_id, destination_id, namespace, table_name
+		) DO
+		UPDATE
+		SET
+		  schema = $5,
+		  updated_at = $7,
+		  expires_at = $8;
+	`,
+		whSchema.SourceID,
+		whSchema.Namespace,
+		whSchema.DestinationID,
+		whSchema.DestinationType,
+		tableSchemaPayload,
+		now.UTC(),
+		now.UTC(),
+		whSchema.ExpiresAt,
+		tableName,
+	)
+	if err != nil {
+		return fmt.Errorf("inserting table-level schema: %w", err)
+	}
+	return nil
 }
 
 // GetForNamespace fetches the schema for a namespace, supporting both legacy and table-level modes.
@@ -253,20 +333,29 @@ func (sh *WHSchema) GetForNamespace(ctx context.Context, destID, namespace strin
 	defer sh.TimerStat("get_for_namespace", stats.Tags{"destId": destID})()
 
 	if !sh.config.enableTableLevelSchema.Load() {
-		return sh.getForNamespace(ctx, destID, namespace)
+		return getForNamespace(ctx, sh.db, destID, namespace)
 	}
 
-	originalSchema, err := sh.getForNamespace(ctx, destID, namespace)
-	if err != nil {
-		return model.WHSchema{}, err
-	}
-	if len(originalSchema.Schema) == 0 {
-		return originalSchema, nil
-	}
+	var (
+		originalSchema    model.WHSchema
+		tableLevelSchemas model.Schema
+	)
+	// Read the parent, backfill and read the table-level rows under the namespace lock, so no
+	// save can commit in between, and no save misses the rows the backfill inserts.
+	err := sh.WithTx(ctx, func(tx *sqlmiddleware.Tx) error {
+		if err := lockNamespace(ctx, tx, destID, namespace); err != nil {
+			return err
+		}
+		var err error
+		originalSchema, err = getForNamespace(ctx, tx, destID, namespace)
+		if err != nil {
+			return err
+		}
+		if len(originalSchema.Schema) == 0 {
+			return nil
+		}
 
-	var tableLevelSchemas model.Schema
-	err = sh.WithTx(ctx, func(tx *sqlmiddleware.Tx) error {
-		err := sh.populateTableLevelSchemasWithTx(ctx, tx, destID, namespace)
+		err = sh.populateTableLevelSchemasWithTx(ctx, tx, destID, namespace)
 		if err != nil {
 			return fmt.Errorf("populating table-level schemas: %w", err)
 		}
@@ -279,6 +368,9 @@ func (sh *WHSchema) GetForNamespace(ctx context.Context, destID, namespace strin
 	})
 	if err != nil {
 		return model.WHSchema{}, err
+	}
+	if len(originalSchema.Schema) == 0 {
+		return originalSchema, nil
 	}
 	diff := cmp.Diff(originalSchema.Schema, tableLevelSchemas)
 	if len(diff) > 0 {
@@ -299,7 +391,12 @@ func (sh *WHSchema) GetForNamespace(ctx context.Context, destID, namespace strin
 	return originalSchema, nil
 }
 
-func (sh *WHSchema) getForNamespace(ctx context.Context, destID, namespace string) (model.WHSchema, error) {
+// querier is implemented by both *sqlmiddleware.DB and *sqlmiddleware.Tx.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sqlmiddleware.Rows, error)
+}
+
+func getForNamespace(ctx context.Context, q querier, destID, namespace string) (model.WHSchema, error) {
 	query := `SELECT ` + whSchemaTableColumns + ` FROM ` + whSchemaTableName + `
 	WHERE
 		destination_id = $1 AND
@@ -310,7 +407,7 @@ func (sh *WHSchema) getForNamespace(ctx context.Context, destID, namespace strin
     LIMIT 1;
 	`
 
-	rows, err := sh.db.QueryContext(
+	rows, err := q.QueryContext(
 		ctx,
 		query,
 		destID,
