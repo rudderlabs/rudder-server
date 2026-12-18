@@ -993,16 +993,12 @@ func (d *Deltalake) sortedColumnNames(tableSchemaInUpload model.TableSchema, sor
 
 // authQuery return authentication for AWS STS and SSE-C encryption
 // STS authentication is only supported with S3A client.
-// readLocation is an object the query reads: the credentials only read the folder that holds it.
+// readLocation is an object the query reads, see GetTemporaryS3Cred.
 func (d *Deltalake) authQuery(readLocation string) (string, error) {
 	if d.ObjectStorage != warehouseutils.S3 || !d.canUseAuth() {
 		return "", nil
 	}
-	scope, err := warehouseutils.NewS3ReadScope(readLocation)
-	if err != nil {
-		return "", fmt.Errorf("scoping temporary s3 credentials: %w", err)
-	}
-	tempAccessKeyId, tempSecretAccessKey, token, err := warehouseutils.GetTemporaryS3Cred(&d.Warehouse.Destination, scope)
+	tempAccessKeyId, tempSecretAccessKey, token, err := warehouseutils.GetTemporaryS3Cred(&d.Warehouse.Destination, readLocation)
 	if err != nil {
 		return "", fmt.Errorf("getting temporary s3 credentials: %w", err)
 	}

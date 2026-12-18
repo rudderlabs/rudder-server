@@ -3,7 +3,7 @@ package clickhouse
 import (
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,8 +26,6 @@ import (
 func TestCredentialsV2(t *testing.T) {
 	errMinting := errors.New("sts unreachable")
 	const loadFile = "https://rudder-warehouse-storage.s3.amazonaws.com/ns/rudder-warehouse-load-objects/tracks/src/gen-tracks/1.csv.gz"
-	wantScope, err := warehouseutils.NewS3ReadScope(loadFile)
-	require.NoError(t, err)
 
 	newCH := func(objectStorage string, destConfig map[string]any) *Clickhouse {
 		ch := New(config.New(), logger.NOP, stats.NOP)
@@ -35,9 +33,9 @@ func TestCredentialsV2(t *testing.T) {
 		ch.Warehouse = model.Warehouse{
 			Destination: backendconfig.DestinationT{Config: destConfig},
 		}
-		ch.TemporaryS3Cred = func(_ *backendconfig.DestinationT, scope warehouseutils.S3ReadScope) (string, string, string, error) {
-			if !reflect.DeepEqual(wantScope, scope) {
-				return "", "", "", fmt.Errorf("credentials minted for another scope: %+v", scope)
+		ch.TemporaryS3Cred = func(_ *backendconfig.DestinationT, readLocations ...string) (string, string, string, error) {
+			if !slices.Equal([]string{loadFile}, readLocations) {
+				return "", "", "", fmt.Errorf("credentials minted for other objects: %v", readLocations)
 			}
 			return "tempKey", "tempSecret", "tempToken", nil
 		}
@@ -92,7 +90,7 @@ func TestCredentialsV2(t *testing.T) {
 
 	t.Run("minting failure is reported", func(t *testing.T) {
 		ch := newCH(warehouseutils.S3, map[string]any{})
-		ch.TemporaryS3Cred = func(*backendconfig.DestinationT, warehouseutils.S3ReadScope) (string, string, string, error) {
+		ch.TemporaryS3Cred = func(*backendconfig.DestinationT, ...string) (string, string, string, error) {
 			return "", "", "", errMinting
 		}
 
@@ -102,7 +100,7 @@ func TestCredentialsV2(t *testing.T) {
 
 	t.Run("minted credentials that came back empty are named", func(t *testing.T) {
 		ch := newCH(warehouseutils.S3, map[string]any{})
-		ch.TemporaryS3Cred = func(*backendconfig.DestinationT, warehouseutils.S3ReadScope) (string, string, string, error) {
+		ch.TemporaryS3Cred = func(*backendconfig.DestinationT, ...string) (string, string, string, error) {
 			return "", "", "", nil
 		}
 

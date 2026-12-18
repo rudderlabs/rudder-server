@@ -246,8 +246,8 @@ func (ch *Clickhouse) loadByDownloadingLoadFiles(ctx context.Context, tableName 
 
 // credentials returns the literals the s3 table function authenticates with.
 // A session token comes back for aws, where they are always short-lived, and
-// never for minio. readLocation is an object the statement reads: aws
-// credentials only read the folder that holds it.
+// never for minio. readLocation is an object the statement reads, see
+// GetTemporaryS3Cred.
 func (ch *Clickhouse) credentials(readLocation string) (accessKeyID, secretAccessKey, sessionToken string, err error) {
 	switch ch.ObjectStorage {
 	case warehouseutils.S3:
@@ -258,11 +258,7 @@ func (ch *Clickhouse) credentials(readLocation string) (accessKeyID, secretAcces
 		// same thing redshift, snowflake and deltalake do for their own copy
 		// statements, and GetTemporaryS3Cred covers every shape including plain
 		// static keys.
-		scope, scopeErr := warehouseutils.NewS3ReadScope(readLocation)
-		if scopeErr != nil {
-			return "", "", "", fmt.Errorf("scoping temporary s3 credentials: %w", scopeErr)
-		}
-		accessKeyID, secretAccessKey, sessionToken, err = ch.TemporaryS3Cred(&ch.Warehouse.Destination, scope)
+		accessKeyID, secretAccessKey, sessionToken, err = ch.TemporaryS3Cred(&ch.Warehouse.Destination, readLocation)
 		if err != nil {
 			return "", "", "", fmt.Errorf("getting temporary s3 credentials: %w", err)
 		}
