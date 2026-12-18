@@ -138,7 +138,7 @@ func TestWarehouse(t *testing.T) {
 		t.Cleanup(ts.Close)
 
 		for _, c := range []*client.Warehouse{
-			client.NewWarehouse(ts.URL, stats.NOP, client.WithAuthToken("secret")),
+			client.NewWarehouse(ts.URL, stats.NOP, client.WithAuthToken("secret\n")),
 			client.NewWarehouse(ts.URL, stats.NOP),
 		} {
 			require.NoError(t, c.Process(context.Background(), client.StagingFile{}))
@@ -229,11 +229,4 @@ func TestWarehouse(t *testing.T) {
 			"statusCode":    "0",
 		}).LastValue())
 	})
-}
-
-func TestParseAuthTokens(t *testing.T) {
-	require.Empty(t, client.ParseAuthTokens(""))
-	require.Empty(t, client.ParseAuthTokens(" , ,\n"), "blanks must never become an accepted token")
-	require.Equal(t, []string{"a"}, client.ParseAuthTokens("a\n"))
-	require.Equal(t, []string{"new", "old"}, client.ParseAuthTokens("new, old,"))
 }

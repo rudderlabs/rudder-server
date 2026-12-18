@@ -23,7 +23,6 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/stats/memstats"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
-	"github.com/rudderlabs/rudder-server/warehouse/client"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/api"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/multitenant"
@@ -259,7 +258,7 @@ func TestAPI_Process(t *testing.T) {
 				Stats:       statsStore,
 				Multitenant: m,
 				Connections: connections,
-				AuthTokens:  client.ParseAuthTokens(tc.authToken),
+				AuthTokens:  api.ParseTokens(tc.authToken),
 				EnforceAuth: config.SingleValueLoader(tc.enforceAuth),
 				SchemaSnapshotHandler: &api.StagingFileSchemaSnapshotHandler{
 					Snapshots: &mockStagingFileSchemaSnapshotGetter{
@@ -305,6 +304,13 @@ func TestAPI_Process(t *testing.T) {
 	}
 }
 
+func TestParseTokens(t *testing.T) {
+	require.Empty(t, api.ParseTokens(""))
+	require.Empty(t, api.ParseTokens(" , ,\n"), "blanks must never become an accepted token")
+	require.Equal(t, []string{"a"}, api.ParseTokens("a\n"))
+	require.Equal(t, []string{"old", "new"}, api.ParseTokens("old, new,"))
+}
+
 func TestRequireToken(t *testing.T) {
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	serve := func(h http.Handler, authHeader string) int {
@@ -335,18 +341,17 @@ func TestRequireToken(t *testing.T) {
 	})
 
 	t.Run("rotation never rejects a client", func(t *testing.T) {
-		steps := []string{"old", "old,new", "new, old", "new"}
-		accepts := func(serverValue, clientValue string) bool {
-			h := api.RequireToken(client.ParseAuthTokens(serverValue), config.SingleValueLoader(true), logger.NOP)(ok)
-			return serve(h, "Bearer "+client.ParseAuthTokens(clientValue)[0]) == http.StatusOK
+		for _, step := range []struct{ accepted, sent string }{
+			{"old", "old"},
+			{"old, new", "old"},
+			{"old, new", "new"},
+			{"new", "new"},
+		} {
+			h := api.RequireToken(api.ParseTokens(step.accepted), config.SingleValueLoader(true), logger.NOP)(ok)
+			require.Equal(t, http.StatusOK, serve(h, "Bearer "+step.sent), step)
 		}
-		for i := 1; i < len(steps); i++ {
-			require.True(t, accepts(steps[i-1], steps[i-1]))
-			require.True(t, accepts(steps[i], steps[i]))
-			require.True(t, accepts(steps[i-1], steps[i]), "client restarted first: %s", steps[i])
-			require.True(t, accepts(steps[i], steps[i-1]), "server restarted first: %s", steps[i])
-		}
-		require.False(t, accepts("new", "old"), "the dropped token is rejected")
+		h := api.RequireToken(api.ParseTokens("new"), config.SingleValueLoader(true), logger.NOP)(ok)
+		require.Equal(t, http.StatusUnauthorized, serve(h, "Bearer old"), "the dropped token is rejected")
 	})
 
 	t.Run("the list itself is not a token", func(t *testing.T) {

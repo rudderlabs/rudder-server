@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"golang.org/x/sync/errgroup"
 
@@ -82,7 +81,7 @@ func (brt *Handle) Setup(
 	if brt.warehouseClient == nil {
 		brt.warehouseClient = client.NewWarehouse(misc.GetWarehouseURL(), stats.Default,
 			client.WithTimeout(config.GetDurationVar(30, time.Second, "WarehouseClient.timeout")),
-			client.WithAuthToken(lo.FirstOrEmpty(client.ParseAuthTokens(config.GetStringVar("", "RS_INTERNAL_API_TOKEN")))),
+			client.WithAuthToken(config.GetStringVar("", "RS_INTERNAL_API_TOKEN")),
 		)
 	}
 	brt.debugger = debugger

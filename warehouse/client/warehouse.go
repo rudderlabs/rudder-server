@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/samber/lo"
-
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 
@@ -86,19 +84,10 @@ func WithTimeout(timeout time.Duration) WarehouseOpts {
 	}
 }
 
-// ParseAuthTokens splits a comma-separated list of tokens, dropping whitespace and blanks.
-// Clients send the first one and servers accept all, so a token can be rotated without rejections.
-func ParseAuthTokens(value string) []string {
-	return lo.FilterMap(strings.Split(value, ","), func(token string, _ int) (string, bool) {
-		token = strings.TrimSpace(token)
-		return token, token != ""
-	})
-}
-
 // WithAuthToken sends token as a bearer token on every request.
 func WithAuthToken(token string) WarehouseOpts {
 	return func(warehouse *Warehouse) {
-		warehouse.authToken = token
+		warehouse.authToken = strings.TrimSpace(token) // a trailing newline would make the header invalid
 	}
 }
 

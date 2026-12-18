@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -155,6 +156,15 @@ func (api *WarehouseAPI) Handler() http.Handler {
 	return srvMux
 }
 
+// ParseTokens splits a comma-separated list of accepted tokens, dropping whitespace and blanks.
+// Accepting the old and the new token while clients switch over lets a token be rotated without rejections.
+func ParseTokens(value string) []string {
+	return lo.FilterMap(strings.Split(value, ","), func(token string, _ int) (string, bool) {
+		token = strings.TrimSpace(token)
+		return token, token != ""
+	})
+}
+
 // RequireToken returns middleware for internal warehouse routes that checks for "Authorization: Bearer <token>",
 // where the token is any of the given ones. Mismatches are rejected only while enforce is on, so callers can be
 // rolled out before enforcement. Enforcing without tokens rejects every request rather than leaving the route open.
@@ -166,7 +176,7 @@ func RequireToken(tokens []string, enforce config.ValueLoader[bool], log logger.
 			if enforce.Load() && !matchesAny([]byte(r.Header.Get("Authorization")), accepted) {
 				if len(accepted) == 0 {
 					missingTokenLog.Do(func() {
-						log.Errorn("rejecting requests: Warehouse.apiTokenEnforce is on but RS_INTERNAL_API_TOKEN is not set")
+						log.Errorn("rejecting requests: Warehouse.apiTokenEnforce is on but RS_INTERNAL_API_TOKENS is not set")
 					})
 				}
 				http.Error(w, ierrors.ErrUnauthorized.Error(), http.StatusUnauthorized)
