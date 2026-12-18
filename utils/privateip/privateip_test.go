@@ -225,3 +225,39 @@ func TestNewFileManagerDialer(t *testing.T) {
 		require.Nil(t, privateip.NewFileManagerDialer(conf, "MINIO"))
 	})
 }
+
+func TestNewWarehouseDialer(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		settings        map[string]any
+		postgres, mssql bool
+	}{
+		{"default", nil, false, false},
+		{"router settings have no effect", map[string]any{"Router.blockPrivateIPs": true, "Router.postgres.blockPrivateIPs": true}, false, false},
+		{"all types", map[string]any{"Warehouse.blockPrivateIPs": true}, true, true},
+		{"one type", map[string]any{"Warehouse.postgres.blockPrivateIPs": true}, true, false},
+		{"all except one type", map[string]any{"Warehouse.blockPrivateIPs": true, "Warehouse.postgres.blockPrivateIPs": false}, false, true},
+		{"invalid ranges", map[string]any{"Warehouse.blockPrivateIPs": true, "privateIPRanges": "not-a-cidr"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := config.New()
+			for key, value := range tc.settings {
+				conf.Set(key, value)
+			}
+			require.Equal(t, tc.postgres, privateip.NewWarehouseDialer(conf, "postgres") != nil)
+			require.Equal(t, tc.mssql, privateip.NewWarehouseDialer(conf, "mssql") != nil)
+		})
+	}
+
+	t.Run("destination type ranges", func(t *testing.T) {
+		conf := config.New()
+		conf.Set("Warehouse.blockPrivateIPs", true)
+		conf.Set("privateIPRanges", "10.0.0.0/8")
+		conf.Set("Warehouse.postgres.privateIPRanges", "192.168.0.0/16")
+		pg := privateip.NewWarehouseDialer(conf, "postgres")
+		require.ErrorIs(t, pg.Control("tcp", "192.168.1.1:80", nil), privateip.ErrDenied)
+		require.NoError(t, pg.Control("tcp", "10.0.0.1:80", nil))
+		ms := privateip.NewWarehouseDialer(conf, "mssql")
+		require.ErrorIs(t, ms.Control("tcp", "10.0.0.1:80", nil), privateip.ErrDenied)
+	})
+}

@@ -28,6 +28,7 @@ import (
 
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/warehouse/client"
+	"github.com/rudderlabs/rudder-server/warehouse/integrations/egress"
 	sqlmw "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/types"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
@@ -165,7 +166,7 @@ func (as *AzureSynapse) connect() (*sqlmw.DB, error) {
 		RawQuery: query.Encode(),
 	}
 
-	db, err := sql.Open("sqlserver", connUrl.String())
+	db, err := egress.NewDialer(as.conf, as.stats, as.logger, &as.warehouse).OpenSQLServer(connUrl.String())
 	if err != nil {
 		return nil, fmt.Errorf("opening connection: %w", err)
 	}

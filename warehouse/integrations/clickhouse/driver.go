@@ -10,6 +10,7 @@ import (
 
 	clickhouse "github.com/ClickHouse/clickhouse-go/v2"
 
+	"github.com/rudderlabs/rudder-server/warehouse/integrations/egress"
 	sqlmw "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/logfield"
@@ -61,6 +62,10 @@ func (ch *Clickhouse) connect(includeDatabase bool) (*sqlmw.DB, error) {
 	}
 	if ch.config.compress {
 		opts.Compression = &clickhouse.Compression{Method: clickhouse.CompressionLZ4}
+	}
+
+	if dialer := egress.NewDialer(ch.conf, ch.stats, ch.logger, &ch.Warehouse); dialer != nil {
+		opts.DialContext = dialer.ClickHouseDialContext(opts.DialTimeout, opts.TLS)
 	}
 
 	db := clickhouse.OpenDB(opts)
