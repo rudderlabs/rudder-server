@@ -10,5 +10,4 @@ var (
 	ErrWorkspaceFromSourceNotFound = errors.New("workspace from source not found")
 	ErrMarshallResponse            = errors.New("can't marshall response")
 	ErrUnauthorized                = errors.New("unauthorized")
-	ErrConfigNotReady              = errors.New("backend config not ready")
 )

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -86,7 +87,7 @@ func WithTimeout(timeout time.Duration) WarehouseOpts {
 // WithAuthToken sends token as a bearer token on every request.
 func WithAuthToken(token string) WarehouseOpts {
 	return func(warehouse *Warehouse) {
-		warehouse.authToken = token
+		warehouse.authToken = strings.TrimSpace(token) // a trailing newline would make the header invalid
 	}
 }
 

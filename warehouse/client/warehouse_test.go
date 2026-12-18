@@ -138,7 +138,7 @@ func TestWarehouse(t *testing.T) {
 		t.Cleanup(ts.Close)
 
 		for _, c := range []*client.Warehouse{
-			client.NewWarehouse(ts.URL, stats.NOP, client.WithAuthToken("secret")),
+			client.NewWarehouse(ts.URL, stats.NOP, client.WithAuthToken("secret\n")),
 			client.NewWarehouse(ts.URL, stats.NOP),
 		} {
 			require.NoError(t, c.Process(context.Background(), client.StagingFile{}))

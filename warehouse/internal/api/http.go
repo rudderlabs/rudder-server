@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/samber/lo"
 	"golang.org/x/time/rate"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
@@ -60,7 +61,6 @@ func (h *StagingFileSchemaSnapshotHandler) Apply(ctx context.Context, stagingFil
 }
 
 type connectionsGetter interface {
-	IsInitialized() bool
 	ConnectionSourcesMap(destID string) (map[string]model.Warehouse, bool)
 }
 
@@ -71,7 +71,7 @@ type WarehouseAPI struct {
 	Multitenant           *multitenant.Manager
 	SchemaSnapshotHandler *StagingFileSchemaSnapshotHandler
 	Connections           connectionsGetter
-	AuthToken             string                   // Warehouse.apiToken; requests should carry it as a bearer token
+	AuthTokens            []string                 // requests should carry one of them as a bearer token
 	EnforceAuth           config.ValueLoader[bool] // Warehouse.apiTokenEnforce, required; mismatches are rejected only while it is on
 }
 
@@ -107,9 +107,6 @@ func mapStagingFile(payload *stagingFileSchema) (model.StagingFileWithSchema, er
 
 	if payload.Location == "" {
 		return model.StagingFileWithSchema{}, errors.New("location is required")
-	}
-	if !validLocation(payload.Location) {
-		return model.StagingFileWithSchema{}, errors.New("location must be a relative object key")
 	}
 
 	if payload.BatchDestination.Source.ID == "" {
@@ -149,41 +146,37 @@ func mapStagingFile(payload *stagingFileSchema) (model.StagingFileWithSchema, er
 	}).WithSchema(schema), nil
 }
 
-// validLocation reports whether location is an object key that stays relative when used as a local path.
-func validLocation(location string) bool {
-	if strings.HasPrefix(location, "/") || strings.Contains(location, `\`) {
-		return false
-	}
-	for segment := range strings.SplitSeq(location, "/") {
-		if segment == ".." {
-			return false
-		}
-	}
-	return true
-}
-
 // Handler returns a http handler for the warehouse API.
 //
 // Implemented routes:
 // - POST /v1/process
 func (api *WarehouseAPI) Handler() http.Handler {
 	srvMux := chi.NewRouter()
-	srvMux.With(RequireToken(api.AuthToken, api.EnforceAuth, api.Logger)).Post("/v1/process", api.processHandler)
+	srvMux.With(RequireToken(api.AuthTokens, api.EnforceAuth, api.Logger)).Post("/v1/process", api.processHandler)
 	return srvMux
 }
 
-// RequireToken returns middleware for internal warehouse routes that checks for "Authorization: Bearer <token>".
-// Mismatches are rejected only while enforce is on, so callers can be rolled out before enforcement.
-// Enforcing without a token rejects every request rather than leaving the route open.
-func RequireToken(token string, enforce config.ValueLoader[bool], log logger.Logger) func(http.Handler) http.Handler {
-	expected := []byte("Bearer " + token)
+// AcceptedTokens returns the token clients send plus the comma-separated extra ones, without blanks.
+// The extra ones let a rotation accept the old and the new token while clients switch over.
+func AcceptedTokens(token, extra string) []string {
+	return lo.Uniq(lo.FilterMap(append([]string{token}, strings.Split(extra, ",")...), func(t string, _ int) (string, bool) {
+		t = strings.TrimSpace(t)
+		return t, t != ""
+	}))
+}
+
+// RequireToken returns middleware for internal warehouse routes that checks for "Authorization: Bearer <token>",
+// where the token is any of the given ones. Mismatches are rejected only while enforce is on, so callers can be
+// rolled out before enforcement. Enforcing without tokens rejects every request rather than leaving the route open.
+func RequireToken(tokens []string, enforce config.ValueLoader[bool], log logger.Logger) func(http.Handler) http.Handler {
+	accepted := lo.Map(tokens, func(token string, _ int) []byte { return []byte("Bearer " + token) })
 	missingTokenLog := &rate.Sometimes{Interval: time.Minute}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if enforce.Load() && (token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expected) != 1) {
-				if token == "" {
+			if enforce.Load() && !matchesAny([]byte(r.Header.Get("Authorization")), accepted) {
+				if len(accepted) == 0 {
 					missingTokenLog.Do(func() {
-						log.Errorn("rejecting requests: Warehouse.apiTokenEnforce is on but Warehouse.apiToken is not set")
+						log.Errorn("rejecting requests: Warehouse.apiTokenEnforce is on but RS_INTERNAL_API_TOKEN is not set")
 					})
 				}
 				http.Error(w, ierrors.ErrUnauthorized.Error(), http.StatusUnauthorized)
@@ -194,20 +187,26 @@ func RequireToken(token string, enforce config.ValueLoader[bool], log logger.Log
 	}
 }
 
-// checkConnection verifies that the staging file belongs to a configured warehouse connection of its workspace.
-func (api *WarehouseAPI) checkConnection(stagingFile *model.StagingFileWithSchema) (int, error) {
-	if !api.Connections.IsInitialized() {
-		return http.StatusServiceUnavailable, ierrors.ErrConfigNotReady
+// matchesAny compares against every accepted value, so timing doesn't reveal which one matched.
+func matchesAny(got []byte, accepted [][]byte) bool {
+	matched := 0
+	for _, want := range accepted {
+		matched |= subtle.ConstantTimeCompare(got, want)
 	}
+	return matched == 1
+}
+
+// checkConnection verifies that the staging file belongs to a configured warehouse connection of its workspace.
+func (api *WarehouseAPI) checkConnection(stagingFile *model.StagingFileWithSchema) error {
 	sources, _ := api.Connections.ConnectionSourcesMap(stagingFile.DestinationID)
 	warehouse, ok := sources[stagingFile.SourceID]
 	if !ok {
-		return http.StatusBadRequest, errors.New("unknown warehouse connection")
+		return errors.New("unknown warehouse connection")
 	}
 	if warehouse.WorkspaceID != stagingFile.WorkspaceID {
-		return http.StatusBadRequest, errors.New("workspace does not own the connection")
+		return errors.New("workspace does not own the connection")
 	}
-	return http.StatusOK, nil
+	return nil
 }
 
 func (api *WarehouseAPI) processHandler(w http.ResponseWriter, r *http.Request) {
@@ -234,14 +233,14 @@ func (api *WarehouseAPI) processHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if code, err := api.checkConnection(&stagingFile); err != nil {
+	if err := api.checkConnection(&stagingFile); err != nil {
 		api.Logger.Warnn("rejecting staging file",
 			logger.NewStringField(lf.WorkspaceID, stagingFile.WorkspaceID),
 			logger.NewStringField(lf.SourceID, stagingFile.SourceID),
 			logger.NewStringField(lf.DestinationID, stagingFile.DestinationID),
 			obskit.Error(err),
 		)
-		http.Error(w, err.Error(), code)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 

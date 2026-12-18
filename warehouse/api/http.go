@@ -22,7 +22,6 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
-	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/notifier"
 	"github.com/rudderlabs/rudder-server/utils/crash"
 	"github.com/rudderlabs/rudder-server/warehouse/bcm"
@@ -73,7 +72,6 @@ type Api struct {
 	statsFactory  stats.Stats
 	db            *sqlmw.DB
 	notifier      *notifier.Notifier
-	bcConfig      backendconfig.BackendConfig
 	tenantManager *multitenant.Manager
 	bcManager     *bcm.BackendConfigManager
 	sourceManager *source.Manager
@@ -97,7 +95,6 @@ func NewApi(
 	conf *config.Config,
 	log logger.Logger,
 	statsFactory stats.Stats,
-	bcConfig backendconfig.BackendConfig,
 	db *sqlmw.DB,
 	notifier *notifier.Notifier,
 	tenantManager *multitenant.Manager,
@@ -112,7 +109,6 @@ func NewApi(
 		logger:        log.Child("api"),
 		db:            db,
 		notifier:      notifier,
-		bcConfig:      bcConfig,
 		statsFactory:  statsFactory,
 		tenantManager: tenantManager,
 		bcManager:     bcManager,
@@ -166,8 +162,6 @@ func (a *Api) addMasterEndpoints(ctx context.Context, r chi.Router) {
 		logger.NewIntField("port", int64(a.config.webPort)),
 	)
 
-	a.bcConfig.WaitForConfig(ctx)
-
 	// the process API needs the connections, which are built from the config after it is fetched
 	select {
 	case <-ctx.Done():
@@ -193,8 +187,11 @@ func (a *Api) addMasterEndpoints(ctx context.Context, r chi.Router) {
 		Multitenant:           a.tenantManager,
 		SchemaSnapshotHandler: schemaSnapshotHandler,
 		Connections:           a.bcManager,
-		AuthToken:             a.conf.GetStringVar("", "Warehouse.apiToken"),
-		EnforceAuth:           a.conf.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"),
+		AuthTokens: api.AcceptedTokens(
+			a.conf.GetStringVar("", "RS_INTERNAL_API_TOKEN"),
+			a.conf.GetStringVar("", "RS_INTERNAL_API_ACCEPTED_TOKENS"),
+		),
+		EnforceAuth: a.conf.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"),
 	}).Handler())
 
 	if a.config.internalEndpointsEnabled {

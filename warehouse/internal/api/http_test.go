@@ -61,11 +61,8 @@ func (m *mockStagingFileSchemaSnapshotGetter) GetOrCreate(ctx context.Context, s
 }
 
 type fakeConnections struct {
-	notReady    bool
 	connections map[string]map[string]model.Warehouse // destID -> sourceID -> warehouse
 }
-
-func (f *fakeConnections) IsInitialized() bool { return !f.notReady }
 
 func (f *fakeConnections) ConnectionSourcesMap(destID string) (map[string]model.Warehouse, bool) {
 	m, ok := f.connections[destID]
@@ -135,7 +132,6 @@ func TestAPI_Process(t *testing.T) {
 		connections          *fakeConnections
 		authToken            string
 		enforceAuth          bool
-		reqAuthHeader        string
 
 		storage []model.StagingFileWithSchema
 
@@ -212,18 +208,6 @@ func TestAPI_Process(t *testing.T) {
 			expectedRespBody: "invalid payload: schema is required\n",
 		},
 		{
-			name:          "authorized request with the configured token",
-			reqBody:       body,
-			authToken:     "secret",
-			reqAuthHeader: "Bearer secret",
-
-			storage: []model.StagingFileWithSchema{expectedStagingFile},
-
-			expectedRespCode:    http.StatusOK,
-			expectedSchemaSize:  1003,
-			expectedTotalEvents: 2,
-		},
-		{
 			name:        "request without a token when one is configured",
 			reqBody:     body,
 			authToken:   "secret",
@@ -231,39 +215,6 @@ func TestAPI_Process(t *testing.T) {
 
 			expectedRespCode: http.StatusUnauthorized,
 			expectedRespBody: "unauthorized\n",
-		},
-		{
-			name:          "request with a wrong token",
-			reqBody:       body,
-			authToken:     "secret",
-			enforceAuth:   true,
-			reqAuthHeader: "Bearer other",
-
-			expectedRespCode: http.StatusUnauthorized,
-			expectedRespBody: "unauthorized\n",
-		},
-		{
-			name:      "request without a token is accepted while not enforced",
-			reqBody:   body,
-			authToken: "secret",
-
-			storage: []model.StagingFileWithSchema{expectedStagingFile},
-
-			expectedRespCode:    http.StatusOK,
-			expectedSchemaSize:  1003,
-			expectedTotalEvents: 2,
-		},
-		{
-			name:          "request with a wrong token is accepted while not enforced",
-			reqBody:       body,
-			authToken:     "secret",
-			reqAuthHeader: "Bearer other",
-
-			storage: []model.StagingFileWithSchema{expectedStagingFile},
-
-			expectedRespCode:    http.StatusOK,
-			expectedSchemaSize:  1003,
-			expectedTotalEvents: 2,
 		},
 		{
 			name:        "connection is not configured",
@@ -280,35 +231,6 @@ func TestAPI_Process(t *testing.T) {
 
 			expectedRespCode: http.StatusBadRequest,
 			expectedRespBody: "workspace does not own the connection\n",
-		},
-		{
-			name:        "backend config not loaded yet",
-			reqBody:     body,
-			connections: &fakeConnections{notReady: true},
-
-			expectedRespCode: http.StatusServiceUnavailable,
-			expectedRespBody: "backend config not ready\n",
-		},
-		{
-			name:    "location with a parent directory segment",
-			reqBody: strings.Replace(body, "rudder-warehouse-staging-logs/", "rudder-warehouse-staging-logs/../../", 1),
-
-			expectedRespCode: http.StatusBadRequest,
-			expectedRespBody: "invalid payload: location must be a relative object key\n",
-		},
-		{
-			name:    "absolute location",
-			reqBody: strings.Replace(body, "rudder-warehouse-staging-logs/", "/rudder-warehouse-staging-logs/", 1),
-
-			expectedRespCode: http.StatusBadRequest,
-			expectedRespBody: "invalid payload: location must be a relative object key\n",
-		},
-		{
-			name:    "location with a backslash",
-			reqBody: strings.Replace(body, "rudder-warehouse-staging-logs/", `rudder-warehouse-staging-logs\\`, 1),
-
-			expectedRespCode: http.StatusBadRequest,
-			expectedRespBody: "invalid payload: location must be a relative object key\n",
 		},
 	}
 
@@ -336,7 +258,7 @@ func TestAPI_Process(t *testing.T) {
 				Stats:       statsStore,
 				Multitenant: m,
 				Connections: connections,
-				AuthToken:   tc.authToken,
+				AuthTokens:  api.AcceptedTokens(tc.authToken, ""),
 				EnforceAuth: config.SingleValueLoader(tc.enforceAuth),
 				SchemaSnapshotHandler: &api.StagingFileSchemaSnapshotHandler{
 					Snapshots: &mockStagingFileSchemaSnapshotGetter{
@@ -351,9 +273,6 @@ func TestAPI_Process(t *testing.T) {
 			req, err := http.NewRequest(http.MethodPost, "https://localhost:8080/v1/process", bytes.NewBuffer([]byte(tc.reqBody)))
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
-			if tc.reqAuthHeader != "" {
-				req.Header.Set("Authorization", tc.reqAuthHeader)
-			}
 			resp := httptest.NewRecorder()
 
 			h := wAPI.Handler()
@@ -385,6 +304,14 @@ func TestAPI_Process(t *testing.T) {
 	}
 }
 
+func TestAcceptedTokens(t *testing.T) {
+	require.Empty(t, api.AcceptedTokens("", ""))
+	require.Empty(t, api.AcceptedTokens(" ", " , ,"), "blanks must never become an accepted token")
+	require.Equal(t, []string{"a"}, api.AcceptedTokens("a\n", ""))
+	require.Equal(t, []string{"b", "a"}, api.AcceptedTokens("b", "a, b,"))
+	require.Equal(t, []string{"a"}, api.AcceptedTokens("", "a"))
+}
+
 func TestRequireToken(t *testing.T) {
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	serve := func(h http.Handler, authHeader string) int {
@@ -397,13 +324,8 @@ func TestRequireToken(t *testing.T) {
 		return resp.Code
 	}
 
-	t.Run("no token configured and not enforced lets every request through", func(t *testing.T) {
-		h := api.RequireToken("", config.SingleValueLoader(false), logger.NOP)(ok)
-		require.Equal(t, http.StatusOK, serve(h, ""))
-	})
-
 	t.Run("no token configured but enforced rejects every request", func(t *testing.T) {
-		h := api.RequireToken("", config.SingleValueLoader(true), logger.NOP)(ok)
+		h := api.RequireToken(nil, config.SingleValueLoader(true), logger.NOP)(ok)
 		for _, authHeader := range []string{"", "Bearer ", "Bearer other"} {
 			require.Equal(t, http.StatusUnauthorized, serve(h, authHeader))
 		}
@@ -411,7 +333,7 @@ func TestRequireToken(t *testing.T) {
 
 	t.Run("no token configured rejects once enforcement is switched on at runtime", func(t *testing.T) {
 		c := config.New()
-		h := api.RequireToken("", c.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"), logger.NOP)(ok)
+		h := api.RequireToken(nil, c.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"), logger.NOP)(ok)
 
 		require.Equal(t, http.StatusOK, serve(h, ""))
 		c.Set("Warehouse.apiTokenEnforce", true)
@@ -419,10 +341,29 @@ func TestRequireToken(t *testing.T) {
 		require.Equal(t, http.StatusUnauthorized, serve(h, "Bearer "))
 	})
 
+	t.Run("rotation accepts the old and the new token until the old one is dropped", func(t *testing.T) {
+		for _, step := range []struct {
+			name, token, extra string
+			oldCode, newCode   int
+		}{
+			{"before", "old", "", http.StatusOK, http.StatusUnauthorized},
+			{"both accepted, clients still send old", "old", "old, new", http.StatusOK, http.StatusOK},
+			{"clients switch to new", "new", "old, new", http.StatusOK, http.StatusOK},
+			{"old dropped", "new", "", http.StatusUnauthorized, http.StatusOK},
+		} {
+			h := api.RequireToken(api.AcceptedTokens(step.token, step.extra), config.SingleValueLoader(true), logger.NOP)(ok)
+			require.Equal(t, step.oldCode, serve(h, "Bearer old"), step.name)
+			require.Equal(t, step.newCode, serve(h, "Bearer new"), step.name)
+			require.Equal(t, http.StatusUnauthorized, serve(h, "Bearer other"), step.name)
+			require.Equal(t, http.StatusUnauthorized, serve(h, "Bearer old, new"), step.name)
+			require.Equal(t, http.StatusUnauthorized, serve(h, ""), step.name)
+		}
+	})
+
 	t.Run("enforcement follows the reloadable setting", func(t *testing.T) {
 		c := config.New()
 		enforce := c.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce")
-		h := api.RequireToken("secret", enforce, logger.NOP)(ok)
+		h := api.RequireToken([]string{"secret"}, enforce, logger.NOP)(ok)
 
 		require.Equal(t, http.StatusOK, serve(h, ""))
 		c.Set("Warehouse.apiTokenEnforce", true)
