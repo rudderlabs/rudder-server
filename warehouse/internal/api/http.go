@@ -72,7 +72,7 @@ type WarehouseAPI struct {
 	SchemaSnapshotHandler *StagingFileSchemaSnapshotHandler
 	Connections           connectionsGetter
 	AuthTokens            []string                 // requests should carry one of them as a bearer token
-	EnforceAuth           config.ValueLoader[bool] // Warehouse.apiTokenEnforce, required; mismatches are rejected only while it is on
+	EnforceAuth           config.ValueLoader[bool] // Warehouse.apiTokenEnforce, required; token and connection mismatches are rejected only while it is on
 }
 
 type destinationSchema struct {
@@ -234,14 +234,18 @@ func (api *WarehouseAPI) processHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := api.checkConnection(&stagingFile); err != nil {
-		api.Logger.Warnn("rejecting staging file",
+		enforce := api.EnforceAuth.Load()
+		api.Logger.Warnn("staging file does not match a configured connection",
+			logger.NewBoolField("rejected", enforce),
 			logger.NewStringField(lf.WorkspaceID, stagingFile.WorkspaceID),
 			logger.NewStringField(lf.SourceID, stagingFile.SourceID),
 			logger.NewStringField(lf.DestinationID, stagingFile.DestinationID),
 			obskit.Error(err),
 		)
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+		if enforce {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 
 	schemaBytes, err := jsonrs.Marshal(stagingFile.Schema)

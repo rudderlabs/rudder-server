@@ -132,6 +132,7 @@ func TestAPI_Process(t *testing.T) {
 		connections          *fakeConnections
 		authToken            string
 		enforceAuth          bool
+		reqAuthHeader        string
 
 		storage []model.StagingFileWithSchema
 
@@ -217,20 +218,48 @@ func TestAPI_Process(t *testing.T) {
 			expectedRespBody: "unauthorized\n",
 		},
 		{
-			name:        "connection is not configured",
-			reqBody:     body,
-			connections: newFakeConnections("279L3V7FSpx43LaNJ0nIs9KRaNC", "otherSource"),
+			name:          "connection is not configured",
+			enforceAuth:   true,
+			authToken:     "secret",
+			reqAuthHeader: "Bearer secret",
+			reqBody:       body,
+			connections:   newFakeConnections("279L3V7FSpx43LaNJ0nIs9KRaNC", "otherSource"),
 
 			expectedRespCode: http.StatusBadRequest,
 			expectedRespBody: "unknown warehouse connection\n",
 		},
 		{
-			name:        "connection belongs to another workspace",
+			name:        "connection is not configured, accepted while not enforced",
 			reqBody:     body,
-			connections: newFakeConnections("otherWorkspace", "279L3gEKqwruBoKGsXZtSVX7vIy"),
+			connections: newFakeConnections("279L3V7FSpx43LaNJ0nIs9KRaNC", "otherSource"),
+
+			storage: []model.StagingFileWithSchema{expectedStagingFile},
+
+			expectedRespCode:    http.StatusOK,
+			expectedSchemaSize:  1003,
+			expectedTotalEvents: 2,
+		},
+		{
+			name:          "connection belongs to another workspace",
+			enforceAuth:   true,
+			authToken:     "secret",
+			reqAuthHeader: "Bearer secret",
+			reqBody:       body,
+			connections:   newFakeConnections("otherWorkspace", "279L3gEKqwruBoKGsXZtSVX7vIy"),
 
 			expectedRespCode: http.StatusBadRequest,
 			expectedRespBody: "workspace does not own the connection\n",
+		},
+		{
+			name:        "connection belongs to another workspace, accepted while not enforced",
+			reqBody:     body,
+			connections: newFakeConnections("otherWorkspace", "279L3gEKqwruBoKGsXZtSVX7vIy"),
+
+			storage: []model.StagingFileWithSchema{expectedStagingFile},
+
+			expectedRespCode:    http.StatusOK,
+			expectedSchemaSize:  1003,
+			expectedTotalEvents: 2,
 		},
 	}
 
@@ -273,6 +302,7 @@ func TestAPI_Process(t *testing.T) {
 			req, err := http.NewRequest(http.MethodPost, "https://localhost:8080/v1/process", bytes.NewBuffer([]byte(tc.reqBody)))
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", tc.reqAuthHeader)
 			resp := httptest.NewRecorder()
 
 			h := wAPI.Handler()
