@@ -138,7 +138,8 @@ type Handle struct {
 	writeKeysSourceMap                map[string]backendconfig.SourceT
 	sourceIDSourceMap                 map[string]backendconfig.SourceT
 	nonEventStreamSources             map[string]bool
-	blockedEventsWorkspaceTypeNameMap map[string]map[string]map[string]bool
+	blockedEventsWorkspaceTypeNameMap map[string]map[string]map[string]bool // workspaceID -> eventType -> eventName
+	blockedEventsSourceTypeNameMap    map[string]map[string]map[string]bool // sourceID -> eventType -> eventName
 
 	conf handleConfig
 
@@ -634,7 +635,8 @@ func (gw *Handle) memoizedIsEventBlocked() func(workspaceID, sourceID, eventType
 	}
 }
 
-// isEventBlocked checks if an event should be blocked based on workspace settings
+// isEventBlocked checks if an event should be blocked based on workspace settings:
+// blocked on every source of the workspace, or blocked on this source only.
 func (gw *Handle) isEventBlocked(workspaceID, sourceID, eventType, eventName string) bool {
 	// Event blocking is only supported for track events
 	if eventName == "" || eventType != "track" {
@@ -648,7 +650,8 @@ func (gw *Handle) isEventBlocked(workspaceID, sourceID, eventType, eventName str
 		return false
 	}
 
-	return gw.blockedEventsWorkspaceTypeNameMap[workspaceID][eventType][eventName]
+	return gw.blockedEventsWorkspaceTypeNameMap[workspaceID][eventType][eventName] ||
+		gw.blockedEventsSourceTypeNameMap[sourceID][eventType][eventName]
 }
 
 // getPayload reads the request body and returns the payload's bytes or an error if the payload cannot be read

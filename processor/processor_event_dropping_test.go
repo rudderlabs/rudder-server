@@ -106,6 +106,28 @@ func TestProcessorEventDropping(t *testing.T) {
 			})
 	})
 
+	t.Run("events blocked on their source should be dropped", func(t *testing.T) {
+		new(eventDropScenario).
+			withSourceBlockedEventsConfig(map[string][]string{
+				"track": {"user-login"},
+			}).
+			withEventConfigs([]eventConfig{
+				newTrackEventConfig("user-login"),
+				newTrackEventConfig("add-to-cart"),
+			}).
+			run(t, func(t *testing.T, scenario *eventDropScenario) {
+				scenario.requireJobsCount(t, "gw", "succeeded", 2)
+				scenario.requireJobsCount(t, "rt", "aborted", 1)
+
+				// reporting metrics
+				scenario.requireReportsFromEventBlocking(t, "track", "user-login", 1)
+				scenario.requireReportsFromEventBlocking(t, "track", "add-to-cart", 0)
+
+				scenario.requireReportsFromGateway(t, gatewayReportExpectations{eventType: "track", eventName: "user-login", ingestedCount: 0})
+				scenario.requireReportsFromGateway(t, gatewayReportExpectations{eventType: "track", eventName: "add-to-cart", ingestedCount: 1})
+			})
+	})
+
 	t.Run("non blocked events should not be dropped", func(t *testing.T) {
 		new(eventDropScenario).
 			withBlockedEventsConfig(map[string][]string{
@@ -200,9 +222,10 @@ type eventConfig struct {
 }
 
 type eventDropScenario struct {
-	db                  *sql.DB
-	blockedEventsConfig map[string][]string
-	eventConfigs        []eventConfig
+	db                        *sql.DB
+	blockedEventsConfig       map[string][]string
+	sourceBlockedEventsConfig map[string][]string
+	eventConfigs              []eventConfig
 }
 
 type botManagementReportExpectations struct {
@@ -222,6 +245,12 @@ type gatewayReportExpectations struct {
 
 func (s *eventDropScenario) withBlockedEventsConfig(config map[string][]string) *eventDropScenario {
 	s.blockedEventsConfig = config
+	return s
+}
+
+// withSourceBlockedEventsConfig blocks the given events on the scenario's source only.
+func (s *eventDropScenario) withSourceBlockedEventsConfig(config map[string][]string) *eventDropScenario {
+	s.sourceBlockedEventsConfig = config
 	return s
 }
 
@@ -268,6 +297,11 @@ func (s *eventDropScenario) startAll(t *testing.T, writeKey, workspaceID, source
 	// Set up event blocking configuration if specified
 	if s.blockedEventsConfig != nil {
 		workspaceConfig.Settings.EventBlocking.Events = s.blockedEventsConfig
+	}
+	if s.sourceBlockedEventsConfig != nil {
+		workspaceConfig.Settings.EventBlocking.Sources = map[string]map[string][]string{
+			sourceID: s.sourceBlockedEventsConfig,
+		}
 	}
 
 	bcserver := backendconfigtest.NewBuilder().
