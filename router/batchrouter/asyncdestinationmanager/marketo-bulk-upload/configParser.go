@@ -1,8 +1,22 @@
 package marketobulkupload
 
 import (
+	"fmt"
+	"regexp"
+
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 )
+
+// munchkinIdRegex limits a munchkin id to characters that keep it a single host label
+// in the request URLs (https://<munchkinId>.mktorest.com/...).
+var munchkinIdRegex = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+
+func validateMunchkinId(munchkinId string) error {
+	if !munchkinIdRegex.MatchString(munchkinId) {
+		return fmt.Errorf("invalid munchkinId %q: only letters, digits and hyphens are allowed", munchkinId)
+	}
+	return nil
+}
 
 func (m *MarketoConfig) UnmarshalJSON(data []byte) error {
 	var intermediate intermediateMarketoConfig
