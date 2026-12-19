@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.97.2](https://github.com/rudderlabs/rudder-server/compare/v1.97.1...v1.97.2) (2026-12-19)
+
+
+### Documentation
+
+* refresh readme branding and visuals ([#7616](https://github.com/rudderlabs/rudder-server/issues/7616)) ([a2ea9fe](https://github.com/rudderlabs/rudder-server/commit/a2ea9fe60cefeadff6b13713ff9965670b91fb00))
+
 ## [1.97.1](https://github.com/rudderlabs/rudder-server/compare/v1.97.0...v1.97.1) (2026-12-18)
 
 
