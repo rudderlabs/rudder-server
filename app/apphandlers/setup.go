@@ -13,8 +13,6 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/stats"
 
 	"github.com/rudderlabs/rudder-server/app"
-	"github.com/rudderlabs/rudder-server/app/cluster"
-	"github.com/rudderlabs/rudder-server/app/cluster/state"
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/internal/enricher"
 	"github.com/rudderlabs/rudder-server/jobsdb"
@@ -23,7 +21,6 @@ import (
 	"github.com/rudderlabs/rudder-server/utils/crash"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/utils/types/deployment"
-	"github.com/rudderlabs/rudder-server/utils/types/servermode"
 )
 
 // AppHandler starts the app
@@ -109,39 +106,6 @@ func NewRsourcesSyncSettings(
 	g.Go(crash.Wrapper(func() error { return delegate.ConfigSubscriberRoutine(ctx) }))
 	g.Go(crash.Wrapper(func() error { return delegate.CleanupRoutine(ctx) }))
 	return delegate, delegate.Stop, nil
-}
-
-func resolveModeProvider(log logger.Logger, deploymentType deployment.Type) (cluster.ChangeEventProvider, error) {
-	enableProcessor := config.GetBoolVar(true, "enableProcessor")
-	enableRouter := config.GetBoolVar(true, "enableRouter")
-	forceStaticMode := config.GetBoolVar(false, "forceStaticModeProvider")
-
-	var modeProvider cluster.ChangeEventProvider
-
-	staticModeProvider := func() cluster.ChangeEventProvider {
-		// FIXME: hacky way to determine server mode
-		if enableProcessor && enableRouter {
-			return state.NewStaticProvider(servermode.NormalMode)
-		}
-		return state.NewStaticProvider(servermode.DegradedMode)
-	}
-
-	if forceStaticMode {
-		log.Infon("forcing the use of Static Cluster Manager")
-		modeProvider = staticModeProvider()
-	} else {
-		switch deploymentType {
-		case deployment.MultiTenantType:
-			log.Infon("using ETCD Based Dynamic Cluster Manager")
-			modeProvider = state.NewETCDDynamicProvider()
-		case deployment.DedicatedType:
-			log.Infon("using Static Cluster Manager")
-			modeProvider = staticModeProvider()
-		default:
-			return modeProvider, fmt.Errorf("unsupported deployment type: %q", deploymentType)
-		}
-	}
-	return modeProvider, nil
 }
 
 // terminalErrorFunction returns a function that cancels the errgroup g with an error when the returned function is called.
