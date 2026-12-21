@@ -50,6 +50,8 @@ import (
 	"github.com/rudderlabs/rudder-server/warehouse/validations"
 )
 
+const testS3Key = "TEST_S3_DATALAKE_CREDENTIALS"
+
 func TestIntegration(t *testing.T) {
 	if os.Getenv("SLOW") != "1" {
 		t.Skip("Skipping tests. Add 'SLOW=1' env var to run test.")
@@ -58,6 +60,16 @@ func TestIntegration(t *testing.T) {
 	misc.Init()
 	validations.Init()
 	whutils.Init()
+
+	// rudder storage is always AWS S3, so MinIO cannot stand in for it
+	if _, exists := os.LookupEnv(testS3Key); !exists {
+		if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
+			t.Fatalf("%s environment variable not set", testS3Key)
+		}
+		t.Skipf("Skipping %s as %s is not set", t.Name(), testS3Key)
+	}
+	var s3Credentials struct{ Bucket, AccessKeyID, AccessKey string }
+	require.NoError(t, jsonrs.Unmarshal([]byte(os.Getenv(testS3Key)), &s3Credentials))
 
 	// The single node server needs 25.3+ for native JSON. The cluster runs on
 	// the go-kit ClickHouse resource instead of a compose file.
@@ -102,10 +114,9 @@ func TestIntegration(t *testing.T) {
 
 	t.Run("Events flow (single mode)", func(t *testing.T) {
 		testCases := []struct {
-			name             string
-			configOverride   map[string]any
-			limitCredentials bool
-			verifyPartition  func(t *testing.T, db *sql.DB)
+			name            string
+			configOverride  map[string]any
+			verifyPartition func(t *testing.T, db *sql.DB)
 		}{
 			{
 				name:           "No Partition Type specified",
@@ -185,32 +196,13 @@ func TestIntegration(t *testing.T) {
 				configOverride: map[string]any{
 					"useRudderStorage": true,
 					"bucketProvider":   whutils.S3,
-					"bucketName":       "",
-					"accessKeyID":      "",
-					"secretAccessKey":  "",
-					"endPoint":         "",
 				},
-				limitCredentials: true,
-				verifyPartition:  func(*testing.T, *sql.DB) {},
+				verifyPartition: func(*testing.T, *sql.DB) {},
 			},
 		}
 
 		for _, tc := range testCases {
 			t.Run(tc.name, func(t *testing.T) {
-				var s3Credentials struct{ BucketName, AccessKeyID, AccessKey string }
-				if tc.limitCredentials {
-					// MinIO cannot stand in for AWS here; these are the S3 credentials all warehouse suites share
-					const credentialsEnv = "REDSHIFT_INTEGRATION_TEST_CREDENTIALS"
-					credentialsStr := os.Getenv(credentialsEnv)
-					if credentialsStr == "" {
-						if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
-							t.Fatalf("%s environment variable not set", credentialsEnv)
-						}
-						t.Skipf("Skipping %s as %s is not set", t.Name(), credentialsEnv)
-					}
-					require.NoError(t, jsonrs.Unmarshal([]byte(credentialsStr), &s3Credentials))
-				}
-
 				c := testcompose.New(t, compose.FilePaths([]string{clickhouseCompose, "../testdata/docker-compose.jobsdb.yml", "../testdata/docker-compose.minio.yml", "../testdata/docker-compose.transformer.yml"}))
 				c.Start(context.Background())
 				httpPort, err := kithelper.GetFreePort()
@@ -298,10 +290,10 @@ func TestIntegration(t *testing.T) {
 
 				t.Setenv("RSERVER_WAREHOUSE_CLICKHOUSE_MAX_PARALLEL_LOADS", "8")
 				t.Setenv("RSERVER_WAREHOUSE_CLICKHOUSE_SLOW_QUERY_THRESHOLD", "0s")
-				if tc.limitCredentials {
+				if tc.configOverride["useRudderStorage"] == true {
 					// only the S3 engine hands credentials to ClickHouse
 					t.Setenv("RSERVER_WAREHOUSE_CLICKHOUSE_S3_ENGINE_ENABLED_WORKSPACE_IDS", workspaceID)
-					whth.LimitRudderStorageCredentials(t, s3Credentials.BucketName, s3Credentials.AccessKeyID, s3Credentials.AccessKey)
+					whth.LimitRudderStorageCredentials(t, s3Credentials.Bucket, s3Credentials.AccessKeyID, s3Credentials.AccessKey)
 				}
 
 				whth.BootstrapSvc(t, workspaceConfig, httpPort, jobsDBPort)
