@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,8 +17,10 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
+	kitconfig "github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/types"
 )
 
@@ -74,6 +77,8 @@ func (m *RedisManager) CreateClient() {
 		}
 	}
 
+	netDialer := privateip.NewClientDialer(kitconfig.Default, "REDIS")
+
 	if m.clusterMode {
 		addrs := strings.Split(addr, ",")
 		for i := range addrs {
@@ -86,6 +91,7 @@ func (m *RedisManager) CreateClient() {
 		if shouldSecureConn {
 			opts.TLSConfig = &tlsConfig
 		}
+		opts.Dialer = guardedDialer(netDialer, opts.TLSConfig)
 		m.clusterClient = redis.NewClusterClient(&opts)
 	} else {
 		var db int
@@ -100,7 +106,27 @@ func (m *RedisManager) CreateClient() {
 		if shouldSecureConn {
 			opts.TLSConfig = &tlsConfig
 		}
+		opts.Dialer = guardedDialer(netDialer, opts.TLSConfig)
 		m.client = redis.NewClient(&opts)
+	}
+}
+
+// guardedDialer returns a go-redis Dialer that dials with netDialer, or nil, which keeps go-redis' default dialer,
+// when netDialer is nil.
+//
+// go-redis applies Options.TLSConfig only in its default dialer: without the tls.Dialer below, a custom Dialer
+// would send plaintext to a TLS server. go-redis passes the Dialer a context that expires after its DialTimeout, so
+// netDialer needs no Timeout of its own.
+func guardedDialer(
+	netDialer *net.Dialer, tlsConfig *tls.Config,
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	switch {
+	case netDialer == nil:
+		return nil
+	case tlsConfig == nil:
+		return netDialer.DialContext
+	default:
+		return (&tls.Dialer{NetDialer: netDialer, Config: tlsConfig}).DialContext
 	}
 }
 
@@ -124,6 +150,9 @@ func (m *RedisManager) HMSet(key string, fields map[string]any) (err error) {
 func (*RedisManager) StatusCode(err error) int {
 	if err == nil {
 		return http.StatusOK
+	}
+	if errors.Is(err, privateip.ErrDenied) {
+		return http.StatusBadRequest
 	}
 	statusCode := http.StatusInternalServerError
 	errorString := err.Error()
