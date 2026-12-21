@@ -49,9 +49,9 @@ func TestS3ReadPolicy(t *testing.T) {
 		require.NoError(t, err)
 		require.JSONEq(t, `{"Version":"2012-10-17","Statement":[
 			{"Effect":"Allow","Action":"s3:ListBucket","Resource":["arn:aws:s3:::bucket"],"Condition":{"StringLike":{"s3:prefix":[
-				"ns/manifests/src1/dst1/date/tracks/u1/*",
-				"ns/load-objects/tracks/src1/gen1/*",
-				"ns/load-objects/tracks/src1/gen2/*"]}}},
+				"ns/manifests/src1/dst1/date/tracks/u1*",
+				"ns/load-objects/tracks/src1/gen1*",
+				"ns/load-objects/tracks/src1/gen2*"]}}},
 			{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":[
 				"arn:aws:s3:::bucket/ns/manifests/src1/dst1/date/tracks/u1/*",
 				"arn:aws:s3:::bucket/ns/load-objects/tracks/src1/gen1/*",
@@ -272,6 +272,10 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 				keys, err := list(path.Dir(key) + "/")
 				require.NoError(t, err, key)
 				require.ElementsMatch(t, lo.Filter(tc.readable, func(k string, _ int) bool { return path.Dir(k) == path.Dir(key) }), keys, key)
+				// as snowflake lists it: names that merely start with the folder show, their contents stay denied
+				keys, err = list(path.Dir(key))
+				require.NoError(t, err, key)
+				require.ElementsMatch(t, lo.Filter(all, func(k string, _ int) bool { return strings.HasPrefix(k, path.Dir(key)) }), keys, key)
 
 				_, err = limited.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("changed")})
 				requireDenied(err, "put "+key)
@@ -280,12 +284,13 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 			}
 			for _, key := range lo.Without(all, tc.readable...) {
 				requireDenied(get(key), "get "+key)
-				_, err := list(path.Dir(key) + "/")
-				requireDenied(err, "list "+key)
+				if !lo.SomeBy(tc.readable, func(k string) bool { return strings.HasPrefix(key, path.Dir(k)) }) {
+					_, err := list(path.Dir(key) + "/")
+					requireDenied(err, "list "+key)
+				}
 			}
 			for _, parent := range []string{
 				path.Dir(path.Dir(tc.readable[0])) + "/",
-				loadFolder, // without the slash it also matches gen1-tracks2
 				loadObjects + "/", prefix + "/", "",
 			} {
 				_, err := list(parent)

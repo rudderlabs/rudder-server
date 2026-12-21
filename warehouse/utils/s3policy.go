@@ -38,7 +38,7 @@ func s3ReadPolicy(locations ...string) (string, error) {
 			return "", fmt.Errorf("s3 read policy: cannot limit credentials to the folder of %q", location)
 		}
 		buckets = append(buckets, "arn:aws:s3:::"+bucket)
-		prefixes = append(prefixes, folder+"/*")
+		prefixes = append(prefixes, folder+"*") // snowflake lists the folder without the slash; reads stay in it
 		objects = append(objects, "arn:aws:s3:::"+bucket+"/"+folder+"/*")
 	}
 	buckets = lo.Uniq(buckets)
