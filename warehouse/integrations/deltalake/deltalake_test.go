@@ -349,6 +349,7 @@ func TestIntegration(t *testing.T) {
 			warehouseEventsMap2            whth.EventsCountMap
 			useParquetLoadFiles            bool
 			configOverride                 map[string]any
+			limitCredentials               bool
 			additionalEnvs                 func(destinationID string) map[string]string
 			eventFilePath1, eventFilePath2 string
 			useSameUserID                  bool
@@ -550,6 +551,15 @@ func TestIntegration(t *testing.T) {
 			},
 		}
 
+		// loads from rudder storage must also work with credentials limited to the files they read
+		for _, tc := range testCases {
+			if tc.configOverride["useRudderStorage"] == true {
+				tc.name += " and limited credentials"
+				tc.limitCredentials = true
+				testCases = append(testCases, tc)
+			}
+		}
+
 		for _, tc := range testCases {
 			t.Run(tc.name, func(t *testing.T) {
 				var (
@@ -602,6 +612,9 @@ func TestIntegration(t *testing.T) {
 					for envKey, envValue := range tc.additionalEnvs(destinationID) {
 						t.Setenv(envKey, envValue)
 					}
+				}
+				if tc.limitCredentials {
+					whth.LimitRudderStorageCredentials(t, credentials.BucketName, credentials.AccessKeyID, credentials.AccessKey)
 				}
 
 				whth.BootstrapSvc(t, workspaceConfig, httpPort, jobsDBPort)
@@ -753,6 +766,7 @@ func TestIntegration(t *testing.T) {
 		testCases := []struct {
 			name                string
 			useParquetLoadFiles bool
+			limitCredentials    bool
 			conf                map[string]any
 		}{
 			{
@@ -771,10 +785,24 @@ func TestIntegration(t *testing.T) {
 					"externalLocation":       "/path/to/delta/table",
 				},
 			},
+			{
+				name:                "Rudder storage with limited credentials",
+				useParquetLoadFiles: true,
+				limitCredentials:    true,
+				conf: map[string]any{
+					"enableExternalLocation": false,
+					"useRudderStorage":       true,
+					"useSTSTokens":           true,
+					"bucketProvider":         "S3",
+				},
+			},
 		}
 
 		for _, tc := range testCases {
 			t.Run(tc.name, func(t *testing.T) {
+				if tc.limitCredentials {
+					whth.LimitRudderStorageCredentials(t, credentials.BucketName, credentials.AccessKeyID, credentials.AccessKey)
+				}
 				t.Setenv(
 					"RSERVER_WAREHOUSE_DELTALAKE_USE_PARQUET_LOAD_FILES",
 					strconv.FormatBool(tc.useParquetLoadFiles),

@@ -159,6 +159,7 @@ func TestIntegration(t *testing.T) {
 			jobRunID2, taskRunID2          string
 			useSameUserID                  bool
 			configOverride                 map[string]any
+			limitCredentials               bool
 			additionalEnvs                 func(destinationID string) map[string]string
 			verifySchema                   func(t *testing.T, db *sql.DB, namespace string)
 			verifyRecords                  func(t *testing.T, db *sql.DB, sourceID, destinationID, namespace, jobRunID, taskRunID string)
@@ -452,6 +453,15 @@ func TestIntegration(t *testing.T) {
 			},
 		}
 
+		// loads from rudder storage must also work with credentials limited to the files they read
+		for _, tc := range testcase {
+			if tc.configOverride["useRudderStorage"] == true {
+				tc.name += " and limited credentials"
+				tc.limitCredentials = true
+				testcase = append(testcase, tc)
+			}
+		}
+
 		for _, tc := range testcase {
 			t.Run(tc.name, func(t *testing.T) {
 				var (
@@ -512,6 +522,9 @@ func TestIntegration(t *testing.T) {
 					for envKey, envValue := range tc.additionalEnvs(destinationID) {
 						t.Setenv(envKey, envValue)
 					}
+				}
+				if tc.limitCredentials {
+					whth.LimitRudderStorageCredentials(t, tc.cred.BucketName, tc.cred.AccessKeyID, tc.cred.AccessKey)
 				}
 
 				whth.BootstrapSvc(t, workspaceConfig, httpPort, jobsDBPort)
@@ -671,6 +684,18 @@ func TestIntegration(t *testing.T) {
 			RevisionID: "test_destination_id",
 		}
 		whth.VerifyConfigurationTest(t, dest)
+
+		t.Run("rudder storage with limited credentials", func(t *testing.T) {
+			whth.LimitRudderStorageCredentials(t, credentials.BucketName, credentials.AccessKeyID, credentials.AccessKey)
+
+			maps.Copy(dest.Config, map[string]any{
+				"useRudderStorage": true,
+				"bucketName":       "",
+				"accessKeyID":      "",
+				"accessKey":        "",
+			})
+			whth.VerifyConfigurationTest(t, dest)
+		})
 	})
 
 	t.Run("Load Table", func(t *testing.T) {
