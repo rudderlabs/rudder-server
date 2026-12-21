@@ -42,9 +42,13 @@ func TestMultiTenant(t *testing.T) {
 	rudderserver.BuildRudderServerBinary(t, "../../main.go", rsBinaryPath)
 	for _, appType := range []string{app.GATEWAY, app.EMBEDDED} {
 		t.Run(appType, func(t *testing.T) {
-			testMultiTenantByAppType(t, appType, rsBinaryPath)
+			testMultiTenantByAppType(t, appType, rsBinaryPath, true)
 		})
 	}
+	// With the router disabled, the embedded app runs no processing components, but its gateway keeps storing events.
+	t.Run(app.EMBEDDED+" with router disabled", func(t *testing.T) {
+		testMultiTenantByAppType(t, app.EMBEDDED, rsBinaryPath, false)
+	})
 }
 
 func requireAuth(t *testing.T, secret string, handler http.HandlerFunc) http.HandlerFunc {
@@ -59,7 +63,7 @@ func requireAuth(t *testing.T, secret string, handler http.HandlerFunc) http.Han
 	}
 }
 
-func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
+func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string, routerEnabled bool) {
 	ctx, _ := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
@@ -153,7 +157,11 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 	var (
 		done        = make(chan struct{})
 		releaseName = t.Name() + "_" + appType
+		serverName  = "mt-test-" + strings.ToLower(appType)
 	)
+	if !routerEnabled {
+		serverName += "-router-disabled"
+	}
 	go func() {
 		defer close(done)
 		defer cancel()
@@ -185,8 +193,9 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 			"DEST_TRANSFORM_URL="+transformerContainer.TransformerURL,
 			"HOSTED_SERVICE_SECRET="+hostedServiceSecret,
 			"WORKSPACE_NAMESPACE="+workspaceNamespace,
-			"RSERVER_WAREHOUSE_MODE=off")
-		rudderserver.StartRudderServer(t, ctx, g, "mt-test-"+strings.ToLower(appType), rsBinaryPath, map[string]string{}, envs...)
+			"RSERVER_WAREHOUSE_MODE=off",
+			"RSERVER_ENABLE_ROUTER="+strconv.FormatBool(routerEnabled))
+		rudderserver.StartRudderServer(t, ctx, g, serverName, rsBinaryPath, map[string]string{}, envs...)
 
 		err := g.Wait()
 		if err != nil {
@@ -234,6 +243,11 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 				"SELECT event_payload FROM gw_jobs_1 WHERE workspace_id = $1", workspaceID,
 			).Scan(&eventPayload) == nil
 		}, time.Minute, 50*time.Millisecond)
+		var count int
+		require.NoError(t, postgresContainer.DB.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM gw_jobs_1 WHERE workspace_id = $1", workspaceID,
+		).Scan(&count))
+		require.Equal(t, 1, count)
 		require.NoError(t, jsonrs.Unmarshal([]byte(eventPayload), &message))
 
 		batch, ok := message["batch"].([]any)
@@ -250,12 +264,17 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 			require.Equal(t, "messageId_1", m["messageId"])
 		}
 
-		if appType == app.EMBEDDED {
+		switch {
+		case appType == app.GATEWAY:
+			require.Empty(t, webhook.Requests(), "webhook should have no requests because there is no processor")
+		case routerEnabled:
 			require.Eventually(t, func() bool {
 				return len(webhook.Requests()) == 1
 			}, 60*time.Second, 100*time.Millisecond, "the event should be delivered to the webhook destination")
-		} else {
-			require.Empty(t, webhook.Requests(), "webhook should have no requests because there is no processor")
+		default:
+			require.Never(t, func() bool {
+				return len(webhook.Requests()) > 0
+			}, 5*time.Second, 100*time.Millisecond, "webhook should have no requests because the router is disabled")
 		}
 	})
 }
