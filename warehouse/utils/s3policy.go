@@ -27,7 +27,10 @@ func s3ReadPolicy(locations ...string) (string, error) {
 	}
 	var buckets, prefixes, objects []string
 	for _, location := range locations {
-		s3Location, _ := GetS3Location(location)
+		s3Location := location
+		if !strings.HasPrefix(location, "s3://") { // redshift passes load files as they are in its manifest
+			s3Location, _ = GetS3Location(location)
+		}
 		s3Location, err := url.PathUnescape(s3Location)
 		if err != nil {
 			return "", fmt.Errorf("s3 read policy: unescaping location: %w", err)

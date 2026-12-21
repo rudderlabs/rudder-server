@@ -43,6 +43,7 @@ func TestS3ReadPolicy(t *testing.T) {
 			testLoadFile,
 			strings.Replace(testLoadFile, "gen1", "gen2", 1),
 			"https://s3.amazonaws.com/bucket/ns/load-objects/tracks/src1/gen1/2.csv.gz", // path style
+			"s3://bucket/ns/load-objects/tracks/src1/gen1/3.csv.gz",                     // in a redshift manifest
 		)
 		require.NoError(t, err)
 		require.JSONEq(t, `{"Version":"2012-10-17","Statement":[
@@ -84,6 +85,7 @@ func TestS3ReadPolicy(t *testing.T) {
 			"escaped wildcard":  {[]string{bucketURL + "n%3Fs/a/b/c/1.csv.gz"}, noFolder},
 			"policy variable":   {[]string{bucketURL + "${aws:userid}/a/b/c/1.csv.gz"}, noFolder},
 			"not s3":            {[]string{"https://storage.googleapis.com/bucket/a/b/c/1.csv.gz"}, noFolder},
+			"s3 wildcard":       {[]string{"s3://bucket/*/a/b/c/1.csv.gz"}, noFolder},
 			"one of many":       {[]string{testLoadFile, "https://example.com/bucket/a/b/c/1.csv.gz"}, noFolder},
 			"policy too long":   {tooLong, "at most 2048 are allowed"},
 		} {
