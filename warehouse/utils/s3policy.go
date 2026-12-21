@@ -15,12 +15,8 @@ import (
 // maxSessionPolicyLen is the longest session policy STS accepts.
 const maxSessionPolicyLen = 2048
 
-// s3ReadPolicy returns an IAM session policy that only reads the folders two levels above the given objects.
-// For everything a load reads, that folder belongs to a single source, or to a single validation:
-//
-//	<prefix>/rudder-warehouse-load-objects/<table>/<sourceID>/<load>/<file>
-//	<prefix>/rudder-redshift-manifests/<sourceID>/<destinationID>/<date>/<table>/<uuid>/<file>
-//	<prefix>/rudder-test-payload/<destinationType>/<random>/<date>/<file>
+// s3ReadPolicy returns an IAM session policy that only reads the folders of the given objects, which are the
+// folders a COPY reads: all load files of a table in an upload share one generation, so one folder.
 func s3ReadPolicy(locations ...string) (string, error) {
 	if len(locations) == 0 {
 		return "", errors.New("s3 read policy: no object locations")
@@ -36,7 +32,7 @@ func s3ReadPolicy(locations ...string) (string, error) {
 			return "", fmt.Errorf("s3 read policy: unescaping location: %w", err)
 		}
 		bucket, key, _ := strings.Cut(strings.TrimPrefix(s3Location, "s3://"), "/")
-		folder := path.Dir(path.Dir(key))
+		folder := path.Dir(key)
 		// * and ? are wildcards in a policy and ${...} is a variable: a configured prefix must not widen it.
 		if !strings.Contains(folder, "/") || strings.ContainsAny(s3Location, "*?$") {
 			return "", fmt.Errorf("s3 read policy: cannot limit credentials to the folder of %q", location)

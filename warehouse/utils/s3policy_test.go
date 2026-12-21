@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	s3v2 "github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	stsv2 "github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 	"github.com/samber/lo"
@@ -28,7 +30,6 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 )
 
-// The policy depends on the depth of the objects, which is that of real load files and manifests.
 const (
 	testLoadFile = "https://bucket.s3.amazonaws.com/ns/load-objects/tracks/src1/gen1/1.csv.gz"
 	testManifest = "https://bucket.s3.us-east-1.amazonaws.com/ns/manifests/src1/dst1/date/tracks/u1/u2"
@@ -37,7 +38,7 @@ const (
 func TestS3ReadPolicy(t *testing.T) {
 	const bucketURL = "https://bucket.s3.amazonaws.com/"
 
-	t.Run("reads only the folders of the source", func(t *testing.T) {
+	t.Run("reads only the folders of the objects", func(t *testing.T) {
 		policy, err := s3ReadPolicy(
 			testManifest,
 			testLoadFile,
@@ -48,11 +49,13 @@ func TestS3ReadPolicy(t *testing.T) {
 		require.NoError(t, err)
 		require.JSONEq(t, `{"Version":"2012-10-17","Statement":[
 			{"Effect":"Allow","Action":"s3:ListBucket","Resource":["arn:aws:s3:::bucket"],"Condition":{"StringLike":{"s3:prefix":[
-				"ns/manifests/src1/dst1/date/tracks/*",
-				"ns/load-objects/tracks/src1/*"]}}},
+				"ns/manifests/src1/dst1/date/tracks/u1/*",
+				"ns/load-objects/tracks/src1/gen1/*",
+				"ns/load-objects/tracks/src1/gen2/*"]}}},
 			{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":[
-				"arn:aws:s3:::bucket/ns/manifests/src1/dst1/date/tracks/*",
-				"arn:aws:s3:::bucket/ns/load-objects/tracks/src1/*"]},
+				"arn:aws:s3:::bucket/ns/manifests/src1/dst1/date/tracks/u1/*",
+				"arn:aws:s3:::bucket/ns/load-objects/tracks/src1/gen1/*",
+				"arn:aws:s3:::bucket/ns/load-objects/tracks/src1/gen2/*"]},
 			{"Effect":"Allow","Action":"s3:GetBucketLocation","Resource":["arn:aws:s3:::bucket"]},
 			{"Effect":"Allow","Action":"kms:Decrypt","Resource":"*"}]}`, policy)
 	})
@@ -80,7 +83,7 @@ func TestS3ReadPolicy(t *testing.T) {
 		}{
 			"no locations":      {nil, "no object locations"},
 			"top of the bucket": {[]string{bucketURL + "1.csv.gz"}, noFolder},
-			"too few folders":   {[]string{bucketURL + "load-objects/tracks/1.csv.gz"}, noFolder},
+			"too few folders":   {[]string{bucketURL + "tracks/1.csv.gz"}, noFolder},
 			"wildcard":          {[]string{bucketURL + "*/a/b/c/1.csv.gz"}, noFolder},
 			"escaped wildcard":  {[]string{bucketURL + "n%3Fs/a/b/c/1.csv.gz"}, noFolder},
 			"policy variable":   {[]string{bucketURL + "${aws:userid}/a/b/c/1.csv.gz"}, noFolder},
@@ -174,21 +177,26 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 	ctx, bucket := context.Background(), aws.String(c.Bucket)
 	ownerCredentials := credentials.NewStaticCredentialsProvider(c.AccessKeyID, c.AccessKey, "")
 	owner := s3v2.New(s3v2.Options{Region: c.Region, Credentials: ownerCredentials})
+	sts := stsv2.New(stsv2.Options{Region: c.Region, Credentials: ownerCredentials})
 
+	// the layouts of real load files, manifests and validation payloads
 	prefix := "test-s3-policy/" + RandHex()
-	readKeys := []string{
-		prefix + "/load-objects/tracks/source1/load1/1.csv.gz",
-		prefix + "/manifests/source1/destination1/date/tracks/u1/u2",
-		prefix + "/test-payload/RS/validation1/date/1.csv.gz",
+	loadObjects, manifests := prefix+"/rudder-warehouse-load-objects", prefix+"/rudder-redshift-manifests"
+	loadFolder := loadObjects + "/tracks/source1/gen1-tracks"
+	loadFiles := []string{loadFolder + "/1.csv.gz", loadFolder + "/2.csv.gz", loadFolder + "/name with spaces+plus.csv.gz"}
+	manifest := manifests + "/source1/destination1/2026-12-21/tracks/u1/u1"
+	payload := prefix + "/rudder-test-payload/RS/validation1/2026-12-21/1.csv.gz"
+	others := []string{
+		loadObjects + "/tracks/source1/gen2-tracks/1.csv.gz",  // another load of the source
+		loadObjects + "/tracks/source1/gen1-tracks2/1.csv.gz", // gen1-tracks is a prefix of it
+		loadObjects + "/tracks/source1/1.csv.gz",              // in the folder of the source
+		loadObjects + "/tracks/source10/gen1-tracks/1.csv.gz", // source1 is a prefix of source10
+		loadObjects + "/users/source1/gen1-users/1.csv.gz",    // another table
+		manifests + "/source1/destination1/2026-12-21/tracks/u2/u2",
+		prefix + "/rudder-test-payload/RS/validation2/2026-12-21/1.csv.gz",
 	}
-	otherKeys := []string{
-		prefix + "/load-objects/tracks/source2/load1/1.csv.gz",
-		prefix + "/load-objects/tracks/source10/load1/1.csv.gz", // source1 is a prefix of source10
-		prefix + "/load-objects/users/source1/load1/1.csv.gz",
-		prefix + "/manifests/source2/destination1/date/tracks/u1/u2",
-		prefix + "/test-payload/RS/validation2/date/1.csv.gz",
-	}
-	for _, key := range slices.Concat(readKeys, otherKeys) {
+	all := slices.Concat(loadFiles, []string{manifest, payload}, others)
+	for _, key := range all {
 		_, err := owner.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("data")})
 		require.NoError(t, err)
 		t.Cleanup(func() {
@@ -196,63 +204,93 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+	virtualHosted := func(key string) string {
+		return fmt.Sprintf("https://%s.s3.%s.amazonaws.com%s", c.Bucket, c.Region, (&url.URL{Path: "/" + key}).EscapedPath())
+	}
+	pathStyle := func(key string) string {
+		return fmt.Sprintf("https://s3.%s.amazonaws.com/%s%s", c.Region, c.Bucket, (&url.URL{Path: "/" + key}).EscapedPath())
+	}
+	s3URL := func(key string) string { return "s3://" + c.Bucket + "/" + key }
 
-	policy, err := s3ReadPolicy(lo.Map(readKeys, func(key string, _ int) string {
-		return fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", c.Bucket, c.Region, key)
-	})...)
-	require.NoError(t, err)
-	// CI has no IRSA: GetFederationToken applies the policy to the test user as the web identity exchange does to a role.
-	sts := stsv2.New(stsv2.Options{Region: c.Region, Credentials: ownerCredentials})
-	output, err := sts.GetFederationToken(ctx, &stsv2.GetFederationTokenInput{
-		Name: aws.String("rudder-warehouse"), Policy: aws.String(policy), DurationSeconds: aws.Int32(900),
-	})
-	require.NoError(t, err)
-	limited := s3v2.New(s3v2.Options{Region: c.Region, Credentials: credentials.NewStaticCredentialsProvider(
-		*output.Credentials.AccessKeyId, *output.Credentials.SecretAccessKey, *output.Credentials.SessionToken,
-	)})
+	testCases := []struct {
+		name      string
+		locations []string // as the warehouse passes them
+		readable  []string
+	}{
+		{
+			name:      "copy from the folder of a sample load file",
+			locations: []string{virtualHosted(loadFiles[0])},
+			readable:  loadFiles,
+		},
+		{
+			name:      "copy with a manifest",
+			locations: append(lo.Map(loadFiles, func(key string, _ int) string { return s3URL(key) }), virtualHosted(manifest)),
+			readable:  append(slices.Clone(loadFiles), manifest),
+		},
+		{
+			name:      "validation",
+			locations: []string{pathStyle(payload)},
+			readable:  []string{payload},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy, err := s3ReadPolicy(tc.locations...)
+			require.NoError(t, err)
+			// CI has no IRSA: GetFederationToken applies the policy to the test user as the web identity exchange does to a role.
+			output, err := sts.GetFederationToken(ctx, &stsv2.GetFederationTokenInput{
+				Name: aws.String("rudder-warehouse"), Policy: aws.String(policy), DurationSeconds: aws.Int32(900),
+			})
+			require.NoError(t, err)
+			limited := s3v2.New(s3v2.Options{Region: c.Region, Credentials: credentials.NewStaticCredentialsProvider(
+				*output.Credentials.AccessKeyId, *output.Credentials.SecretAccessKey, *output.Credentials.SessionToken,
+			)})
 
-	get := func(key string) error {
-		output, err := limited.GetObject(ctx, &s3v2.GetObjectInput{Bucket: bucket, Key: aws.String(key)})
-		if err == nil {
-			_ = output.Body.Close()
-		}
-		return err
-	}
-	list := func(prefix string) (keys []string, err error) {
-		output, err := limited.ListObjectsV2(ctx, &s3v2.ListObjectsV2Input{Bucket: bucket, Prefix: aws.String(prefix)})
-		if err != nil {
-			return nil, err
-		}
-		for _, object := range output.Contents {
-			keys = append(keys, aws.ToString(object.Key))
-		}
-		return keys, nil
-	}
-	requireDenied := func(err error, action string) {
-		t.Helper()
-		apiErr, ok := errors.AsType[smithy.APIError](err)
-		require.True(t, ok, "%s: expected an API error, got %v", action, err)
-		require.Equal(t, "AccessDenied", apiErr.ErrorCode(), action)
-	}
+			get := func(key string) error {
+				output, err := limited.GetObject(ctx, &s3v2.GetObjectInput{Bucket: bucket, Key: aws.String(key)})
+				if err == nil {
+					_ = output.Body.Close()
+				}
+				return err
+			}
+			list := func(folder string) (keys []string, err error) {
+				output, err := limited.ListObjectsV2(ctx, &s3v2.ListObjectsV2Input{Bucket: bucket, Prefix: aws.String(folder)})
+				if err != nil {
+					return nil, err
+				}
+				return lo.Map(output.Contents, func(object s3types.Object, _ int) string { return aws.ToString(object.Key) }), nil
+			}
+			requireDenied := func(err error, action string) {
+				t.Helper()
+				apiErr, ok := errors.AsType[smithy.APIError](err)
+				require.True(t, ok, "%s: expected an API error, got %v", action, err)
+				require.Equal(t, "AccessDenied", apiErr.ErrorCode(), action)
+			}
 
-	for _, key := range readKeys {
-		require.NoError(t, get(key), key)
-		keys, err := list(path.Dir(path.Dir(key)) + "/") // all the policy allows to list
-		require.NoError(t, err, key)
-		require.Equal(t, []string{key}, keys)
+			for _, key := range tc.readable {
+				require.NoError(t, get(key), key)
+				keys, err := list(path.Dir(key) + "/")
+				require.NoError(t, err, key)
+				require.ElementsMatch(t, lo.Filter(tc.readable, func(k string, _ int) bool { return path.Dir(k) == path.Dir(key) }), keys, key)
 
-		_, err = limited.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("changed")})
-		requireDenied(err, "put "+key)
-		_, err = limited.DeleteObject(ctx, &s3v2.DeleteObjectInput{Bucket: bucket, Key: aws.String(key)})
-		requireDenied(err, "delete "+key)
-	}
-	for _, key := range otherKeys {
-		requireDenied(get(key), "get "+key)
-		_, err := list(path.Dir(key) + "/")
-		requireDenied(err, "list "+key)
-	}
-	for _, parent := range []string{prefix + "/", ""} { // "" is the whole bucket
-		_, err := list(parent)
-		requireDenied(err, "list parent "+parent)
+				_, err = limited.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("changed")})
+				requireDenied(err, "put "+key)
+				_, err = limited.DeleteObject(ctx, &s3v2.DeleteObjectInput{Bucket: bucket, Key: aws.String(key)})
+				requireDenied(err, "delete "+key)
+			}
+			for _, key := range lo.Without(all, tc.readable...) {
+				requireDenied(get(key), "get "+key)
+				_, err := list(path.Dir(key) + "/")
+				requireDenied(err, "list "+key)
+			}
+			for _, parent := range []string{
+				path.Dir(path.Dir(tc.readable[0])) + "/",
+				loadFolder, // without the slash it also matches gen1-tracks2
+				loadObjects + "/", prefix + "/", "",
+			} {
+				_, err := list(parent)
+				requireDenied(err, "list "+parent)
+			}
+		})
 	}
 }
