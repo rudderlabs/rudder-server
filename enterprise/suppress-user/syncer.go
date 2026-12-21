@@ -105,17 +105,23 @@ type Syncer struct {
 	defaultWorkspaceID string
 }
 
-// SyncLoop runs the sync loop until the provided context is done
-func (s *Syncer) SyncLoop(ctx context.Context) {
+// SyncLoop syncs right away and then once every poll interval, until the provided context is done.
+// If onFirstSync is not nil, it is called once, after the first successful sync.
+func (s *Syncer) SyncLoop(ctx context.Context, onFirstSync func()) {
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.Sync(ctx); err != nil {
+			s.log.Errorn("Failed to sync suppressions", obskit.Error(err))
+		} else if onFirstSync != nil {
+			onFirstSync()
+			onFirstSync = nil
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(s.pollIntervalFn()):
-		}
-		err := s.Sync(ctx)
-		if err != nil {
-			s.log.Errorn("Failed to sync suppressions", obskit.Error(err))
 		}
 	}
 }

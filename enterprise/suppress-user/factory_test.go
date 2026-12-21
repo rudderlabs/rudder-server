@@ -6,11 +6,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -21,8 +23,11 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/enterprise/suppress-user/internal/badgerdb"
 	"github.com/rudderlabs/rudder-server/enterprise/suppress-user/model"
+	mocksBackendConfig "github.com/rudderlabs/rudder-server/mocks/backend-config"
+	"github.com/rudderlabs/rudder-server/services/controlplane/identity"
 	"github.com/rudderlabs/rudder-server/services/diagnostics"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/types"
 )
 
 func TestSuppressionSetup(t *testing.T) {
@@ -86,6 +91,83 @@ func TestSuppressionSetup(t *testing.T) {
 			require.Nil(t, h.GetSuppressedUser("workspace-1", "user-1", "src-1"))
 		},
 	)
+}
+
+func TestSuppressionSetupWithoutBackupService(t *testing.T) {
+	setup := func(t *testing.T, maxSeedWait string, suppressions http.HandlerFunc) types.UserSuppression {
+		t.Helper()
+		srv := httptest.NewServer(suppressions)
+		t.Cleanup(srv.Close)
+		t.Setenv("SUPPRESS_USER_BACKEND_URL", srv.URL)
+		t.Setenv("RSERVER_BACKEND_CONFIG_REGULATIONS_MAX_SEED_WAIT", maxSeedWait)
+		dir, err := os.MkdirTemp("/tmp", "rudder-server")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		t.Setenv("RUDDER_TMPDIR", dir)
+
+		bc := mocksBackendConfig.NewMockBackendConfig(gomock.NewController(t))
+		bc.EXPECT().WaitForConfig(gomock.Any()).Return()
+		bc.EXPECT().Identity().Return(&identity.Workspace{WorkspaceID: "workspace-1"})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		f := Factory{EnterpriseToken: "token", Log: logger.NOP}
+		h, err := f.Setup(ctx, bc)
+		require.NoError(t, err)
+		return h
+	}
+	suppressed := func(w http.ResponseWriter, _ *http.Request) {
+		body, _ := jsonrs.Marshal(suppressionsResponse{
+			Items: []model.Suppression{{WorkspaceID: "workspace-1", UserID: "user-1", SourceIDs: []string{"src-1"}}},
+			Token: "token",
+		})
+		_, _ = w.Write(body)
+	}
+
+	for _, useBadgerDB := range []string{"true", "false"} {
+		t.Run("useBadgerDB="+useBadgerDB, func(t *testing.T) {
+			t.Setenv("RSERVER_BACKEND_CONFIG_REGULATIONS_USE_BADGER_DB", useBadgerDB)
+
+			t.Run("returns once the first sync is done", func(t *testing.T) {
+				start := time.Now()
+				h := setup(t, "1m", suppressed)
+				require.Less(t, time.Since(start), time.Minute)
+				require.NotNil(t, h.GetSuppressedUser("workspace-1", "user-1", "src-1"))
+			})
+
+			t.Run("returns after maxSeedWait if the first sync is slow", func(t *testing.T) {
+				release := make(chan struct{})
+				releaseOnce := sync.OnceFunc(func() { close(release) })
+				start := time.Now()
+				h := setup(t, "200ms", func(w http.ResponseWriter, r *http.Request) {
+					// The timeout keeps a failing test from blocking Setup and srv.Close forever.
+					select {
+					case <-release:
+					case <-time.After(10 * time.Second):
+					}
+					suppressed(w, r)
+				})
+				t.Cleanup(releaseOnce) // runs before srv.Close, which waits for the handler
+				elapsed := time.Since(start)
+				require.GreaterOrEqual(t, elapsed, 200*time.Millisecond)
+				require.Less(t, elapsed, 5*time.Second)
+				require.Nil(t, h.GetSuppressedUser("workspace-1", "user-1", "src-1"))
+
+				releaseOnce()
+				require.Eventually(t, func() bool {
+					return h.GetSuppressedUser("workspace-1", "user-1", "src-1") != nil
+				}, 5*time.Second, 10*time.Millisecond)
+			})
+
+			t.Run("waits up to maxSeedWait if the first sync fails", func(t *testing.T) {
+				start := time.Now()
+				setup(t, "200ms", func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte("{")) // fails the sync without the request being retried
+				})
+				require.GreaterOrEqual(t, time.Since(start), 200*time.Millisecond)
+			})
+		})
+	}
 }
 
 func httpHandler(t *testing.T, dir string) http.Handler {
