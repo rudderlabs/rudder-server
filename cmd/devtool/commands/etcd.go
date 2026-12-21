@@ -5,14 +5,10 @@ import (
 	"strings"
 
 	"github.com/alexeyco/simpletable"
-	"github.com/google/uuid"
 	"github.com/urfave/cli/v2"
 	etcd "go.etcd.io/etcd/client/v3"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
-
-	"github.com/rudderlabs/rudder-server/utils/misc"
-	"github.com/rudderlabs/rudder-server/utils/types/servermode"
 )
 
 var DefaultList []*cli.Command
@@ -27,18 +23,6 @@ func ETCD() *cli.Command {
 		Usage: "interact with etcd",
 		Subcommands: []*cli.Command{
 			{
-				Name:   "mode",
-				Usage:  "switch between normal and degraded mode of rudder-server",
-				Action: Mode,
-				Flags: []cli.Flag{
-					&cli.BoolFlag{
-						Name:  "no-wait",
-						Usage: "do not wait for the mode change to be acknowledged",
-					},
-				},
-				ArgsUsage: "[normal|degraded]",
-			},
-			{
 				Name:   "list",
 				Usage:  "list all key-values in etcd",
 				Action: List,
@@ -47,56 +31,6 @@ func ETCD() *cli.Command {
 	}
 
 	return c
-}
-
-func Mode(c *cli.Context) error {
-	if c.Args().Len() == 0 {
-		return fmt.Errorf("need to specify mode: normal or degraded")
-	}
-
-	mode := servermode.Mode(strings.ToUpper(c.Args().Get(0)))
-	if !mode.Valid() {
-		return fmt.Errorf("invalid mode: %s", mode)
-	}
-
-	endpoints := strings.Split(config.GetStringVar("127.0.0.1:2379", "ETCD_HOSTS"), `,`)
-	etcdClient, err := etcd.New(etcd.Config{
-		Endpoints: endpoints,
-		Context:   c.Context,
-	})
-	if err != nil {
-		return err
-	}
-
-	releaseName := config.GetReleaseName()
-	serverIndex := misc.GetInstanceID()
-
-	ackKey := fmt.Sprintf("ack-devtool/%s", uuid.New().String())
-	ackCh := etcdClient.Watch(c.Context, ackKey)
-
-	modeRequestKey := fmt.Sprintf("/%s/SERVER/%s/MODE", releaseName, serverIndex)
-	payload := fmt.Sprintf(`{"mode": %q, "ack_key": %q}`, mode, ackKey)
-	_, err = etcdClient.Put(c.Context, modeRequestKey, payload)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("mode request sent: %s -> %s \n", modeRequestKey, payload)
-
-	if c.Bool("no-wait") {
-		return nil
-	}
-
-	fmt.Print("waiting for ack: ")
-
-	resp := <-ackCh
-
-	if resp.Err() != nil {
-		return resp.Err()
-	}
-
-	fmt.Printf("%s\n", resp.Events[0].Kv.Value)
-
-	return nil
 }
 
 func List(c *cli.Context) error {

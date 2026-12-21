@@ -19,7 +19,7 @@ Router/BatchRouter → 90+ destinations and warehouses. Segment API-compatible. 
 | Task                    | Command                                                       | Notes                                                                  |
 |-------------------------|---------------------------------------------------------------|------------------------------------------------------------------------|
 | Build                   | `make build`                                                  | Also builds `wait-for-go` and `regulation-worker`                      |
-| Run                     | `make run` (`go run main.go`)                                 | `make run-mt` for multi-tenant via devtool+etcd                        |
+| Run                     | `make run` (`go run main.go`)                                 | `make run-mt` for the multi-tenant deployment type                     |
 | Format                  | `make fmt`                                                    | gofumpt + gci + matrixchecker; CI fails on `git diff` after this       |
 | Lint                    | `make lint`                                                   | golangci-lint v2.14.0 + actionlint + `make sec` (gitleaks, govulncheck) |
 | Test (all)              | `make test`                                                   | gotestsum, `-p=1 -failfast -shuffle=on`, 15m timeout                   |
@@ -92,7 +92,7 @@ sql/                        SQL migration files (golang-migrate) — never delet
 | Warehouse staging pipeline changes       | `warehouse/.cursor/docs/staging-file-flow.md`          |
 | OAuth destination flows                  | `services/oauth/README.md`                             |
 | Gateway API contract                     | `gateway/openapi.yaml`                                 |
-| Dev tooling (etcd modes, sending events) | `cmd/devtool/README.md`                                |
+| Dev tooling (etcd keys, sending events)  | `cmd/devtool/README.md`                                |
 
 <!-- AGENTS-GENERATED:END golden-samples -->
 

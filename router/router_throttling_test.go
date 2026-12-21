@@ -157,7 +157,6 @@ func Test_RouterThrottling(t *testing.T) {
 	t.Setenv("RSERVER_JOBS_DB_BACKUP_ENABLED", "false")
 	t.Setenv("RUDDER_TMPDIR", rudderTmpDir)
 	t.Setenv("DEST_TRANSFORM_URL", transformerContainer.TransformerURL)
-	t.Setenv("RSERVER_MODE", "normal")
 	t.Setenv("RSERVER_ROUTER_WEBHOOK_ISOLATE_DEST_ID", "true")
 	t.Setenv("RSERVER_ROUTER_JOB_QUERY_BATCH_SIZE", "1000")
 	t.Setenv("RSERVER_ROUTER_THROTTLER_WEBHOOK_LIMIT", "20")

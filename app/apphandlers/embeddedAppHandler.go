@@ -16,7 +16,6 @@ import (
 	"github.com/rudderlabs/rudder-schemas/go/stream"
 
 	"github.com/rudderlabs/rudder-server/app"
-	"github.com/rudderlabs/rudder-server/app/cluster"
 	"github.com/rudderlabs/rudder-server/archiver"
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/gateway"
@@ -206,9 +205,8 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 
 	pendingEventsRegistry := rmetrics.NewPendingEventsRegistry()
 
-	// This separate gateway db is created just to be used with gateway because in case of degraded mode,
-	// the earlier created gwDb (which was created to be used mainly with processor) will not be running, and it
-	// will cause issues for gateway because gateway is supposed to receive jobs even in degraded mode.
+	// The gateway writes through its own gateway db, because the gateway db of the processing components only
+	// runs while they run, and they don't run when enableProcessor or enableRouter is false.
 	gwWOHandle := jobsdb.NewForWrite(
 		"gw",
 		jobsdb.WithClearDB(options.ClearDB),
@@ -330,17 +328,11 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 		schemaForwarder = schema_forwarder.NewAbortingForwarder(terminalErrFn, eschRWDB, logger.NewLogger().Child("jobs_forwarder"), config, statsFactory)
 	}
 
-	modeProvider, err := resolveModeProvider(a.log, deploymentType)
-	if err != nil {
-		return err
-	}
-
 	// setup partition migrator
 	ppmSetup, err := setupProcessorPartitionMigrator(ctx, shutdownFn, jobsdbPool, priorityPool, maintenancePool,
 		config, statsFactory,
 		gwRODB, gwWODB,
 		rtRWDB, brtRWDB, procRWDB,
-		modeProvider.EtcdClient,
 	)
 	defer ppmSetup.Finally() // always run finally to clean up resources regardless of error
 	if err != nil {
@@ -423,19 +415,18 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 	}
 	rt := routerManager.New(rtFactory, brtFactory, backendconfig.DefaultBackendConfig, logger.NewLogger())
 
-	dm := cluster.Dynamic{
-		Provider:          modeProvider,
-		GatewayDB:         gwRODB,
-		RouterDB:          rtRWDB,
-		BatchRouterDB:     brtRWDB,
-		ProcessorDB:       procRWDB,
-		EventSchemaDB:     eschRWDB,
-		ArchivalDB:        arcRWDB,
-		PartitionMigrator: partitionMigrator,
-		Processor:         proc,
-		Router:            rt,
-		SchemaForwarder:   schemaForwarder,
-		Archiver: archiver.New(
+	components := serverComponents{
+		gatewayDB:         gwRODB,
+		routerDB:          rtRWDB,
+		batchRouterDB:     brtRWDB,
+		processorDB:       procRWDB,
+		eventSchemaDB:     eschRWDB,
+		archivalDB:        arcRWDB,
+		partitionMigrator: partitionMigrator,
+		processor:         proc,
+		router:            rt,
+		schemaForwarder:   schemaForwarder,
+		archiver: archiver.New(
 			arcRWDB,
 			fileUploaderProvider,
 			config,
@@ -487,7 +478,7 @@ func (a *embeddedApp) StartRudderCore(ctx context.Context, shutdownFn func(), op
 		// This should happen only after setupDatabaseTables() is called and journal table migrations are done
 		// because if this start before that then there might be a case when ReadDB will try to read the owner table
 		// which gets created after either Write or ReadWrite DB is created.
-		return dm.Run(ctx)
+		return components.run(ctx, config, a.log, statsFactory)
 	})
 
 	g.Go(func() error {

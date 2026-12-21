@@ -203,7 +203,6 @@ func RouterIsolationScenario(t testing.TB, spec *RtIsolationScenarioSpec) (overa
 	config.Set("Gateway.webPort", gatewayPort)
 	config.Set("Gateway.adminWebPort", adminPort)
 	config.Set("Profiler.Enabled", false)
-	config.Set("forceStaticModeProvider", true)
 	config.Set("DEPLOYMENT_TYPE", string(deployment.MultiTenantType))
 	config.Set("WORKSPACE_NAMESPACE", "rt_isolation_test")
 	config.Set("HOSTED_SERVICE_SECRET", "rt_isolation_secret")

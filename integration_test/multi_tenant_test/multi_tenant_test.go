@@ -19,7 +19,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/ory/dockertest/v3"
 	"github.com/stretchr/testify/require"
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -73,7 +72,6 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 		etcdContainer        *thEtcd.Resource
 		postgresContainer    *postgres.Resource
 		transformerContainer *transformertest.Resource
-		serverInstanceID     = "1"
 		workspaceNamespace   = "test-workspace-namespace"
 
 		hostedServiceSecret = "service-secret"
@@ -199,7 +197,6 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 	}()
 	t.Cleanup(func() { cancel(); <-done })
 
-	// The Gateway will not become healthy until we trigger a valid configuration via ETCD
 	healthEndpoint := fmt.Sprintf("http://localhost:%d/health", httpPort)
 	resp, err := http.Get(healthEndpoint)
 	require.ErrorContains(t, err, "connection refused")
@@ -253,70 +250,14 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 			require.Equal(t, "messageId_1", m["messageId"])
 		}
 
-		// Only the Gateway is running, so we don't expect any destinations to be hit.
-		require.Empty(t, webhook.Requests(), "webhook should have no requests because there is no processor")
-	})
-
-	if appType == app.EMBEDDED {
-		// Triger normal mode for the processor to start
-		t.Run("switch to normal mode", func(t *testing.T) {
-			serverModeReqKey := getETCDServerModeReqKey(releaseName, serverInstanceID)
-			t.Logf("Server mode ETCD key: %s", serverModeReqKey)
-
-			_, err := etcdContainer.Client.Put(ctx, serverModeReqKey, `{"mode":"NORMAL","ack_key":"test-ack/normal"}`)
-			require.NoError(t, err)
-			t.Log("Triggering degraded mode")
-
-			select {
-			case ack := <-etcdContainer.Client.Watch(ctx, "test-ack/", clientv3.WithPrefix(), clientv3.WithRev(1)):
-				require.Len(t, ack.Events, 1)
-				require.Equal(t, "test-ack/normal", string(ack.Events[0].Kv.Key))
-				require.Equal(t, `{"status":"NORMAL"}`, string(ack.Events[0].Kv.Value))
-			case <-time.After(60 * time.Second):
-				t.Fatal("Timeout waiting for server-mode test-ack")
-			}
-			sendEventsToGateway(t, httpPort, writeKey)
-			t.Cleanup(cleanupGwJobs)
-			t.Logf("Message sent to gateway")
+		if appType == app.EMBEDDED {
 			require.Eventually(t, func() bool {
-				pgcont := postgresContainer
-				_ = pgcont.Port
 				return len(webhook.Requests()) == 1
-			}, 60*time.Second, 100*time.Millisecond)
-		})
-
-		// Trigger degraded mode, the Gateway should still work
-		t.Run("switch to degraded mode", func(t *testing.T) {
-			serverModeReqKey := getETCDServerModeReqKey(releaseName, serverInstanceID)
-			t.Logf("Server mode ETCD key: %s", serverModeReqKey)
-
-			_, err := etcdContainer.Client.Put(ctx, serverModeReqKey, `{"mode":"DEGRADED","ack_key":"test-ack-2/2"}`)
-			require.NoError(t, err)
-			t.Log("Triggering degraded mode")
-
-			select {
-			case ack := <-etcdContainer.Client.Watch(ctx, "test-ack-2/", clientv3.WithPrefix(), clientv3.WithRev(1)):
-				require.Len(t, ack.Events, 1)
-				require.Equal(t, "test-ack-2/2", string(ack.Events[0].Kv.Key))
-				require.Equal(t, `{"status":"DEGRADED"}`, string(ack.Events[0].Kv.Value))
-			case <-time.After(60 * time.Second):
-				t.Fatal("Timeout waiting for server-mode test-ack-2")
-			}
-
-			sendEventsToGateway(t, httpPort, writeKey)
-			t.Cleanup(cleanupGwJobs)
-			var count int
-			err = postgresContainer.DB.QueryRowContext(ctx,
-				"SELECT COUNT(*) FROM gw_jobs_1 WHERE workspace_id = $1", workspaceID,
-			).Scan(&count)
-			require.NoError(t, err)
-			require.Equal(t, 1, count)
-		})
-	}
-}
-
-func getETCDServerModeReqKey(releaseName, instance string) string {
-	return fmt.Sprintf("/%s/SERVER/%s/MODE", releaseName, instance)
+			}, 60*time.Second, 100*time.Millisecond, "the event should be delivered to the webhook destination")
+		} else {
+			require.Empty(t, webhook.Requests(), "webhook should have no requests because there is no processor")
+		}
+	})
 }
 
 func sendEventsToGateway(t *testing.T, httpPort int, writeKey string) {
