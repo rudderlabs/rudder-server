@@ -22,6 +22,7 @@ import (
 	"github.com/rudderlabs/rudder-server/jobsdb"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	warehouseintegrationsmanager "github.com/rudderlabs/rudder-server/warehouse/integrations/manager"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
@@ -585,6 +586,10 @@ func (m *Manager) writerForTable(ctx context.Context, cfg destConfig, tableName 
 	}
 
 	m.logger.Infon("Creating table stream writer for table", logger.NewStringField("table", tableName))
+
+	if err := testconfig.CheckGoogleCredentials(m.appConfig, m.statsFactory, testconfig.DestOf(m.destination), cfg.Credentials); err != nil {
+		return nil, err
+	}
 
 	tableStreamWriter, err := m.streamWriterFactory.NewTableStreamWriter(context.WithoutCancel(ctx), cfg, tableName, schema)
 	if err != nil {
