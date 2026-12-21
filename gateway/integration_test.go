@@ -228,8 +228,10 @@ func testGatewayByAppType(t *testing.T, appType, rsBinaryPath string) {
 			require.Equal(t, "messageId_1", m["messageId"])
 		}
 
-		// Only the Gateway is running, so we don't expect any destinations to be hit.
-		require.Empty(t, webhook.Requests(), "webhook should have no requests because there is no processor")
+		if appType == app.GATEWAY {
+			// The gateway app runs no processor, so no destination is hit.
+			require.Empty(t, webhook.Requests(), "webhook should have no requests because there is no processor")
+		}
 	})
 
 	if appType == app.EMBEDDED {
