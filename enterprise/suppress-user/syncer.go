@@ -115,22 +115,33 @@ type Syncer struct {
 	defaultWorkspaceID   string
 }
 
+// slowSyncThreshold is how long a sync can take before SyncLoop logs it as slow.
+const slowSyncThreshold = time.Minute
+
 // SyncLoop syncs right away and then once every poll interval, until the provided context is done.
 // Until a sync succeeds, failed syncs are retried every initial retry interval, or every poll interval if it is shorter.
 // If onFirstSync is not nil, it is called once, after the first successful sync.
 func (s *Syncer) SyncLoop(ctx context.Context, onFirstSync func()) {
 	var synced bool
+	loopStart := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.Sync(ctx); err != nil {
-			s.log.Errorn("Failed to sync suppressions", obskit.Error(err))
-		} else if !synced {
+		start := time.Now()
+		err := s.Sync(ctx)
+		elapsed := time.Since(start)
+		switch {
+		case err != nil:
+			s.log.Errorn("Failed to sync suppressions", logger.NewDurationField("elapsed", elapsed), obskit.Error(err))
+		case !synced:
 			synced = true
+			s.log.Infon("First suppression sync succeeded", logger.NewDurationField("elapsed", time.Since(loopStart)))
 			if onFirstSync != nil {
 				onFirstSync()
 			}
+		case elapsed > slowSyncThreshold:
+			s.log.Warnn("Slow suppression sync", logger.NewDurationField("elapsed", elapsed))
 		}
 		wait := s.pollIntervalFn()
 		if !synced {
