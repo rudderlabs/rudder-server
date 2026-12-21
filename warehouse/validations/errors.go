@@ -1,0 +1,165 @@
+package validations
+
+import (
+	"context"
+	"crypto/tls"
+	"database/sql/driver"
+	"errors"
+	"io"
+	"io/fs"
+	"net"
+	"slices"
+
+	"cloud.google.com/go/auth"
+	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/lib/pq"
+	mssql "github.com/microsoft/go-mssqldb"
+	"golang.org/x/oauth2"
+
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	whclickhouse "github.com/rudderlabs/rudder-server/warehouse/integrations/clickhouse"
+	"github.com/rudderlabs/rudder-server/warehouse/integrations/tunnelling"
+	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
+)
+
+// Errors returned to the caller in place of connection errors. The caller chooses the host, so the original error
+// would tell them what is listening on it, or relay its response.
+var (
+	errUnreachable    = errors.New("unable to reach the host: check the host, port and network access")
+	errTimeout        = errors.New("connection timeout")
+	errTLS            = errors.New("unable to establish a TLS connection: check the SSL settings")
+	errAuthentication = errors.New("authentication failed: check the credentials")
+	errDatabase       = errors.New("database does not exist or is not accessible")
+	errConnection     = errors.New("unable to connect to the warehouse: check the host, port, credentials and SSL settings")
+)
+
+// hostDestTypes are the destinations that connect to a host and port of the customer's choice.
+var hostDestTypes = map[string]struct{}{
+	warehouseutils.POSTGRES:     {},
+	warehouseutils.RS:           {},
+	warehouseutils.MSSQL:        {},
+	warehouseutils.AzureSynapse: {},
+	warehouseutils.CLICKHOUSE:   {},
+}
+
+// settingErrors describe the caller's own settings in fixed messages, so they are kept.
+var settingErrors = []error{
+	whclickhouse.ErrInvalidPartitionType,
+	tunnelling.ErrMissingKey,
+	tunnelling.ErrUnexpectedType,
+	tunnelling.ErrEncodingDSN,
+	tunnelling.ErrOpeningTunnel,
+	tunnelling.ErrSSHHostNotFound,
+	tunnelling.ErrSSHUnreachable,
+	tunnelling.ErrSSHAuthFailed,
+	tunnelling.ErrSSHInvalidKey,
+}
+
+// warehouseError marks an error of the calls that connect to the warehouse: the setup, and the first call of a step.
+type warehouseError struct {
+	err        error
+	connecting bool // the call does nothing but connect
+}
+
+func (e *warehouseError) Error() string { return e.err.Error() }
+func (e *warehouseError) Unwrap() error { return e.err }
+
+// publicError returns the error to show for a failed step. Connection errors are replaced by fixed messages; errors
+// of a warehouse or bucket that was reached, such as missing permissions, are kept.
+func publicError(destType string, err error) error {
+	if known := connectionError(err); known != nil {
+		return known
+	}
+	whErr, ok := errors.AsType[*warehouseError](err)
+	if !ok {
+		return err
+	}
+	if _, ok := hostDestTypes[destType]; !ok {
+		return err
+	}
+	if slices.ContainsFunc(settingErrors, func(target error) bool { return errors.Is(err, target) }) {
+		return err
+	}
+	// The drivers report many handshake failures as plain strings, so anything that isn't a server error is one.
+	if whErr.connecting || !isServerError(err) {
+		return errConnection
+	}
+	return err
+}
+
+func isServerError(err error) bool {
+	if _, ok := errors.AsType[*pq.Error](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[mssql.Error](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[*clickhouse.Exception](err)
+	return ok
+}
+
+// connectionError returns the fixed message for a recognised connection error, or nil.
+func connectionError(err error) error {
+	// Token exchange errors contain the response body, and can be wrapped in a net.Error.
+	if _, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
+		return errAuthentication
+	}
+	if _, ok := errors.AsType[*auth.Error](err); ok {
+		return errAuthentication
+	}
+	if isServerError(err) {
+		return serverConnectionError(err)
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return errTLS
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return errTLS
+	}
+	if errors.Is(err, pq.ErrSSLNotSupported) {
+		return errTLS
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errTimeout
+	}
+	// The syscall.Errno of a local file error is a net.Error too.
+	if _, ok := errors.AsType[*fs.PathError](err); ok {
+		return nil
+	}
+	if _, ok := errors.AsType[net.Error](err); ok ||
+		errors.Is(err, privateip.ErrDenied) ||
+		errors.Is(err, driver.ErrBadConn) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return errUnreachable
+	}
+	return nil
+}
+
+// serverConnectionError returns the fixed message for a server's refusal to open a session, or nil.
+func serverConnectionError(err error) error {
+	if pqErr, ok := errors.AsType[*pq.Error](err); ok {
+		switch pqErr.Code.Class() {
+		case "28": // invalid authorization
+			return errAuthentication
+		case "3D": // invalid catalog name
+			return errDatabase
+		}
+	}
+	if msErr, ok := errors.AsType[mssql.Error](err); ok {
+		switch msErr.Number {
+		case 18456: // login failed
+			return errAuthentication
+		case 4060: // cannot open database
+			return errDatabase
+		}
+	}
+	if chErr, ok := errors.AsType[*clickhouse.Exception](err); ok {
+		switch chErr.Code {
+		case 192, 193, 194, 516: // UNKNOWN_USER, WRONG_PASSWORD, REQUIRED_PASSWORD, AUTHENTICATION_FAILED
+			return errAuthentication
+		case 81: // UNKNOWN_DATABASE
+			return errDatabase
+		}
+	}
+	return nil
+}
