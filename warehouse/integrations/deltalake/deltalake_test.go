@@ -441,12 +441,6 @@ func TestIntegration(t *testing.T) {
 				configOverride: map[string]any{
 					"useRudderStorage": true,
 					"useSTSTokens":     true,
-					"bucketName":       "",
-					"accessKeyID":      "",
-					"accessKey":        "",
-					"accountName":      "",
-					"accountKey":       "",
-					"containerName":    "",
 					"bucketProvider":   "S3",
 				},
 				additionalEnvs: func(_ *testing.T, destinationID string) map[string]string {
@@ -468,12 +462,6 @@ func TestIntegration(t *testing.T) {
 				configOverride: map[string]any{
 					"useRudderStorage": true,
 					"useSTSTokens":     true,
-					"bucketName":       "",
-					"accessKeyID":      "",
-					"accessKey":        "",
-					"accountName":      "",
-					"accountKey":       "",
-					"containerName":    "",
 					"bucketProvider":   "S3",
 				},
 				additionalEnvs: func(t *testing.T, _ string) map[string]string {

@@ -113,23 +113,25 @@ func TestIntegration(t *testing.T) {
 	uuidTSSQL := "formatDateTime(uuid_ts, '%Y-%m-%d')"
 
 	t.Run("Events flow (single mode)", func(t *testing.T) {
+		verifyDefaultPartition := func(t *testing.T, db *sql.DB) {
+			t.Helper()
+			rows := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(
+				`SELECT partition_key FROM system.tables WHERE database = '%s' AND name = 'identifies';`, database,
+			))
+			require.Len(t, rows, 1)
+			require.Len(t, rows[0], 1)
+			require.Equal(t, "toDate(received_at)", rows[0][0])
+		}
+
 		testCases := []struct {
 			name            string
 			configOverride  map[string]any
 			verifyPartition func(t *testing.T, db *sql.DB)
 		}{
 			{
-				name:           "No Partition Type specified",
-				configOverride: map[string]any{},
-				verifyPartition: func(t *testing.T, db *sql.DB) {
-					t.Helper()
-					rows := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(
-						`SELECT partition_key FROM system.tables WHERE database = '%s' AND name = 'identifies';`, database,
-					))
-					require.Len(t, rows, 1)
-					require.Len(t, rows[0], 1)
-					require.Equal(t, "toDate(received_at)", rows[0][0])
-				},
+				name:            "No Partition Type specified",
+				configOverride:  map[string]any{},
+				verifyPartition: verifyDefaultPartition,
 			},
 			{
 				name: "Partition Type: day",
@@ -197,7 +199,7 @@ func TestIntegration(t *testing.T) {
 					"useRudderStorage": true,
 					"bucketProvider":   whutils.S3,
 				},
-				verifyPartition: func(*testing.T, *sql.DB) {},
+				verifyPartition: verifyDefaultPartition,
 			},
 		}
 

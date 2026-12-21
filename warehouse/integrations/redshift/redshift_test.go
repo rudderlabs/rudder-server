@@ -246,9 +246,6 @@ func TestIntegration(t *testing.T) {
 					"user":             credentials.UserName,
 					"password":         credentials.Password,
 					"useRudderStorage": true,
-					"bucketName":       "",
-					"accessKeyID":      "",
-					"accessKey":        "",
 				},
 				additionalEnvs: func(_ *testing.T, destinationID string) map[string]string {
 					return map[string]string{
@@ -272,9 +269,6 @@ func TestIntegration(t *testing.T) {
 					"user":             credentials.UserName,
 					"password":         credentials.Password,
 					"useRudderStorage": true,
-					"bucketName":       "",
-					"accessKeyID":      "",
-					"accessKey":        "",
 				},
 				additionalEnvs: func(t *testing.T, _ string) map[string]string {
 					whth.LimitRudderStorageCredentials(t, credentials.BucketName, credentials.AccessKeyID, credentials.AccessKey)
@@ -876,9 +870,6 @@ func TestIntegration(t *testing.T) {
 
 			maps.Copy(dest.Config, map[string]any{
 				"useRudderStorage": true,
-				"bucketName":       "",
-				"accessKeyID":      "",
-				"accessKey":        "",
 			})
 			whth.VerifyConfigurationTest(t, dest)
 		})
