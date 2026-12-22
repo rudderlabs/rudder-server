@@ -46,7 +46,7 @@ type Clickhouse struct {
 	// TemporaryS3Cred mints the short-lived credentials the copy engine hands
 	// to the s3 table function. New points it at the shared helper, which
 	// reaches AWS; a test can point it somewhere closer.
-	TemporaryS3Cred func(destination *backendconfig.DestinationT, readLocations ...string) (string, string, string, error)
+	TemporaryS3Cred func(destination *backendconfig.DestinationT, readLocation string, moreReadLocations ...string) (string, string, string, error)
 
 	conf   *config.Config
 	logger logger.Logger

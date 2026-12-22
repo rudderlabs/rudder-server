@@ -2,6 +2,7 @@ package testhelper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -114,7 +115,14 @@ func readsLeafFoldersOnly(ctx context.Context, bucket, policy string, accessKeyI
 	if region := string(location.LocationConstraint); region != "" {
 		limited = s3v2.New(limited.Options(), func(o *s3v2.Options) { o.Region = region })
 	}
-	for _, prefix := range p.Statement[0].Condition.StringLike.Prefix {
+	var prefixes []string // from any statement, as their order is s3ReadPolicy's choice
+	for _, statement := range p.Statement {
+		prefixes = append(prefixes, statement.Condition.StringLike.Prefix...)
+	}
+	if len(prefixes) == 0 {
+		return errors.New("the policy names no folder to list")
+	}
+	for _, prefix := range prefixes {
 		folder := strings.TrimSuffix(prefix, "*") + "/"
 		output, err := limited.ListObjectsV2(ctx, &s3v2.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(folder), Delimiter: aws.String("/")})
 		if err != nil {

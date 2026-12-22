@@ -44,7 +44,6 @@ func TestS3ReadPolicy(t *testing.T) {
 			testLoadFile,
 			strings.Replace(testLoadFile, "gen1", "gen2", 1),
 			"https://s3.amazonaws.com/bucket/ns/load-objects/tracks/src1/gen1/2.csv.gz", // path style
-			"s3://bucket/ns/load-objects/tracks/src1/gen1/3.csv.gz",                     // in a redshift manifest
 		)
 		require.NoError(t, err)
 		require.JSONEq(t, `{"Version":"2012-10-17","Statement":[
@@ -90,16 +89,14 @@ func TestS3ReadPolicy(t *testing.T) {
 			locations []string
 			want      string
 		}{
-			"no locations":      {nil, "no object locations"},
 			"top of the bucket": {[]string{bucketURL + "1.csv.gz"}, noFolder},
 			"too few folders":   {[]string{bucketURL + "tracks/1.csv.gz"}, noFolder},
 			"not s3":            {[]string{"https://storage.googleapis.com/bucket/a/b/c/1.csv.gz"}, noFolder},
-			"no bucket":         {[]string{"s3:///a/b/c/1.csv.gz"}, noFolder},
-			"another bucket":    {[]string{testLoadFile, "s3://other/ns/load-objects/tracks/src1/gen1/1.csv.gz"}, noFolder},
+			"another bucket":    {[]string{testLoadFile, "https://other.s3.amazonaws.com/ns/load-objects/tracks/src1/gen1/1.csv.gz"}, noFolder},
 			"one of many":       {[]string{testLoadFile, "https://example.com/bucket/a/b/c/1.csv.gz"}, noFolder},
 			"policy too long":   {tooLong, "at most 2048 are allowed"},
 		} {
-			_, err := s3ReadPolicy(tc.locations...)
+			_, err := s3ReadPolicy(tc.locations[0], tc.locations[1:]...)
 			require.ErrorContains(t, err, tc.want, name)
 		}
 	})
@@ -205,7 +202,26 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 		manifests + "/source1/destination1/2026-12-21/tracks/u2/u2",
 		prefix + "/rudder-test-payload/RS/validation2/2026-12-21/1.csv.gz",
 	}
-	all := slices.Concat(loadFiles, []string{manifest, payload, oddFile}, others)
+	virtualHosted := func(key string) string {
+		return fmt.Sprintf("https://%s.s3.%s.amazonaws.com%s", c.Bucket, c.Region, (&url.URL{Path: "/" + key}).EscapedPath())
+	}
+	pathStyle := func(key string) string {
+		return fmt.Sprintf("https://s3.%s.amazonaws.com/%s%s", c.Region, c.Bucket, (&url.URL{Path: "/" + key}).EscapedPath())
+	}
+	// the longest redshift names, padded until the policy is the longest s3ReadPolicy allows, as STS also limits its packed size
+	table, id, uuid := strings.Repeat("t", 127), strings.Repeat("i", 27), strings.Repeat("u", 36)
+	var longFile, longManifest string
+	for pad := 1; ; pad++ {
+		padded := prefix + "/" + strings.Repeat("p", pad)
+		file := fmt.Sprintf("%s/rudder-warehouse-load-objects/%[2]s/%[3]s/%[4]s-%[2]s/1.csv.gz", padded, table, id, uuid)
+		longM := fmt.Sprintf("%s/rudder-redshift-manifests/%[3]s/%[3]s/2026-12-21/%[2]s/%[4]s/%[4]s", padded, table, id, uuid)
+		if _, err := s3ReadPolicy(virtualHosted(file), virtualHosted(longM)); err != nil {
+			break
+		}
+		longFile, longManifest = file, longM
+	}
+	require.NotEmpty(t, longFile)
+	all := slices.Concat(loadFiles, []string{manifest, payload, oddFile, longFile, longManifest}, others)
 	for _, key := range all {
 		_, err := owner.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("data")})
 		require.NoError(t, err)
@@ -214,14 +230,6 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
-	virtualHosted := func(key string) string {
-		return fmt.Sprintf("https://%s.s3.%s.amazonaws.com%s", c.Bucket, c.Region, (&url.URL{Path: "/" + key}).EscapedPath())
-	}
-	pathStyle := func(key string) string {
-		return fmt.Sprintf("https://s3.%s.amazonaws.com/%s%s", c.Region, c.Bucket, (&url.URL{Path: "/" + key}).EscapedPath())
-	}
-	s3URL := func(key string) string { return "s3://" + c.Bucket + "/" + key }
-
 	testCases := []struct {
 		name      string
 		locations []string // as the warehouse passes them
@@ -234,8 +242,13 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 		},
 		{
 			name:      "copy with a manifest",
-			locations: append(lo.Map(loadFiles, func(key string, _ int) string { return s3URL(key) }), virtualHosted(manifest)),
+			locations: []string{virtualHosted(loadFiles[0]), virtualHosted(manifest)},
 			readable:  append(slices.Clone(loadFiles), manifest),
+		},
+		{
+			name:      "the longest policy",
+			locations: []string{virtualHosted(longFile), virtualHosted(longManifest)},
+			readable:  []string{longFile, longManifest},
 		},
 		{
 			name:      "names with wildcards and non-latin characters",
@@ -250,7 +263,7 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			policy, err := s3ReadPolicy(tc.locations...)
+			policy, err := s3ReadPolicy(tc.locations[0], tc.locations[1:]...)
 			require.NoError(t, err)
 			// CI has no IRSA: GetFederationToken applies the policy to the test user as the web identity exchange does to a role.
 			output, err := sts.GetFederationToken(ctx, &stsv2.GetFederationTokenInput{

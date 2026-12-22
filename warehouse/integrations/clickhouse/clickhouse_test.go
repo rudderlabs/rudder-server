@@ -62,7 +62,8 @@ func TestIntegration(t *testing.T) {
 	whutils.Init()
 
 	// rudder storage is always AWS S3, so MinIO cannot stand in for it: only its case needs the secret
-	s3Secret, s3SecretSet := os.LookupEnv(testS3Key)
+	s3Secret := os.Getenv(testS3Key)
+	s3SecretSet := s3Secret != ""
 	if !s3SecretSet && os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
 		t.Fatalf("%s environment variable not set", testS3Key)
 	}
@@ -1125,7 +1126,7 @@ func TestIntegration(t *testing.T) {
 					// of the same shape for its own users and validates the
 					// token on the way back in, so the fourth argument of the s3
 					// table function is covered without leaving the compose.
-					chv2.TemporaryS3Cred = func(*backendconfig.DestinationT, ...string) (string, string, string, error) {
+					chv2.TemporaryS3Cred = func(*backendconfig.DestinationT, string, ...string) (string, string, string, error) {
 						return minioTemporaryCredentials()
 					}
 				}

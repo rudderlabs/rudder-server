@@ -678,10 +678,10 @@ func CreateAWSSessionConfig(destination *backendconfig.DestinationT, serviceName
 	}, nil
 }
 
-// GetTemporaryS3Cred returns the short-lived credentials a warehouse COPY reads readLocations with. They are
-// written into SQL that goes to a host the workspace chooses, so while Warehouse.scopeS3Credentials is on,
-// credentials for rudder storage read nothing but the folders of readLocations (see s3ReadPolicy).
-func GetTemporaryS3Cred(destination *backendconfig.DestinationT, readLocations ...string) (string, string, string, error) {
+// GetTemporaryS3Cred returns the short-lived credentials a warehouse COPY reads the given locations with. They
+// are written into SQL that goes to a host the workspace chooses, so while Warehouse.scopeS3Credentials is on,
+// credentials for rudder storage read nothing but the folders of those locations (see s3ReadPolicy).
+func GetTemporaryS3Cred(destination *backendconfig.DestinationT, readLocation string, moreReadLocations ...string) (string, string, string, error) {
 	sessionConfig, err := CreateAWSSessionConfig(destination, s3v2.ServiceID)
 	if err != nil {
 		return "", "", "", err
@@ -707,7 +707,7 @@ func GetTemporaryS3Cred(destination *backendconfig.DestinationT, readLocations .
 	rudderStorage := misc.IsConfiguredToUseRudderObjectStorage(destination.Config)
 	if rudderStorage && scopeS3Credentials.Load() {
 		// creating the config fails for anything but IRSA, which cannot be limited this way
-		if sessionConfig.SessionPolicy, err = s3ReadPolicy(readLocations...); err != nil {
+		if sessionConfig.SessionPolicy, err = s3ReadPolicy(readLocation, moreReadLocations...); err != nil {
 			return "", "", "", err
 		}
 	}

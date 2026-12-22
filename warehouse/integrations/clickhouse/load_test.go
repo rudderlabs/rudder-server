@@ -3,7 +3,6 @@ package clickhouse
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
@@ -33,9 +32,9 @@ func TestCredentialsV2(t *testing.T) {
 		ch.Warehouse = model.Warehouse{
 			Destination: backendconfig.DestinationT{Config: destConfig},
 		}
-		ch.TemporaryS3Cred = func(_ *backendconfig.DestinationT, readLocations ...string) (string, string, string, error) {
-			if !slices.Equal([]string{loadFile}, readLocations) {
-				return "", "", "", fmt.Errorf("credentials minted for other objects: %v", readLocations)
+		ch.TemporaryS3Cred = func(_ *backendconfig.DestinationT, readLocation string, more ...string) (string, string, string, error) {
+			if readLocation != loadFile || len(more) > 0 {
+				return "", "", "", fmt.Errorf("credentials minted for other objects: %v %v", readLocation, more)
 			}
 			return "tempKey", "tempSecret", "tempToken", nil
 		}
@@ -90,7 +89,7 @@ func TestCredentialsV2(t *testing.T) {
 
 	t.Run("minting failure is reported", func(t *testing.T) {
 		ch := newCH(warehouseutils.S3, map[string]any{})
-		ch.TemporaryS3Cred = func(*backendconfig.DestinationT, ...string) (string, string, string, error) {
+		ch.TemporaryS3Cred = func(*backendconfig.DestinationT, string, ...string) (string, string, string, error) {
 			return "", "", "", errMinting
 		}
 
@@ -100,7 +99,7 @@ func TestCredentialsV2(t *testing.T) {
 
 	t.Run("minted credentials that came back empty are named", func(t *testing.T) {
 		ch := newCH(warehouseutils.S3, map[string]any{})
-		ch.TemporaryS3Cred = func(*backendconfig.DestinationT, ...string) (string, string, string, error) {
+		ch.TemporaryS3Cred = func(*backendconfig.DestinationT, string, ...string) (string, string, string, error) {
 			return "", "", "", nil
 		}
 

@@ -1462,11 +1462,6 @@ func TestIntegration(t *testing.T) {
 						return whutils.LoadFile{Location: uploadOutput.Location}
 					})
 					mockUploader := newMockUploader(t, loadFiles, tableName, schemaInUpload, schemaInWarehouse, whutils.LoadFileTypeCsv)
-					if tc.loadByFolderPath {
-						mockUploader.EXPECT().GetSampleLoadFileLocation(gomock.Any(), tableName).Return(loadFiles[0].Location, nil).Times(1)
-					} else {
-						mockUploader.EXPECT().GetSampleLoadFileLocation(gomock.Any(), tableName).Times(0)
-					}
 
 					c := config.New()
 					c.Set("Warehouse.redshift.loadByFolderPath", tc.loadByFolderPath)
@@ -1933,6 +1928,14 @@ func newMockUploader(
 	mockUploader.EXPECT().GetLoadFilesMetadata(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, options whutils.GetLoadFilesOptions) ([]whutils.LoadFile, error) {
 			return slices.Clone(loadFiles), nil
+		},
+	).AnyTimes()
+	mockUploader.EXPECT().GetSampleLoadFileLocation(gomock.Any(), tableName).DoAndReturn(
+		func(context.Context, string) (string, error) {
+			if len(loadFiles) == 0 {
+				return "", fmt.Errorf("no load file found for table:%s", tableName)
+			}
+			return loadFiles[0].Location, nil
 		},
 	).AnyTimes()
 	mockUploader.EXPECT().GetTableSchemaInUpload(tableName).Return(schemaInUpload).AnyTimes()
