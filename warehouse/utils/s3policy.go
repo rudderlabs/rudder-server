@@ -20,7 +20,8 @@ const maxSessionPolicyLen = 2048
 var policyLiteral = strings.NewReplacer("$", "${$}", "*", "${*}", "?", "${?}")
 
 // s3ReadPolicy returns an IAM session policy that only reads the folders of the given objects, which are the
-// folders a COPY reads: all load files of a table in an upload share one generation, so one folder.
+// folders a COPY reads: all load files of a table in an upload share one generation, so one folder. Identity
+// files of a source share one folder across uploads, so their credentials also read the older ones.
 func s3ReadPolicy(locations ...string) (string, error) {
 	if len(locations) == 0 {
 		return "", errors.New("s3 read policy: no object locations")

@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -485,8 +484,7 @@ func (idr *Identity) uploadFile(ctx context.Context, filePath string, txn *sqlmi
 		)
 		return err
 	}
-	// a folder per upload, as the load files have: credentials limited to it read no older identity files
-	output, err := uploader.Upload(ctx, outputFile, config.GetStringVar("rudder-warehouse-load-objects", "WAREHOUSE_BUCKET_LOAD_OBJECTS_FOLDER_NAME"), tableName, idr.warehouse.Source.ID, strconv.FormatInt(idr.uploadID, 10)+"-"+tableName)
+	output, err := uploader.Upload(ctx, outputFile, config.GetStringVar("rudder-warehouse-load-objects", "WAREHOUSE_BUCKET_LOAD_OBJECTS_FOLDER_NAME"), tableName, idr.warehouse.Source.ID, tableName)
 	if err != nil {
 		return err
 	}
