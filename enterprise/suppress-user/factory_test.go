@@ -183,7 +183,7 @@ func TestSuppressionSetupBackupServiceUnavailable(t *testing.T) {
 		// latestExportStatus and fullExportStatus return the status code of each export request;
 		// on 200 the export is served, on cutExport half of it is sent before the connection is dropped,
 		// on stallExport half of it is sent before the response stalls until the client gives up,
-		// on emptyExport an empty body is served.
+		// on noResponse nothing is sent until the client gives up, on emptyExport an empty body is served.
 		latestExportStatus func() int
 		fullExportStatus   func() int
 	}
@@ -191,6 +191,7 @@ func TestSuppressionSetupBackupServiceUnavailable(t *testing.T) {
 		cutExport   = -1
 		stallExport = -2
 		emptyExport = -3
+		noResponse  = -4
 	)
 	// The latest export suppresses user-1, the full export also user-2, the API suppresses user-api.
 	// setup returns the handler and the tokens of the API requests.
@@ -217,6 +218,13 @@ func TestSuppressionSetupBackupServiceUnavailable(t *testing.T) {
 						case <-r.Context().Done():
 						case <-time.After(10 * time.Second):
 						}
+					}
+					panic(http.ErrAbortHandler)
+				case noResponse:
+					// The timeout keeps a failing test from blocking srv.Close forever.
+					select {
+					case <-r.Context().Done():
+					case <-time.After(10 * time.Second):
 					}
 					panic(http.ErrAbortHandler)
 				case emptyExport:
@@ -353,7 +361,7 @@ func TestSuppressionSetupBackupServiceUnavailable(t *testing.T) {
 		}, 10*time.Second, 10*time.Millisecond)
 	})
 
-	t.Run("retries the full export when it is missing, its download fails, stalls or it is empty, without syncing all suppressions from the API", func(t *testing.T) {
+	t.Run("retries the full export when it is missing, the backup service does not respond, its download fails, stalls or it is empty, without syncing all suppressions from the API", func(t *testing.T) {
 		t.Setenv("RSERVER_BACKEND_CONFIG_REGULATIONS_BACKUP_SERVICE_RETRY_INTERVAL", "10ms")
 		t.Setenv("RSERVER_BACKEND_CONFIG_REGULATIONS_BACKUP_SERVICE_TIMEOUT", "1s")
 		var requests atomic.Int64
@@ -364,10 +372,12 @@ func TestSuppressionSetupBackupServiceUnavailable(t *testing.T) {
 				case 1:
 					return http.StatusNotFound
 				case 2:
-					return cutExport
+					return noResponse
 				case 3:
-					return stallExport
+					return cutExport
 				case 4:
+					return stallExport
+				case 5:
 					return emptyExport
 				default:
 					return http.StatusOK
@@ -379,7 +389,7 @@ func TestSuppressionSetupBackupServiceUnavailable(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return alreadySynced(fullPath) && h.GetSuppressedUser("workspace-2", "user-2", "src-4") != nil
 		}, 8*time.Second, 10*time.Millisecond)
-		require.EqualValues(t, 5, requests.Load())
+		require.EqualValues(t, 6, requests.Load())
 		require.NotContains(t, tokens(), "")
 	})
 	t.Run("syncs the latest suppressions from the API when the latest export download fails", func(t *testing.T) {
