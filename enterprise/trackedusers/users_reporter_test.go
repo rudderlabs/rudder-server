@@ -57,7 +57,7 @@ var (
 			userIDHll.AddRaw(murmur3.Sum64WithSeed([]byte(uuid.NewString()), murmurSeed))
 		}
 		for range noOfAnnID {
-			userIDHll.AddRaw(murmur3.Sum64WithSeed([]byte(uuid.NewString()), murmurSeed))
+			annIDHll.AddRaw(murmur3.Sum64WithSeed([]byte(uuid.NewString()), murmurSeed))
 		}
 		for range noOfIdentifiedAnnID {
 			identifiedAnnIDHll.AddRaw(murmur3.Sum64WithSeed([]byte(uuid.NewString()), murmurSeed))
@@ -109,13 +109,17 @@ func TestUniqueUsersReporter(t *testing.T) {
 						UserIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
-							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id"), murmurSeed))
-							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id_1"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id_1"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll: nil,
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
+							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id"), murmurSeed))
+							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id_1"), murmurSeed))
+							return &resHll
+						}(),
 						IdentifiedAnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
@@ -146,12 +150,16 @@ func TestUniqueUsersReporter(t *testing.T) {
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id_1"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("ann"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id_1"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll: nil,
 						IdentifiedAnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
@@ -168,10 +176,14 @@ func TestUniqueUsersReporter(t *testing.T) {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("ann"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll: nil,
 						IdentifiedAnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
@@ -202,12 +214,16 @@ func TestUniqueUsersReporter(t *testing.T) {
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id_1"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("ann"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id_1"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll: nil,
 						IdentifiedAnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
@@ -225,10 +241,14 @@ func TestUniqueUsersReporter(t *testing.T) {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("ann"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll: nil,
 						IdentifiedAnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
@@ -259,12 +279,16 @@ func TestUniqueUsersReporter(t *testing.T) {
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id_1"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("ann"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id_1"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll: nil,
 						IdentifiedAnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
@@ -281,10 +305,14 @@ func TestUniqueUsersReporter(t *testing.T) {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("ann"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll: nil,
 						IdentifiedAnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
@@ -311,22 +339,26 @@ func TestUniqueUsersReporter(t *testing.T) {
 							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll:           nil,
 						IdentifiedAnonymousIDHll: nil,
 					},
 					{
 						WorkspaceID: sampleWorkspaceID2,
 						SourceID:    sampleSourceID,
-						UserIDHll: func() *hll.Hll {
+						UserIDHll:   nil,
+						AnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("ann"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll:           nil,
 						IdentifiedAnonymousIDHll: nil,
 					},
 				},
@@ -369,6 +401,32 @@ func TestUniqueUsersReporter(t *testing.T) {
 				},
 			},
 			{
+				name: "same id used as user id and anonymous id in different events",
+				jobs: []*jobsdb.JobT{
+					prepareJob(sampleSourceID, "", "id", sampleWorkspaceID),
+					prepareJob(sampleSourceID, "id", "", sampleWorkspaceID),
+				},
+				trackedUsers: []*UsersReport{
+					{
+						WorkspaceID: sampleWorkspaceID,
+						SourceID:    sampleSourceID,
+						UserIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
+							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("id"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
+							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("id"), murmurSeed))
+							return &resHll
+						}(),
+						IdentifiedAnonymousIDHll: nil,
+					},
+				},
+			},
+			{
 				name: "filter non event stream sources",
 				jobs: []*jobsdb.JobT{
 					prepareJob(sampleSourceID, "", "anon_id", sampleWorkspaceID),
@@ -392,12 +450,16 @@ func TestUniqueUsersReporter(t *testing.T) {
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id_1"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("ann"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id_1"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll: nil,
 						IdentifiedAnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
@@ -414,10 +476,14 @@ func TestUniqueUsersReporter(t *testing.T) {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("ann"), murmurSeed))
 							return &resHll
 						}(),
-						AnonymousIDHll: nil,
 						IdentifiedAnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
@@ -474,13 +540,16 @@ func TestUniqueUsersReporter(t *testing.T) {
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("user_id_1"), murmurSeed))
+							return &resHll
+						}(),
+						AnonymousIDHll: func() *hll.Hll {
+							resHll, err := hll.NewHll(hllSettings)
+							require.NoError(t, err)
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("ann"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id"), murmurSeed))
 							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("anon_id_1"), murmurSeed))
-
 							return &resHll
 						}(),
-						AnonymousIDHll: nil,
 						IdentifiedAnonymousIDHll: func() *hll.Hll {
 							resHll, err := hll.NewHll(hllSettings)
 							require.NoError(t, err)
