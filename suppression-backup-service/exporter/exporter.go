@@ -2,7 +2,6 @@ package exporter
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
 	"net/http"
 	"os"
@@ -11,11 +10,11 @@ import (
 	"time"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
-	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 
 	suppression "github.com/rudderlabs/rudder-server/enterprise/suppress-user"
+	suppressModel "github.com/rudderlabs/rudder-server/enterprise/suppress-user/model"
 	"github.com/rudderlabs/rudder-server/services/controlplane/identity"
 	"github.com/rudderlabs/rudder-server/suppression-backup-service/model"
 	"github.com/rudderlabs/rudder-server/utils/misc"
@@ -182,11 +181,11 @@ func (e *Exporter) LatestExporterLoop(ctx context.Context) error {
 					return fmt.Errorf("latestExporterLoop: %w", err)
 				}
 				// manually add token to repo to make sure that we get suppression regulation corresponding to last one month and not older than that.
-				token, err := latestToken()
+				token, err := suppressModel.NewSyncToken(time.Now().Add(-config.GetDurationVar(suppressModel.LatestSyncHours, time.Hour, "SuppressionExporter.latestExportDuration")))
 				if err != nil {
 					return fmt.Errorf("latestExporterLoop: %w", err)
 				}
-				if err := repo.Add(nil, []byte(token)); err != nil {
+				if err := repo.Add(nil, token); err != nil {
 					return fmt.Errorf("latestExporterLoop: %w", err)
 				}
 				syncStart := time.Now()
@@ -210,18 +209,4 @@ func (e *Exporter) LatestExporterLoop(ctx context.Context) error {
 			}
 		}
 	}
-}
-
-func latestToken() (string, error) {
-	marshalledToken, err := jsonrs.Marshal(Token{SyncStartTime: time.Now().Add(-config.GetDurationVar(30*24, time.Hour, "SuppressionExporter.latestExportDuration")), SyncSeqId: -1})
-	if err != nil {
-		return "", fmt.Errorf("latestToken: %w", err)
-	}
-	token := base64.StdEncoding.EncodeToString(marshalledToken)
-	return token, nil
-}
-
-type Token struct {
-	SyncStartTime time.Time
-	SyncSeqId     int
 }
