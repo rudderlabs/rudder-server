@@ -37,12 +37,7 @@ func NewMemoryRepository(log logger.Logger) Repository {
 	return memory.NewRepository(log)
 }
 
-var (
-	WithSeederSource = badgerdb.WithSeederSource
-	WithMaxSeedWait  = badgerdb.WithMaxSeedWait
-)
-
 // NewBadgerRepository returns a new repository backed by badgerDB.
-func NewBadgerRepository(path string, log logger.Logger, opts ...badgerdb.Opt) (Repository, error) {
-	return badgerdb.NewRepository(path, log, stats.Default, opts...)
+func NewBadgerRepository(path string, log logger.Logger) (Repository, error) {
+	return badgerdb.NewRepository(path, log, stats.Default)
 }

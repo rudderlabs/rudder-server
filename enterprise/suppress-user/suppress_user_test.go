@@ -86,7 +86,7 @@ func (f *suppressUserFixture) startSyncLoop(t *testing.T, identifier identity.Id
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.SyncLoop(t.Context())
+		s.SyncLoop(t.Context(), nil)
 	}()
 	t.Cleanup(func() { <-done })
 }
@@ -327,6 +327,12 @@ func generateTests(t *testing.T, getRepo func(t *testing.T) Repository) {
 			go func() {
 				restoreErr <- f.h.r.Restore(r)
 			}()
+			// Start syncing only once the repository is restoring, or once Restore has
+			// returned for repositories that do not support it.
+			require.Eventually(t, func() bool {
+				_, err := f.h.r.GetToken()
+				return errors.Is(err, model.ErrRestoring) || len(restoreErr) > 0
+			}, time.Second, time.Millisecond)
 			f.startSyncLoop(t, identifier)
 			require.Eventually(t, func() bool {
 				return f.isSuppressed("workspace-1", "user-1", "src-1")

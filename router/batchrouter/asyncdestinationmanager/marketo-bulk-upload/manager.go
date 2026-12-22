@@ -30,6 +30,10 @@ func NewManager(logger logger.Logger, statsFactory stats.Stats, destination *bac
 	if err != nil {
 		return nil, fmt.Errorf("error in unmarshalling destination config: %v", err)
 	}
+	err = validateMunchkinId(destConfig.MunchkinId)
+	if err != nil {
+		return nil, err
+	}
 
 	destName := destination.DestinationDefinition.Name
 

@@ -66,6 +66,45 @@ func marketoJob(id int64, fields map[string]any) common.AsyncJob {
 	}
 }
 
+func TestNewManager_MunchkinId(t *testing.T) {
+	newDestination := func(munchkinId string) *backendconfig.DestinationT {
+		return &backendconfig.DestinationT{
+			ID: "marketo-munchkin-id",
+			Config: map[string]any{
+				"clientId":     "client",
+				"clientSecret": "secret",
+				"munchkinId":   munchkinId,
+			},
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "MARKETO_BULK_UPLOAD"},
+		}
+	}
+
+	for _, munchkinId := range []string{"123-ABC-456", "123-abc-456", "abc"} {
+		t.Run("accepts "+munchkinId, func(t *testing.T) {
+			manager, err := mbu.NewManager(logger.NOP, stats.NOP, newDestination(munchkinId))
+			require.NoError(t, err)
+			require.NotNil(t, manager)
+		})
+	}
+
+	for _, munchkinId := range []string{
+		"a/b?",
+		"a#b",
+		"a@b",
+		"a.b",
+		"",
+		"123 ABC 456",
+		" 123-ABC-456",
+	} {
+		t.Run(fmt.Sprintf("refuses %q", munchkinId), func(t *testing.T) {
+			// The refusal comes from the constructor: with no manager built, no request is sent.
+			manager, err := mbu.NewManager(logger.NOP, stats.NOP, newDestination(munchkinId))
+			require.ErrorContains(t, err, fmt.Sprintf("invalid munchkinId %q", munchkinId))
+			require.Nil(t, manager)
+		})
+	}
+}
+
 func TestMarketoBulkUploader_Upload(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
