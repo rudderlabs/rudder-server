@@ -20,8 +20,8 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
-	"github.com/rudderlabs/sqlconnect-go/sqlconnect"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
+	"github.com/rudderlabs/sqlconnect-go/sqlconnect"
 
 	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
@@ -34,7 +34,6 @@ const defaultTimeout = 30 * time.Second
 // as if there were no dialer.
 type Dialer struct {
 	*net.Dialer
-	report bool
 }
 
 // NewDialer returns nil in off mode for the warehouse's destination, see privateip.NewWarehouseDialer. The type is
@@ -65,7 +64,7 @@ func NewDialer(conf *config.Config, stat stats.Stats, log logger.Logger, warehou
 		}
 		return err
 	}
-	return &Dialer{Dialer: dialer, report: report}
+	return &Dialer{Dialer: dialer}
 }
 
 // Refused reports whether err comes from a refused connection, also once it has lost its wrapping, e.g. through
@@ -128,8 +127,7 @@ func (d *Dialer) DBOptions() []sqlconnect.DBOption {
 }
 
 // Resolve is for clients that take no dialer. It returns an IP of host, or privateip.ErrDenied if any of its IPs
-// is private. Connecting to the returned IP rather than to host keeps a second lookup from yielding another one. In
-// report mode it returns host itself.
+// is private. Connecting to the returned IP rather than to host keeps a second lookup from yielding another one.
 func (d *Dialer) Resolve(ctx context.Context, host string) (string, error) {
 	if d == nil {
 		return host, nil
@@ -144,9 +142,6 @@ func (d *Dialer) Resolve(ctx context.Context, host string) (string, error) {
 		if err := d.Control("tcp", net.JoinHostPort(addr.String(), "0"), nil); err != nil {
 			return "", err
 		}
-	}
-	if d.report {
-		return host, nil // report mode leaves the connection as it was
 	}
 	return addrs[0].Unmap().String(), nil
 }

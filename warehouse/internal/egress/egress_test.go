@@ -261,19 +261,6 @@ func TestResolve(t *testing.T) {
 	require.Error(t, err, "an empty host would be dialled as localhost")
 }
 
-func TestResolveReportMode(t *testing.T) {
-	warehouse := newWarehouse(whutils.POSTGRES, nil)
-	conf := config.New()
-	conf.Set("Warehouse.privateIPMode", "report")
-	host, err := egress.NewDialer(conf, stats.NOP, logger.NOP, &warehouse).Resolve(t.Context(), "10.0.0.1")
-	require.NoError(t, err)
-	require.Equal(t, "10.0.0.1", host)
-
-	host, err = egress.NewDialer(conf, stats.NOP, logger.NOP, &warehouse).Resolve(t.Context(), "localhost")
-	require.NoError(t, err)
-	require.Equal(t, "localhost", host, "the host is left as it was")
-}
-
 func TestRefused(t *testing.T) {
 	require.True(t, egress.Refused(fmt.Errorf("connecting: %w", privateip.ErrDenied)))
 	require.True(t, egress.Refused(errors.New("upload failed: "+privateip.ErrDenied.Error())), "the notifier keeps only the message")
