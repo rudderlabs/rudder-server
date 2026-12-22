@@ -52,7 +52,10 @@ func s3ReadPolicy(locations ...string) (string, error) {
 			},
 			{"Effect": "Allow", "Action": []string{"s3:GetObject", "s3:GetObjectVersion"}, "Resource": lo.Uniq(objects)},
 			{"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": buckets},
-			{"Effect": "Allow", "Action": "kms:Decrypt", "Resource": "*"}, // for SSE-KMS; never exceeds the identity's own permissions
+			{ // for SSE-KMS objects; only through S3, so it decrypts nothing the reads above do not
+				"Effect": "Allow", "Action": "kms:Decrypt", "Resource": "*",
+				"Condition": map[string]any{"StringLike": map[string]any{"kms:ViaService": "s3.*.amazonaws.com"}},
+			},
 		},
 	})
 	if err != nil {

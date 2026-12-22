@@ -57,7 +57,7 @@ func TestS3ReadPolicy(t *testing.T) {
 				"arn:aws:s3:::bucket/ns/load-objects/tracks/src1/gen1/*",
 				"arn:aws:s3:::bucket/ns/load-objects/tracks/src1/gen2/*"]},
 			{"Effect":"Allow","Action":"s3:GetBucketLocation","Resource":["arn:aws:s3:::bucket"]},
-			{"Effect":"Allow","Action":"kms:Decrypt","Resource":"*"}]}`, policy)
+			{"Effect":"Allow","Action":"kms:Decrypt","Resource":"*","Condition":{"StringLike":{"kms:ViaService":"s3.*.amazonaws.com"}}}]}`, policy)
 	})
 
 	t.Run("the longest redshift table name fits", func(t *testing.T) {
@@ -289,6 +289,15 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 					requireDenied(err, "list "+key)
 				}
 			}
+			// nothing but reading objects: no bucket listing, bucket settings or object ACLs
+			_, err = limited.ListBuckets(ctx, &s3v2.ListBucketsInput{})
+			requireDenied(err, "list buckets")
+			_, err = limited.GetBucketPolicy(ctx, &s3v2.GetBucketPolicyInput{Bucket: bucket})
+			requireDenied(err, "get bucket policy")
+			_, err = limited.GetBucketAcl(ctx, &s3v2.GetBucketAclInput{Bucket: bucket})
+			requireDenied(err, "get bucket acl")
+			_, err = limited.GetObjectAcl(ctx, &s3v2.GetObjectAclInput{Bucket: bucket, Key: aws.String(tc.readable[0])})
+			requireDenied(err, "get object acl")
 			for _, parent := range []string{
 				path.Dir(path.Dir(tc.readable[0])) + "/",
 				loadObjects + "/", prefix + "/", "",
