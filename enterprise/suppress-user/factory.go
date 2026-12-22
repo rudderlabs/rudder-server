@@ -105,9 +105,6 @@ type setup struct {
 	backupServiceRetryInterval time.Duration
 }
 
-// firstSyncRetryInterval is how often the syncers of the backup-service path retry their first sync until it succeeds.
-const firstSyncRetryInterval = 5 * time.Second
-
 // setupFromBackupService restores the backup service's latest export, or syncs the suppressions of the
 // last latestSyncDuration from the API when that fails, and returns once the first sync is done, or after
 // maxSeedWait. The returned repository switches to the full export once that is restored and synced
@@ -140,7 +137,7 @@ func (s *setup) setupFromBackupService(ctx context.Context) (Repository, error) 
 			logger.NewDurationField("elapsed", time.Since(start)),
 			obskit.Error(err),
 		)
-		latestSyncer, latestRepo, err = s.newSyncerWithBadgerRepo(s.latestSuppressionPath, WithInitialRetryInterval(firstSyncRetryInterval))
+		latestSyncer, latestRepo, err = s.newSyncerWithBadgerRepo(s.latestSuppressionPath)
 		if err != nil {
 			return nil, err
 		}
@@ -268,27 +265,25 @@ func (s *setup) waitForFirstSync(ctx context.Context, firstSyncDone <-chan struc
 	}
 }
 
-// newSyncer returns a syncer of repo for the regulations API; opts apply after the configured ones.
-func (s *setup) newSyncer(repo Repository, opts ...SyncerOpt) (*Syncer, error) {
+// newSyncer returns a syncer of repo for the regulations API.
+func (s *setup) newSyncer(repo Repository) (*Syncer, error) {
 	return NewSyncer(
 		config.GetStringVar("https://api.rudderstack.com", "SUPPRESS_USER_BACKEND_URL"),
 		s.identifier,
 		repo,
-		append([]SyncerOpt{
-			WithLogger(s.log),
-			WithHttpClient(&http.Client{Timeout: config.GetDurationVar(30, time.Second, "HttpClient.suppressUser.timeout")}),
-			WithPageSize(config.GetIntVar(5000, 1, "BackendConfig.Regulations.pageSize")),
-			WithPollIntervalFn(func() time.Duration { return s.pollInterval.Load() }),
-		}, opts...)...,
+		WithLogger(s.log),
+		WithHttpClient(&http.Client{Timeout: config.GetDurationVar(30, time.Second, "HttpClient.suppressUser.timeout")}),
+		WithPageSize(config.GetIntVar(5000, 1, "BackendConfig.Regulations.pageSize")),
+		WithPollIntervalFn(func() time.Duration { return s.pollInterval.Load() }),
 	)
 }
 
-func (s *setup) newSyncerWithBadgerRepo(repoPath string, opts ...SyncerOpt) (*Syncer, Repository, error) {
+func (s *setup) newSyncerWithBadgerRepo(repoPath string) (*Syncer, Repository, error) {
 	repo, err := NewBadgerRepository(repoPath, s.log)
 	if err != nil {
 		return nil, nil, fmt.Errorf("could not create badger repository: %w", err)
 	}
-	syncer, err := s.newSyncer(repo, opts...)
+	syncer, err := s.newSyncer(repo)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -306,7 +301,7 @@ func (s *setup) newSyncerFromExport(ctx context.Context, repoPath, endpoint stri
 	}
 	defer func() { _ = export.Close() }()
 
-	syncer, repo, err := s.newSyncerWithBadgerRepo(repoPath, WithInitialRetryInterval(firstSyncRetryInterval))
+	syncer, repo, err := s.newSyncerWithBadgerRepo(repoPath)
 	if err != nil {
 		return nil, nil, err
 	}
