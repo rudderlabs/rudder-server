@@ -2,6 +2,7 @@ package validations
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -23,6 +24,7 @@ import (
 	"github.com/lib/pq"
 	mssql "github.com/microsoft/go-mssqldb"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/oauth2"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -70,7 +72,8 @@ func TestPublicError(t *testing.T) {
 		"permission denied in later step": {warehouseutils.POSTGRES, querying(permissionErr), nil},
 		"local file":                      {warehouseutils.POSTGRES, fileErr, nil},
 		"blocked setting":                 {warehouseutils.GCS, testconfig.ErrBlocked, nil},
-		"tunnel":                          {warehouseutils.POSTGRES, connecting(tunnelling.ErrSSHAuthFailed), nil},
+		"tunnel":                          {warehouseutils.POSTGRES, connecting(tunnelling.ErrSSHAuthFailed), errTunnel},
+		"tunnel key":                      {warehouseutils.POSTGRES, connecting(tunnelling.ErrSSHInvalidKey), nil},
 		"clickhouse partition type":       {warehouseutils.CLICKHOUSE, querying(whclickhouse.ErrInvalidPartitionType), nil},
 		"message of an API warehouse":     {warehouseutils.BQ, connecting(errors.New("project not found")), nil},
 	} {
@@ -122,6 +125,56 @@ func TestValidate_DoesNotRevealWhatIsListening(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("through an SSH tunnel", func(t *testing.T) {
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		block, err := ssh.MarshalPrivateKey(key, "")
+		require.NoError(t, err)
+		signer, err := ssh.NewSignerFromKey(key)
+		require.NoError(t, err)
+
+		sshListener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sshListener.Close() })
+		sshConfig := &ssh.ServerConfig{PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+			return nil, errors.New("denied")
+		}}
+		sshConfig.AddHostKey(signer)
+		go func() {
+			for {
+				conn, err := sshListener.Accept()
+				if err != nil {
+					return
+				}
+				go func() { _, _, _, _ = ssh.NewServerConn(conn, sshConfig) }()
+			}
+		}()
+
+		closed, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		require.NoError(t, closed.Close())
+
+		for name, addr := range map[string]net.Addr{
+			"closed port":   closed.Addr(),
+			"other service": listener.Addr(),
+			"ssh server":    sshListener.Addr(),
+			"unknown host":  nil,
+		} {
+			t.Run(name, func(t *testing.T) {
+				host, port := "no-such-host.invalid", "22"
+				if addr != nil {
+					host, port = "127.0.0.1", strconv.Itoa(addr.(*net.TCPAddr).Port)
+				}
+				res := validateStep(t, warehouseutils.POSTGRES, "2", map[string]any{
+					"host": "db.example.com", "port": "5432", "database": "db", "user": "user", "password": "password", "namespace": "ns", "sslMode": "disable",
+					"useSSH": true, "sshHost": host, "sshPort": port, "sshUser": "user", "sshPrivateKey": string(pem.EncodeToMemory(block)),
+				})
+				require.False(t, res.Success)
+				require.Equal(t, errTunnel.Error(), res.Error)
+			})
+		}
+	})
 }
 
 func TestValidate_GCSTokenURI(t *testing.T) {

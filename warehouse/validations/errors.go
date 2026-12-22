@@ -31,7 +31,16 @@ var (
 	errAuthentication = errors.New("authentication failed: check the credentials")
 	errDatabase       = errors.New("database does not exist or is not accessible")
 	errConnection     = errors.New("unable to connect to the warehouse: check the host, port, credentials and SSL settings")
+	errTunnel         = errors.New("unable to open the SSH tunnel: check the SSH host, port, user and key")
 )
+
+// tunnelErrors tell whether the SSH host resolved, was listening, and spoke SSH.
+var tunnelErrors = []error{
+	tunnelling.ErrSSHHostNotFound,
+	tunnelling.ErrSSHUnreachable,
+	tunnelling.ErrSSHAuthFailed,
+	tunnelling.ErrOpeningTunnel,
+}
 
 // hostDestTypes are the destinations that connect to a host and port of the customer's choice.
 var hostDestTypes = map[string]struct{}{
@@ -48,10 +57,6 @@ var settingErrors = []error{
 	tunnelling.ErrMissingKey,
 	tunnelling.ErrUnexpectedType,
 	tunnelling.ErrEncodingDSN,
-	tunnelling.ErrOpeningTunnel,
-	tunnelling.ErrSSHHostNotFound,
-	tunnelling.ErrSSHUnreachable,
-	tunnelling.ErrSSHAuthFailed,
 	tunnelling.ErrSSHInvalidKey,
 }
 
@@ -106,6 +111,9 @@ func connectionError(err error) error {
 	}
 	if _, ok := errors.AsType[*auth.Error](err); ok {
 		return errAuthentication
+	}
+	if slices.ContainsFunc(tunnelErrors, func(target error) bool { return errors.Is(err, target) }) {
+		return errTunnel
 	}
 	if isServerError(err) {
 		return serverConnectionError(err)
