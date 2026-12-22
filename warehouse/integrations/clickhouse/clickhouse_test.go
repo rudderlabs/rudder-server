@@ -61,15 +61,15 @@ func TestIntegration(t *testing.T) {
 	validations.Init()
 	whutils.Init()
 
-	// rudder storage is always AWS S3, so MinIO cannot stand in for it
-	if _, exists := os.LookupEnv(testS3Key); !exists {
-		if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
-			t.Fatalf("%s environment variable not set", testS3Key)
-		}
-		t.Skipf("Skipping %s as %s is not set", t.Name(), testS3Key)
+	// rudder storage is always AWS S3, so MinIO cannot stand in for it: only its case needs the secret
+	s3Secret, s3SecretSet := os.LookupEnv(testS3Key)
+	if !s3SecretSet && os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
+		t.Fatalf("%s environment variable not set", testS3Key)
 	}
 	var s3Credentials struct{ Bucket, AccessKeyID, AccessKey string }
-	require.NoError(t, jsonrs.Unmarshal([]byte(os.Getenv(testS3Key)), &s3Credentials))
+	if s3SecretSet {
+		require.NoError(t, jsonrs.Unmarshal([]byte(s3Secret), &s3Credentials))
+	}
 
 	// The single node server needs 25.3+ for native JSON. The cluster runs on
 	// the go-kit ClickHouse resource instead of a compose file.
@@ -205,6 +205,9 @@ func TestIntegration(t *testing.T) {
 
 		for _, tc := range testCases {
 			t.Run(tc.name, func(t *testing.T) {
+				if tc.configOverride["useRudderStorage"] == true && !s3SecretSet {
+					t.Skipf("Skipping %s as %s is not set", t.Name(), testS3Key)
+				}
 				c := testcompose.New(t, compose.FilePaths([]string{clickhouseCompose, "../testdata/docker-compose.jobsdb.yml", "../testdata/docker-compose.minio.yml", "../testdata/docker-compose.transformer.yml"}))
 				c.Start(context.Background())
 				httpPort, err := kithelper.GetFreePort()
