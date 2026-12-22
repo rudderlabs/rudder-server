@@ -71,6 +71,7 @@ func LimitRudderStorageCredentials(t *testing.T, bucket, accessKeyID, accessKey 
 		"AWS_ACCESS_KEY_ID":           "", // the SDK prefers these to IRSA
 		"AWS_SECRET_ACCESS_KEY":       "",
 		"AWS_SESSION_TOKEN":           "",
+		"AWS_PROFILE":                 "", // a profile also wins over IRSA
 		"RUDDER_WAREHOUSE_BUCKET":     bucket,
 	} {
 		t.Setenv(k, v)

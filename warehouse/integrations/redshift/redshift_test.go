@@ -862,6 +862,7 @@ func TestIntegration(t *testing.T) {
 
 		t.Run("rudder storage with limited credentials", func(t *testing.T) {
 			dest := testCases[0].destination
+			dest.Config = maps.Clone(dest.Config) // the other cases share it
 			t.Cleanup(func() {
 				dropSchemaAsDestination(t, dest)
 			})
