@@ -21,6 +21,7 @@ var IgnorePackages = []string{
 	"warehouse/integrations/config",
 	"warehouse/integrations/types",
 	"warehouse/integrations/tunnelling",
+	"warehouse/integrations/egress",
 }
 
 func main() {
