@@ -1439,9 +1439,11 @@ func TestIntegration(t *testing.T) {
 			testCases := []struct {
 				name             string
 				loadByFolderPath bool
+				limited          bool
 			}{
 				{name: "loadByFolderPath = false", loadByFolderPath: false},
 				{name: "loadByFolderPath = true", loadByFolderPath: true},
+				{name: "loadByFolderPath = true with use rudder storage and limited credentials", loadByFolderPath: true, limited: true},
 			}
 
 			for i, tc := range testCases {
@@ -1467,6 +1469,13 @@ func TestIntegration(t *testing.T) {
 
 					c := config.New()
 					c.Set("Warehouse.redshift.loadByFolderPath", tc.loadByFolderPath)
+
+					warehouse := warehouse
+					if tc.limited {
+						whth.LimitRudderStorageCredentials(t, credentials.BucketName, credentials.AccessKeyID, credentials.AccessKey)
+						warehouse.Destination.Config = maps.Clone(warehouse.Destination.Config)
+						warehouse.Destination.Config["useRudderStorage"] = true
+					}
 
 					rs := redshift.New(c, logger.NOP, stats.NOP)
 					require.NoError(t, rs.Setup(ctx, warehouse, mockUploader))
