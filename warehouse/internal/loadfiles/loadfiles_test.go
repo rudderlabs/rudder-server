@@ -14,6 +14,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/loadfiles"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/repo"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -610,6 +611,21 @@ func TestGroupStagingFiles(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("same order on every call when tables tie for the largest size", func(t *testing.T) {
+		lf := loadfiles.LoadFileGenerator{
+			Logger: logger.NOP,
+			Conf:   config.New(),
+		}
+		for range 100 { // map iteration order is random
+			batches := lf.GroupStagingFiles([]*model.StagingFile{
+				{ID: 1, BytesPerTable: map[string]int64{"table1": 10, "table2": 20}},
+				{ID: 2, BytesPerTable: map[string]int64{"table1": 20, "table2": 10}},
+			}, 100)
+			require.Len(t, batches, 1)
+			require.Equal(t, []int64{2, 1}, repo.StagingFileIDs(batches[0])) // sorted by table1
 		}
 	})
 }

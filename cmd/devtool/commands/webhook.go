@@ -24,7 +24,7 @@ func WEBHOOK() *cli.Command {
 		Subcommands: []*cli.Command{
 			{
 				Name:   "run",
-				Usage:  "switch between normal and degraded mode of rudder-server",
+				Usage:  "run the webhook destination server",
 				Action: WebhookRun,
 				Flags: []cli.Flag{
 					&cli.IntFlag{

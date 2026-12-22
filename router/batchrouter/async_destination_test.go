@@ -17,6 +17,54 @@ import (
 	oauthv2 "github.com/rudderlabs/rudder-server/services/oauth/v2"
 )
 
+func TestAsyncManagerRefreshesOnAccountOptionsChange(t *testing.T) {
+	previousDestination := backendconfig.DestinationT{
+		ID:         "destination-1",
+		RevisionID: "rev-1",
+		DeliveryAccount: &backendconfig.Account{
+			ID:      "account-1",
+			Options: map[string]any{},
+		},
+	}
+	previousManager := &fakeAsyncManager{}
+	brt := defaultHandle("ELOQUA")
+	brt.asyncDestinations = map[string]*asyncDestination{
+		"destination-1": {
+			DestinationWithSources: routerutils.DestinationWithSources{Destination: previousDestination},
+			manager:                previousManager,
+		},
+	}
+	var createdFor []*backendconfig.DestinationT
+	brt.asyncManagerFactory = func(_ *config.Config, _ logger.Logger, _ stats.Stats, destination *backendconfig.DestinationT, _ backendconfig.BackendConfig, _ oauthv2.SecretVersionProvider) (asynccommon.AsyncDestinationManager, error) {
+		createdFor = append(createdFor, destination)
+		return &fakeAsyncManager{}, nil
+	}
+
+	updatedDestination := previousDestination
+	updatedDestination.DeliveryAccount = &backendconfig.Account{
+		ID:      "account-1",
+		Options: map[string]any{"endpoint": "https://new.example.com"},
+	}
+	newDestinations := brt.newAsyncDestinations(
+		map[string]*routerutils.DestinationWithSources{"destination-1": {Destination: updatedDestination}}, nil,
+	)
+	require.Len(t, createdFor, 1)
+	require.Same(t, updatedDestination.DeliveryAccount, createdFor[0].DeliveryAccount)
+	require.NotSame(t, previousManager, newDestinations["destination-1"].manager)
+
+	brt.asyncDestinations = newDestinations
+	unchangedDestination := updatedDestination
+	unchangedDestination.DeliveryAccount = &backendconfig.Account{
+		ID:      "account-1",
+		Options: map[string]any{"endpoint": "https://new.example.com"},
+	}
+	sameDestinations := brt.newAsyncDestinations(
+		map[string]*routerutils.DestinationWithSources{"destination-1": {Destination: unchangedDestination}}, nil,
+	)
+	require.Len(t, createdFor, 1, "unchanged account options must keep the manager")
+	require.Same(t, newDestinations["destination-1"].manager, sameDestinations["destination-1"].manager)
+}
+
 func TestNewAsyncDestinations(t *testing.T) {
 	const retryInterval = time.Minute
 	now := time.Now()

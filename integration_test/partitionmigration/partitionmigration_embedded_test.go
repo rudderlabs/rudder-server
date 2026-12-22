@@ -228,8 +228,8 @@ func testPartitionMigrationEmbeddedMode(t *testing.T, jobsDBFanoutEnabled, forkD
 		"Warehouse.mode":        "off",   // turn off warehouse for simiplicity
 		"enableStats":           "false", // disable stats for simplicity
 		"RUDDER_TMPDIR":         t.TempDir(),
-		"DEPLOYMENT_TYPE":       string(deployment.MultiTenantType), // we need etcd
-		"archival.Enabled":      "false",                            // disable archival for simplicity
+		"DEPLOYMENT_TYPE":       string(deployment.MultiTenantType),
+		"archival.Enabled":      "false", // disable archival for simplicity
 
 		// disable all live event debuggers for simplicity
 		"DestinationDebugger.disableEventDeliveryStatusUploads":     "true",

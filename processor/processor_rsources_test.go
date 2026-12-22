@@ -194,7 +194,6 @@ func procRsourcesScenario(t *testing.T, sc rsourcesScenario) {
 	mockCBE := (procIsolationMethods{}).newMockConfigBackend(t, configJSONPath)
 	config.Set("CONFIG_BACKEND_URL", mockCBE.URL)
 
-	config.Set("forceStaticModeProvider", true)
 	config.Set("DEPLOYMENT_TYPE", string(deployment.MultiTenantType))
 	config.Set("WORKSPACE_NAMESPACE", "rsources_test")
 	config.Set("HOSTED_SERVICE_SECRET", "rsources_test_secret")

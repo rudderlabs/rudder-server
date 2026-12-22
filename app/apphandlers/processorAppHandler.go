@@ -17,7 +17,6 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/stats"
 
 	"github.com/rudderlabs/rudder-server/app"
-	"github.com/rudderlabs/rudder-server/app/cluster"
 	"github.com/rudderlabs/rudder-server/archiver"
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	drain_config "github.com/rudderlabs/rudder-server/internal/drain-config"
@@ -313,18 +312,12 @@ func (a *processorApp) StartRudderCore(ctx context.Context, shutdownFn func(), o
 		schemaForwarder = schema_forwarder.NewAbortingForwarder(terminalErrFn, eschRWDB, logger.NewLogger().Child("jobs_forwarder"), config, statsFactory)
 	}
 
-	modeProvider, err := resolveModeProvider(a.log, deploymentType)
-	if err != nil {
-		return err
-	}
-
 	// setup partition migrator
 	ppmSetup, err := setupProcessorPartitionMigrator(
 		ctx, shutdownFn, jobsdbPool, priorityPool, maintenancePool,
 		config, statsFactory,
 		gwRODB, nil,
 		rtRWDB, brtRWDB, procRWDB,
-		modeProvider.EtcdClient,
 	)
 	defer ppmSetup.Finally() // always run finally to clean up resources regardless of error
 	if err != nil {
@@ -419,20 +412,18 @@ func (a *processorApp) StartRudderCore(ctx context.Context, shutdownFn func(), o
 	}
 	rt := routerManager.New(rtFactory, brtFactory, backendconfig.DefaultBackendConfig, logger.NewLogger())
 
-	dm := cluster.Dynamic{
-		Provider:          modeProvider,
-		GatewayComponent:  false,
-		GatewayDB:         gwRODB,
-		RouterDB:          rtRWDB,
-		BatchRouterDB:     brtRWDB,
-		ProcessorDB:       procRWDB,
-		SchemaForwarder:   schemaForwarder,
-		EventSchemaDB:     eschRWDB,
-		ArchivalDB:        arcRWDB,
-		PartitionMigrator: partitionMigrator,
-		Processor:         p,
-		Router:            rt,
-		Archiver: archiver.New(
+	components := serverComponents{
+		gatewayDB:         gwRODB,
+		routerDB:          rtRWDB,
+		batchRouterDB:     brtRWDB,
+		processorDB:       procRWDB,
+		schemaForwarder:   schemaForwarder,
+		eventSchemaDB:     eschRWDB,
+		archivalDB:        arcRWDB,
+		partitionMigrator: partitionMigrator,
+		processor:         p,
+		router:            rt,
+		archiver: archiver.New(
 			arcRWDB,
 			fileUploaderProvider,
 			config,
@@ -449,7 +440,7 @@ func (a *processorApp) StartRudderCore(ctx context.Context, shutdownFn func(), o
 		// This should happen only after setupDatabaseTables() is called and journal table migrations are done
 		// because if this start before that then there might be a case when ReadDB will try to read the owner table
 		// which gets created after either Write or ReadWrite DB is created.
-		return dm.Run(ctx)
+		return components.run(ctx, config, a.log, statsFactory)
 	})
 
 	g.Go(func() error {

@@ -187,12 +187,6 @@ func WithStats(stats stats.Stats) Opts {
 	}
 }
 
-func WithTransformerClients(transformerClients transformer.TransformerClients) Opts {
-	return func(l *LifecycleManager) {
-		l.Handle.transformerClients = transformerClients
-	}
-}
-
 func WithProcDB(db jobsdb.JobsDB) Opts {
 	return func(l *LifecycleManager) {
 		l.procDB = db

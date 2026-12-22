@@ -16,7 +16,6 @@ import (
 	"github.com/rudderlabs/rudder-schemas/go/stream"
 
 	"github.com/rudderlabs/rudder-server/app"
-	"github.com/rudderlabs/rudder-server/app/cluster"
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/gateway"
 	gwThrottler "github.com/rudderlabs/rudder-server/gateway/throttler"
@@ -126,11 +125,7 @@ func (a *gatewayApp) StartRudderCore(ctx context.Context, _ func(), options *app
 
 	g, ctx := errgroup.WithContext(ctx)
 
-	modeProvider, err := resolveModeProvider(a.log, deploymentType)
-	if err != nil {
-		return fmt.Errorf("resolving mode provider: %w", err)
-	}
-	partitionMigrator, gwDB, err := setupGatewayPartitionMigrator(ctx, jobsdbPool, maintenancePool, config, statsFactory, gwWODB, modeProvider.EtcdClient)
+	partitionMigrator, gwDB, err := setupGatewayPartitionMigrator(ctx, jobsdbPool, maintenancePool, config, statsFactory, gwWODB)
 	if err != nil {
 		return fmt.Errorf("setting up partition migrator: %w", err)
 	}
@@ -139,11 +134,6 @@ func (a *gatewayApp) StartRudderCore(ctx context.Context, _ func(), options *app
 		return fmt.Errorf("starting partition migrator: %w", err)
 	}
 	defer partitionMigrator.Stop()
-
-	dm := cluster.Dynamic{Provider: modeProvider, GatewayComponent: true}
-	g.Go(func() error {
-		return dm.Run(ctx)
-	})
 
 	var gw gateway.Handle
 	rateLimiter, err := gwThrottler.New(statsFactory)

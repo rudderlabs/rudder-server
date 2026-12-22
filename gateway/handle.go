@@ -34,6 +34,7 @@ import (
 	"github.com/rudderlabs/rudder-server/app"
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/gateway/internal/bot"
+	"github.com/rudderlabs/rudder-server/gateway/internal/jsondepth"
 	gwstats "github.com/rudderlabs/rudder-server/gateway/internal/stats"
 	"github.com/rudderlabs/rudder-server/gateway/response"
 	"github.com/rudderlabs/rudder-server/gateway/throttler"
@@ -58,6 +59,7 @@ type handleConfig struct {
 	userWebRequestBatchTimeout, dbBatchWriteTimeout                                   config.ValueLoader[time.Duration]
 
 	maxReqSize                           config.ValueLoader[int]
+	maxReqNestingDepth                   config.ValueLoader[int]
 	enableRateLimit                      config.ValueLoader[bool]
 	internalBatchThrottleEvents          config.ValueLoader[int]
 	internalBatchThrottleWindow          config.ValueLoader[time.Duration]
@@ -303,6 +305,7 @@ func (gw *Handle) userWebRequestWorkerProcess(userWebRequestWorker *userWebReque
 }
 
 // getJobDataFromRequest parses the request body and returns the jobData or an error if
+// - the request payload nests deeper than the configured limit
 // - the request payload is invalid JSON
 // - the request payload does not correspond to a rudder event
 // - the write key is invalid
@@ -319,7 +322,6 @@ func (gw *Handle) getJobDataFromRequest(req *webRequestT) (jobData *jobFromReq, 
 		// Should be function of body
 		workspaceId  = arctx.WorkspaceID
 		userIDHeader = req.userIDHeader
-		ipAddr       = req.ipAddr
 		body         = req.requestPayload
 
 		// values retrieved from first event in batch
@@ -341,6 +343,10 @@ func (gw *Handle) getJobDataFromRequest(req *webRequestT) (jobData *jobFromReq, 
 	}
 
 	jobData = &jobFromReq{}
+	if jsondepth.Exceeds(body, gw.conf.maxReqNestingDepth.Load()) {
+		err = errors.New(response.RequestBodyTooDeep)
+		return jobData, err
+	}
 	if !gjson.ValidBytes(body) {
 		err = errors.New((response.InvalidJSON))
 		return jobData, err
@@ -360,8 +366,9 @@ func (gw *Handle) getJobDataFromRequest(req *webRequestT) (jobData *jobFromReq, 
 	jobData.numEvents = len(eventsBatch)
 
 	type jobObject struct {
-		userID string
-		events []map[string]any
+		userID    string
+		requestIP string
+		events    []map[string]any
 	}
 
 	var (
@@ -447,13 +454,13 @@ func (gw *Handle) getJobDataFromRequest(req *webRequestT) (jobData *jobFromReq, 
 		if _, ok := toSet["receivedAt"]; !ok {
 			toSet["receivedAt"] = gw.now().Format(misc.RFC3339Milli)
 		}
-		if _, ok := toSet["request_ip"]; ok {
-			var tcOk bool
-			ipAddr, tcOk = toSet["request_ip"].(string)
-			if !tcOk {
+		ipAddr := req.ipAddr
+		if rawIP, ok := toSet["request_ip"]; ok {
+			if eventIP, tcOk := rawIP.(string); tcOk {
+				ipAddr = eventIP
+			} else {
 				gw.logger.Warnn("request_ip is not a string")
 			}
-
 		} else {
 			toSet["request_ip"] = ipAddr
 		}
@@ -464,8 +471,9 @@ func (gw *Handle) getJobDataFromRequest(req *webRequestT) (jobData *jobFromReq, 
 
 		userID := buildUserID(userIDHeader, anonIDFromReq, userIDFromReq)
 		out = append(out, jobObject{
-			userID: userID,
-			events: []map[string]any{toSet},
+			userID:    userID,
+			requestIP: ipAddr,
+			events:    []map[string]any{toSet},
 		})
 	}
 
@@ -538,7 +546,7 @@ func (gw *Handle) getJobDataFromRequest(req *webRequestT) (jobData *jobFromReq, 
 			}
 			singularEventBatch := SingularEventBatch{
 				Batch:      userEvent.events,
-				RequestIP:  ipAddr,
+				RequestIP:  userEvent.requestIP,
 				WriteKey:   arctx.WriteKey,
 				ReceivedAt: receivedAt,
 			}

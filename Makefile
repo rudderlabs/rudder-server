@@ -103,8 +103,6 @@ run: ## Run rudder-server using go run
 	$(GO) run main.go
 
 run-mt: ## Run rudder-server in multi-tenant deployment type
-	$(GO) run ./cmd/devtool etcd mode --no-wait normal
-	$(GO) run ./cmd/devtool etcd workspaces --no-wait none
 	DEPLOYMENT_TYPE=MULTITENANT $(GO) run main.go
 
 help: ## Show the available commands

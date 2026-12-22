@@ -1,8 +1,10 @@
 package batchrouter
 
 import (
+	"reflect"
 	"time"
 
+	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	asynccommon "github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
 	routerutils "github.com/rudderlabs/rudder-server/router/utils"
 )
@@ -24,7 +26,7 @@ func (brt *Handle) asyncDestination(destinationID string) (*asyncDestination, bo
 }
 
 // newAsyncDestinations returns the async destinations of a config. A destination keeps its manager while its revision
-// doesn't change, unless it is an invalid manager due for a retry.
+// and delivery account options don't change, unless it is an invalid manager due for a retry.
 func (brt *Handle) newAsyncDestinations(destinationsMap map[string]*routerutils.DestinationWithSources, uploadIntervals map[string]time.Duration) map[string]*asyncDestination {
 	destinations := make(map[string]*asyncDestination, len(destinationsMap))
 	for id, dest := range destinationsMap {
@@ -38,11 +40,19 @@ func (brt *Handle) newAsyncDestinations(destinationsMap map[string]*routerutils.
 }
 
 func (brt *Handle) refreshAsyncManager(destinationID string, dest *routerutils.DestinationWithSources) asynccommon.AsyncDestinationManager {
-	if previous, ok := brt.asyncDestination(destinationID); ok && previous.Destination.RevisionID == dest.Destination.RevisionID {
+	if previous, ok := brt.asyncDestination(destinationID); ok && previous.Destination.RevisionID == dest.Destination.RevisionID &&
+		sameDeliveryAccountOptions(previous.Destination.DeliveryAccount, dest.Destination.DeliveryAccount) {
 		invalidManager, isInvalid := previous.manager.(*asynccommon.InvalidManager)
 		if !isInvalid || !brt.shouldRetryInvalidManager(invalidManager) {
 			return previous.manager
 		}
 	}
 	return brt.newAsyncDestinationManager(&dest.Destination)
+}
+
+func sameDeliveryAccountOptions(a, b *backendconfig.Account) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return reflect.DeepEqual(a.Options, b.Options)
 }

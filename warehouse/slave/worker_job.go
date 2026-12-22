@@ -340,7 +340,8 @@ func (jr *jobRun) path(stagingFileInfo stagingFileInfo) (string, error) {
 
 // loadFilePath generates a unique path for a load file based on the staging file path.
 // Every call to this function will generate a new path even if the same staging file is used.
-// If Warehouse.useDeterministicLoadFileName is true, the load file path will be unique but the file name will be constant.
+// For datalake destinations the file name is constant for the same staging files.
+// Load files are the final data there, so a retry must not add a second copy.
 func (jr *jobRun) loadFilePath(stagingFileInfo stagingFileInfo, loadFileNamePrefix string) (string, error) {
 	stagingFilePath, err := jr.path(stagingFileInfo)
 	if err != nil {
@@ -349,7 +350,7 @@ func (jr *jobRun) loadFilePath(stagingFileInfo stagingFileInfo, loadFileNamePref
 
 	stagingFilePathWithoutExt := strings.TrimSuffix(stagingFilePath, ".json.gz")
 
-	if jr.conf.GetBoolVar(false, "Warehouse.useDeterministicLoadFileName") && slices.Contains(warehouseutils.TimeWindowDestinations, jr.job.DestinationType) && len(loadFileNamePrefix) > 0 {
+	if slices.Contains(warehouseutils.TimeWindowDestinations, jr.job.DestinationType) && len(loadFileNamePrefix) > 0 {
 		loadFileName := fmt.Sprintf("%s.%s.%s", loadFileNamePrefix, jr.job.SourceID, warehouseutils.GetLoadFileFormat(jr.job.LoadFileType))
 		// adding uuid to the load file path to ensure that the load file is unique
 		// Even if same batch is processed by same worker, load file path will be unique but file name is constant

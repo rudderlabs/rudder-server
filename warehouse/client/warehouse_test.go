@@ -128,6 +128,24 @@ func TestWarehouse(t *testing.T) {
 		}).LastValue())
 	})
 
+	t.Run("sends the auth token as a bearer token only when configured", func(t *testing.T) {
+		t.Parallel()
+
+		var authHeaders []string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		}))
+		t.Cleanup(ts.Close)
+
+		for _, c := range []*client.Warehouse{
+			client.NewWarehouse(ts.URL, stats.NOP, client.WithAuthToken("secret\n")),
+			client.NewWarehouse(ts.URL, stats.NOP),
+		} {
+			require.NoError(t, c.Process(context.Background(), client.StagingFile{}))
+		}
+		require.Equal(t, []string{"Bearer secret", ""}, authHeaders)
+	})
+
 	t.Run("failure: unexpected status code", func(t *testing.T) {
 		t.Parallel()
 
