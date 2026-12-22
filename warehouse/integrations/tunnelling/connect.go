@@ -13,7 +13,7 @@ import (
 	stunnel "github.com/rudderlabs/rudder-go-kit/sqltunnels/driver/ssh"
 
 	"github.com/rudderlabs/rudder-server/utils/privateip"
-	"github.com/rudderlabs/rudder-server/warehouse/integrations/egress"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/egress"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 

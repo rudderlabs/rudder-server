@@ -17,7 +17,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/testhelper/keygen"
 
 	"github.com/rudderlabs/rudder-server/utils/privateip"
-	"github.com/rudderlabs/rudder-server/warehouse/integrations/egress"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/egress"
 )
 
 func TestConnect(t *testing.T) {
