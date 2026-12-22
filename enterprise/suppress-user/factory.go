@@ -55,6 +55,7 @@ func (m *Factory) Setup(ctx context.Context, backendConfig backendconfig.Backend
 	backendConfig.WaitForConfig(ctx)
 
 	pollInterval := config.GetReloadableDurationVar(300, time.Second, "BackendConfig.Regulations.pollInterval")
+	maxSeedWait := config.GetDurationVar(5, time.Second, "BackendConfig.Regulations.maxSeedWait")
 
 	useBadgerDB := config.GetBoolVar(true, "BackendConfig.Regulations.useBadgerDB")
 	if useBadgerDB {
@@ -73,7 +74,7 @@ func (m *Factory) Setup(ctx context.Context, backendConfig backendconfig.Backend
 			latestSyncer, latestRepo, err := m.newSyncerWithBadgerRepo(
 				latestSuppressionPath,
 				latestDataSeed,
-				config.GetDurationVar(5, time.Second, "BackendConfig.Regulations.maxSeedWait"),
+				maxSeedWait,
 				identifier,
 				pollInterval)
 			if err != nil {
@@ -83,7 +84,7 @@ func (m *Factory) Setup(ctx context.Context, backendConfig backendconfig.Backend
 			subCtx, latestSyncCancel := context.WithCancel(ctx)
 			rruntime.Go(func() {
 				m.Log.Infon("Starting latest suppression sync")
-				latestSyncer.SyncLoop(subCtx)
+				latestSyncer.SyncLoop(subCtx, nil)
 				err = latestRepo.Stop()
 				if err != nil {
 					m.Log.Warnn("Latest Sync failed: could not stop repo", obskit.Error(err))
@@ -120,7 +121,7 @@ func (m *Factory) Setup(ctx context.Context, backendConfig backendconfig.Backend
 				repo.Switch(fullRepo)
 				m.Log.Infon("Switched to full suppression repository")
 				latestSyncCancel()
-				fullSyncer.SyncLoop(ctx)
+				fullSyncer.SyncLoop(ctx, nil)
 				err = fullRepo.Stop()
 				if err != nil {
 					m.Log.Warnn("Full Sync failed: could not stop repo", obskit.Error(err))
@@ -133,13 +134,7 @@ func (m *Factory) Setup(ctx context.Context, backendConfig backendconfig.Backend
 			if err != nil {
 				return nil, err
 			}
-			rruntime.Go(func() {
-				syncer.SyncLoop(ctx)
-				err = fullRepo.Stop()
-				if err != nil {
-					m.Log.Warnn("could not stop full sync repo", obskit.Error(err))
-				}
-			})
+			m.waitForFirstSync(ctx, m.startSyncLoop(ctx, syncer, fullRepo), maxSeedWait)
 			return newHandler(fullRepo, m.Log), nil
 		}
 	} else {
@@ -156,16 +151,8 @@ func (m *Factory) Setup(ctx context.Context, backendConfig backendconfig.Backend
 		if err != nil {
 			return nil, err
 		}
-		rruntime.Go(func() {
-			syncer.SyncLoop(ctx)
-			err = memoryRepo.Stop()
-			if err != nil {
-				m.Log.Warnn("Sync failed: could not stop repo", obskit.Error(err))
-			}
-		})
-		h := newHandler(memoryRepo, m.Log)
-
-		return h, nil
+		m.waitForFirstSync(ctx, m.startSyncLoop(ctx, syncer, memoryRepo), maxSeedWait)
+		return newHandler(memoryRepo, m.Log), nil
 	}
 }
 
@@ -187,6 +174,28 @@ func (m *Factory) retryIndefinitely(ctx context.Context, f func() error, wait ti
 			return
 		case <-time.After(wait):
 		}
+	}
+}
+
+// startSyncLoop runs the sync loop of syncer in the background until ctx is done, and then stops repo.
+// The returned channel is closed after the first successful sync.
+func (m *Factory) startSyncLoop(ctx context.Context, syncer *Syncer, repo Repository) <-chan struct{} {
+	firstSyncDone := make(chan struct{})
+	rruntime.Go(func() {
+		syncer.SyncLoop(ctx, func() { close(firstSyncDone) })
+		if err := repo.Stop(); err != nil {
+			m.Log.Warnn("Could not stop suppression repository", obskit.Error(err))
+		}
+	})
+	return firstSyncDone
+}
+
+func (m *Factory) waitForFirstSync(ctx context.Context, firstSyncDone <-chan struct{}, maxWait time.Duration) {
+	select {
+	case <-firstSyncDone:
+	case <-ctx.Done():
+	case <-time.After(maxWait):
+		m.Log.Warnn("First suppression sync not done after period, proceeding...", logger.NewDurationField("period", maxWait))
 	}
 }
 

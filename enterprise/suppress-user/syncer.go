@@ -48,6 +48,14 @@ func WithPollIntervalFn(pollIntervalFn func() time.Duration) SyncerOpt {
 	}
 }
 
+// WithInitialRetryInterval sets the interval between failed syncs until the first sync succeeds.
+// The poll interval applies when it is shorter.
+func WithInitialRetryInterval(interval time.Duration) SyncerOpt {
+	return func(c *Syncer) {
+		c.initialRetryInterval = interval
+	}
+}
+
 // WithLogger sets the logger to use in the syncer
 func WithLogger(log logger.Logger) SyncerOpt {
 	return func(c *Syncer) {
@@ -77,14 +85,15 @@ func NewSyncer(baseURL string, identifier identity.Identifier, r Repository, opt
 	}
 
 	s := &Syncer{
-		url:                url,
-		id:                 identifier,
-		r:                  r,
-		log:                logger.NOP,
-		client:             &http.Client{},
-		pageSize:           100,
-		pollIntervalFn:     func() time.Duration { return 30 * time.Second },
-		defaultWorkspaceID: identifier.ID(),
+		url:                  url,
+		id:                   identifier,
+		r:                    r,
+		log:                  logger.NOP,
+		client:               &http.Client{},
+		pageSize:             100,
+		pollIntervalFn:       func() time.Duration { return 30 * time.Second },
+		initialRetryInterval: 5 * time.Second,
+		defaultWorkspaceID:   identifier.ID(),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -98,24 +107,39 @@ type Syncer struct {
 	id  identity.Identifier
 	r   Repository
 
-	client             *http.Client
-	log                logger.Logger
-	pageSize           int
-	pollIntervalFn     func() time.Duration
-	defaultWorkspaceID string
+	client               *http.Client
+	log                  logger.Logger
+	pageSize             int
+	pollIntervalFn       func() time.Duration
+	initialRetryInterval time.Duration
+	defaultWorkspaceID   string
 }
 
-// SyncLoop runs the sync loop until the provided context is done
-func (s *Syncer) SyncLoop(ctx context.Context) {
+// SyncLoop syncs right away and then once every poll interval, until the provided context is done.
+// Until a sync succeeds, failed syncs are retried every initial retry interval, or every poll interval if it is shorter.
+// If onFirstSync is not nil, it is called once, after the first successful sync.
+func (s *Syncer) SyncLoop(ctx context.Context, onFirstSync func()) {
+	var synced bool
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.Sync(ctx); err != nil {
+			s.log.Errorn("Failed to sync suppressions", obskit.Error(err))
+		} else if !synced {
+			synced = true
+			if onFirstSync != nil {
+				onFirstSync()
+			}
+		}
+		wait := s.pollIntervalFn()
+		if !synced {
+			wait = min(wait, s.initialRetryInterval)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(s.pollIntervalFn()):
-		}
-		err := s.Sync(ctx)
-		if err != nil {
-			s.log.Errorn("Failed to sync suppressions", obskit.Error(err))
+		case <-time.After(wait):
 		}
 	}
 }

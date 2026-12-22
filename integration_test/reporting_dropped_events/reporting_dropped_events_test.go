@@ -1152,8 +1152,8 @@ func TestReportingDroppedEvents(t *testing.T) {
 			return count
 		}
 
-		// The sync loop is started asynchronously and Setup returns immediately, so events sent
-		// before the first page has been added to the repository would not be suppressed at all.
+		// Setup waits for the first suppression sync for up to maxSeedWait and then returns without it,
+		// so on a slow first sync, events sent right away would not be suppressed at all.
 		// Waiting for the *second* request is what makes this a barrier rather than a race: the
 		// second sync can only start after the first page was added to the repository.
 		require.Eventually(t, func() bool {
