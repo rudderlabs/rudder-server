@@ -20,6 +20,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/sqlconnect-go/sqlconnect"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	"github.com/rudderlabs/rudder-server/utils/privateip"
@@ -115,6 +116,15 @@ func (d *Dialer) ClickHouseDialContext(timeout time.Duration, tlsConfig *tls.Con
 		}
 		return (&tls.Dialer{NetDialer: d.Dialer, Config: tlsConfig}).DialContext(ctx, "tcp", addr)
 	}
+}
+
+// DBOptions returns the options that make a Databricks or Fabric client run the dialer's check on every IP it dials,
+// or none for a nil Dialer.
+func (d *Dialer) DBOptions() []sqlconnect.DBOption {
+	if d == nil {
+		return nil
+	}
+	return []sqlconnect.DBOption{sqlconnect.WithDialControl(d.Control)}
 }
 
 // Resolve is for clients that take no dialer. It returns an IP of host, or privateip.ErrDenied if any of its IPs

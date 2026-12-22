@@ -181,7 +181,7 @@ func TestTestConnectionBlocksPrivateIPs(t *testing.T) {
 		})
 	}
 
-	// sqlconnect refuses loopback itself, but not the other private ranges.
+	// loopback is refused by the clients themselves, the other private ranges are not
 	for destType, warehouseConf := range map[string]map[string]any{
 		whutils.DELTALAKE: {"host": "10.0.0.1", "port": "443", "path": "/sql", "token": "token"},
 		whutils.MicrosoftFabric: {
@@ -194,7 +194,7 @@ func TestTestConnectionBlocksPrivateIPs(t *testing.T) {
 			conf := config.New()
 			conf.Set("Warehouse."+destType+".privateIPMode", "block")
 			require.ErrorIs(t, testConnection(t, conf, stat, newWarehouse(destType, warehouseConf)), privateip.ErrDenied)
-			require.EqualValues(t, 1, foundCount(t, stat, destType, true))
+			require.Positive(t, foundCount(t, stat, destType, true))
 		})
 	}
 }

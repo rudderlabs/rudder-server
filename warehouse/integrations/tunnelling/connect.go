@@ -1,12 +1,10 @@
 package tunnelling
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"strconv"
 	"strings"
 
@@ -61,27 +59,16 @@ func Connect(dsn string, config Config, dialer *egress.Dialer) (*sql.DB, error) 
 		return nil, fmt.Errorf("reading ssh tunnel config: %w", err)
 	}
 
-	if dialer != nil {
-		sshAddr, err := dialer.Resolve(context.Background(), tunnelConfig.Host)
-		if errors.Is(err, privateip.ErrDenied) {
-			return nil, fmt.Errorf("checking ssh host: %w", err)
-		}
-		if err != nil {
-			return nil, classifyTunnelError(err)
-		}
-		if ip, parseErr := netip.ParseAddr(sshAddr); parseErr == nil && ip.Is6() {
-			sshAddr = "[" + sshAddr + "]" // EncodeWithDSN joins host and port without brackets
-		}
-		tunnelConfig.Host = sshAddr
-	}
-
 	// Do not wrap these errors: they can contain credentials.
 	encodedDSN, err := tunnelConfig.EncodeWithDSN(dsn)
 	if err != nil {
 		return nil, ErrEncodingDSN
 	}
 
-	db, err := sql.Open("sql+ssh", encodedDSN)
+	db, err := open(encodedDSN, dialer)
+	if errors.Is(err, privateip.ErrDenied) {
+		return nil, fmt.Errorf("checking ssh host: %w", privateip.ErrDenied)
+	}
 	if err != nil {
 		return nil, classifyTunnelError(err)
 	}
@@ -92,6 +79,18 @@ func Connect(dsn string, config Config, dialer *egress.Dialer) (*sql.DB, error) 
 	}
 
 	return db, nil
+}
+
+// open opens the tunnel, dialling the SSH host through dialer when it is set.
+func open(encodedDSN string, dialer *egress.Dialer) (*sql.DB, error) {
+	if dialer == nil {
+		return sql.Open("sql+ssh", encodedDSN)
+	}
+	connector, err := stunnel.NewConnector(encodedDSN, dialer.Dialer)
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(connector), nil
 }
 
 // classifyTunnelError maps an error from opening the tunnel to a fixed error per failure class.

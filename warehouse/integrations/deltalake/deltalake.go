@@ -229,8 +229,9 @@ func (d *Deltalake) connect() (*sqlmiddleware.DB, error) {
 		MaxRetryWaitTime: d.config.retryMaxWait,
 	}
 
-	// sqlconnect takes no dialer, so the host is checked before connecting.
-	if _, err := egress.NewDialer(d.conf, d.stats, d.logger, &d.Warehouse).Resolve(context.Background(), host); err != nil {
+	dialer := egress.NewDialer(d.conf, d.stats, d.logger, &d.Warehouse)
+	// the driver retries a refused dial for minutes, so the host is checked first
+	if _, err := dialer.Resolve(context.Background(), host); err != nil {
 		return nil, fmt.Errorf("checking databricks host: %w", err)
 	}
 
@@ -239,7 +240,7 @@ func (d *Deltalake) connect() (*sqlmiddleware.DB, error) {
 		return nil, fmt.Errorf("marshalling credentials: %w", err)
 	}
 
-	sqlConnectDB, err := sqlconnect.NewDB("databricks", credentialsJSON)
+	sqlConnectDB, err := sqlconnect.NewDB("databricks", credentialsJSON, dialer.DBOptions()...)
 	if err != nil {
 		return nil, fmt.Errorf("creating sqlconnect db: %w", err)
 	}

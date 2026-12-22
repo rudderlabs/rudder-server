@@ -128,15 +128,11 @@ func (f *MicrosoftFabric) connectionConfig() sqlconnectconfig.Fabric {
 
 func (f *MicrosoftFabric) connect() (*sqlmw.DB, error) {
 	connConfig := f.connectionConfig()
-	// sqlconnect takes no dialer, so the host is checked before connecting.
-	if _, err := egress.NewDialer(f.conf, f.stats, f.logger, &f.warehouse).Resolve(context.Background(), connConfig.Host); err != nil {
-		return nil, fmt.Errorf("checking fabric host: %w", err)
-	}
 	credentialsJSON, err := jsonrs.Marshal(connConfig)
 	if err != nil {
 		return nil, fmt.Errorf("marshalling credentials: %w", err)
 	}
-	sqlConnectDB, err := sqlconnect.NewDB("fabric", credentialsJSON)
+	sqlConnectDB, err := sqlconnect.NewDB("fabric", credentialsJSON, egress.NewDialer(f.conf, f.stats, f.logger, &f.warehouse).DBOptions()...)
 	if err != nil {
 		return nil, fmt.Errorf("creating sqlconnect db: %w", err)
 	}
