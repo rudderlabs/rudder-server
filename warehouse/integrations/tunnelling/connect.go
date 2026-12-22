@@ -61,17 +61,19 @@ func Connect(dsn string, config Config, dialer *egress.Dialer) (*sql.DB, error) 
 		return nil, fmt.Errorf("reading ssh tunnel config: %w", err)
 	}
 
-	sshAddr, err := dialer.Resolve(context.Background(), tunnelConfig.Host)
-	if errors.Is(err, privateip.ErrDenied) {
-		return nil, fmt.Errorf("checking ssh host: %w", err)
+	if dialer != nil {
+		sshAddr, err := dialer.Resolve(context.Background(), tunnelConfig.Host)
+		if errors.Is(err, privateip.ErrDenied) {
+			return nil, fmt.Errorf("checking ssh host: %w", err)
+		}
+		if err != nil {
+			return nil, classifyTunnelError(err)
+		}
+		if ip, parseErr := netip.ParseAddr(sshAddr); parseErr == nil && ip.Is6() {
+			sshAddr = "[" + sshAddr + "]" // EncodeWithDSN joins host and port without brackets
+		}
+		tunnelConfig.Host = sshAddr
 	}
-	if err != nil {
-		return nil, classifyTunnelError(err)
-	}
-	if ip, parseErr := netip.ParseAddr(sshAddr); parseErr == nil && ip.Is6() {
-		sshAddr = "[" + sshAddr + "]" // EncodeWithDSN joins host and port without brackets
-	}
-	tunnelConfig.Host = sshAddr
 
 	// Do not wrap these errors: they can contain credentials.
 	encodedDSN, err := tunnelConfig.EncodeWithDSN(dsn)
