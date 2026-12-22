@@ -26,7 +26,8 @@ func s3ReadPolicy(locations ...string) (string, error) {
 	if len(locations) == 0 {
 		return "", errors.New("s3 read policy: no object locations")
 	}
-	var buckets, prefixes, objects []string
+	var bucket string // rudder storage has one
+	var folders []string
 	for _, location := range locations {
 		s3Location := location
 		if !strings.HasPrefix(location, "s3://") { // redshift passes load files as they are in its manifest
@@ -36,27 +37,27 @@ func s3ReadPolicy(locations ...string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("s3 read policy: unescaping location: %w", err)
 		}
-		bucket, key, _ := strings.Cut(strings.TrimPrefix(s3Location, "s3://"), "/")
+		locationBucket, key, _ := strings.Cut(strings.TrimPrefix(s3Location, "s3://"), "/")
 		folder := path.Dir(key)
-		if bucket == "" || !strings.Contains(folder, "/") {
+		if locationBucket == "" || (bucket != "" && locationBucket != bucket) || !strings.Contains(folder, "/") {
 			return "", fmt.Errorf("s3 read policy: cannot limit credentials to the folder of %q", location)
 		}
-		folder = policyLiteral.Replace(folder) // table names come from event names
-		buckets = append(buckets, "arn:aws:s3:::"+bucket)
-		prefixes = append(prefixes, folder+"*") // snowflake lists the folder without the slash; reads stay in it
-		objects = append(objects, "arn:aws:s3:::"+bucket+"/"+folder+"/*")
+		bucket = locationBucket
+		folders = append(folders, policyLiteral.Replace(folder)) // table names come from event names
 	}
-	buckets = lo.Uniq(buckets)
-
+	folders = lo.Uniq(folders)
+	// snowflake lists a folder without the slash; reads stay in it
+	prefixes := lo.Map(folders, func(folder string, _ int) string { return folder + "*" })
+	objects := lo.Map(folders, func(folder string, _ int) string { return "arn:aws:s3:::" + bucket + "/" + folder + "/*" })
 	policy, err := jsonrs.Marshal(map[string]any{
 		"Version": "2012-10-17",
 		"Statement": []map[string]any{
 			{
-				"Effect": "Allow", "Action": "s3:ListBucket", "Resource": buckets,
-				"Condition": map[string]any{"StringLike": map[string]any{"s3:prefix": lo.Uniq(prefixes)}},
+				"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::" + bucket,
+				"Condition": map[string]any{"StringLike": map[string]any{"s3:prefix": prefixes}},
 			},
-			{"Effect": "Allow", "Action": []string{"s3:GetObject", "s3:GetObjectVersion"}, "Resource": lo.Uniq(objects)},
-			{"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": buckets},
+			{"Effect": "Allow", "Action": []string{"s3:GetObject", "s3:GetObjectVersion"}, "Resource": objects},
+			{"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": "arn:aws:s3:::" + bucket},
 			{ // for SSE-KMS objects; only through S3, so it decrypts nothing the reads above do not
 				"Effect": "Allow", "Action": "kms:Decrypt", "Resource": "*",
 				"Condition": map[string]any{"StringLike": map[string]any{"kms:ViaService": "s3.*.amazonaws.com"}},
@@ -77,14 +78,12 @@ func s3ReadPolicy(locations ...string) (string, error) {
 func asciiJSON(document string) string {
 	var b strings.Builder
 	for _, r := range document {
-		switch {
-		case r < 0x80:
+		if r < 0x80 {
 			b.WriteRune(r)
-		case r <= 0xFFFF:
-			fmt.Fprintf(&b, `\u%04x`, r)
-		default:
-			r1, r2 := utf16.EncodeRune(r)
-			fmt.Fprintf(&b, `\u%04x\u%04x`, r1, r2)
+			continue
+		}
+		for _, unit := range utf16.Encode([]rune{r}) { // two units past U+FFFF, as JSON writes them
+			fmt.Fprintf(&b, `\u%04x`, unit)
 		}
 	}
 	return b.String()

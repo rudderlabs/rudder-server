@@ -48,7 +48,7 @@ func TestS3ReadPolicy(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.JSONEq(t, `{"Version":"2012-10-17","Statement":[
-			{"Effect":"Allow","Action":"s3:ListBucket","Resource":["arn:aws:s3:::bucket"],"Condition":{"StringLike":{"s3:prefix":[
+			{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::bucket","Condition":{"StringLike":{"s3:prefix":[
 				"ns/manifests/src1/dst1/date/tracks/u1*",
 				"ns/load-objects/tracks/src1/gen1*",
 				"ns/load-objects/tracks/src1/gen2*"]}}},
@@ -56,7 +56,7 @@ func TestS3ReadPolicy(t *testing.T) {
 				"arn:aws:s3:::bucket/ns/manifests/src1/dst1/date/tracks/u1/*",
 				"arn:aws:s3:::bucket/ns/load-objects/tracks/src1/gen1/*",
 				"arn:aws:s3:::bucket/ns/load-objects/tracks/src1/gen2/*"]},
-			{"Effect":"Allow","Action":"s3:GetBucketLocation","Resource":["arn:aws:s3:::bucket"]},
+			{"Effect":"Allow","Action":"s3:GetBucketLocation","Resource":"arn:aws:s3:::bucket"},
 			{"Effect":"Allow","Action":"kms:Decrypt","Resource":"*","Condition":{"StringLike":{"kms:ViaService":"s3.*.amazonaws.com"}}}]}`, policy)
 	})
 
@@ -95,6 +95,7 @@ func TestS3ReadPolicy(t *testing.T) {
 			"too few folders":   {[]string{bucketURL + "tracks/1.csv.gz"}, noFolder},
 			"not s3":            {[]string{"https://storage.googleapis.com/bucket/a/b/c/1.csv.gz"}, noFolder},
 			"no bucket":         {[]string{"s3:///a/b/c/1.csv.gz"}, noFolder},
+			"another bucket":    {[]string{testLoadFile, "s3://other/ns/load-objects/tracks/src1/gen1/1.csv.gz"}, noFolder},
 			"one of many":       {[]string{testLoadFile, "https://example.com/bucket/a/b/c/1.csv.gz"}, noFolder},
 			"policy too long":   {tooLong, "at most 2048 are allowed"},
 		} {
