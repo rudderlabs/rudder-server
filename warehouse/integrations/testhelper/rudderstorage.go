@@ -36,9 +36,8 @@ func LimitRudderStorageCredentials(t *testing.T, bucket, accessKeyID, accessKey 
 	var limited atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		policy := r.FormValue("Policy")
-		if policy != "" {
-			limited.Store(true)
-		} else { // the service's own uploads and downloads
+		scoped := policy != ""
+		if !scoped { // the service's own uploads and downloads
 			policy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`
 		}
 		output, err := sts.GetFederationToken(r.Context(), &stsv2.GetFederationTokenInput{
@@ -49,7 +48,8 @@ func LimitRudderStorageCredentials(t *testing.T, bucket, accessKeyID, accessKey 
 			return
 		}
 		c := output.Credentials
-		if r.FormValue("Policy") != "" {
+		if scoped {
+			limited.Store(true)
 			if err := readsLeafFoldersOnly(r.Context(), bucket, policy, c.AccessKeyId, c.SecretAccessKey, c.SessionToken); err != nil {
 				t.Errorf("limited credentials: %v", err)
 			}
