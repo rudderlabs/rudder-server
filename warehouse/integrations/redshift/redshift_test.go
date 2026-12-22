@@ -1439,11 +1439,11 @@ func TestIntegration(t *testing.T) {
 			testCases := []struct {
 				name             string
 				loadByFolderPath bool
-				limited          bool
+				useRudderStorage bool
 			}{
 				{name: "loadByFolderPath = false", loadByFolderPath: false},
 				{name: "loadByFolderPath = true", loadByFolderPath: true},
-				{name: "loadByFolderPath = true with use rudder storage and limited credentials", loadByFolderPath: true, limited: true},
+				{name: "loadByFolderPath = true with use rudder storage and limited credentials", loadByFolderPath: true, useRudderStorage: true},
 			}
 
 			for i, tc := range testCases {
@@ -1471,7 +1471,7 @@ func TestIntegration(t *testing.T) {
 					c.Set("Warehouse.redshift.loadByFolderPath", tc.loadByFolderPath)
 
 					warehouse := warehouse
-					if tc.limited {
+					if tc.useRudderStorage {
 						whth.LimitRudderStorageCredentials(t, credentials.BucketName, credentials.AccessKeyID, credentials.AccessKey)
 						warehouse.Destination.Config = maps.Clone(warehouse.Destination.Config)
 						warehouse.Destination.Config["useRudderStorage"] = true
