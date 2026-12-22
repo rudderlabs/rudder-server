@@ -18,6 +18,7 @@ import (
 
 	"github.com/rudderlabs/rudder-server/services/notifier"
 	sqlmw "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/egress"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/repo"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
@@ -248,11 +249,15 @@ func (m *Manager) processPendingJobs(ctx context.Context, pendingJobs []model.So
 
 		for _, job := range pendingJobsMap {
 			if job.Error != nil {
+				maxAttempts := m.config.maxAttemptsPerJob
+				if egress.Refused(job.Error) {
+					maxAttempts = -1 // retrying a refused connection cannot succeed
+				}
 				err = m.sourceRepo.OnUpdateFailure(
 					ctx,
 					job.ID,
 					job.Error,
-					m.config.maxAttemptsPerJob,
+					maxAttempts,
 				)
 				if err != nil {
 					return fmt.Errorf("on update failure for source job %d: %w", job.ID, err)

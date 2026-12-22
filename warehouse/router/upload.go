@@ -781,7 +781,8 @@ func (job *UploadJob) setUploadError(statusError error, state string) (string, e
 	// exceeded.
 	uploadErrorAttempts := uploadErrors[state]["attempt"].(int)
 
-	if job.Aborted(uploadErrorAttempts, job.getUploadFirstAttemptTime()) {
+	// retrying a refused connection cannot succeed
+	if job.Aborted(uploadErrorAttempts, job.getUploadFirstAttemptTime()) || jobErrorType == model.PrivateIPError {
 		state = model.Aborted
 	}
 

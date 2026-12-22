@@ -2,6 +2,7 @@ package router_test
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,6 +11,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/manager"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/router"
@@ -222,6 +224,15 @@ func TestErrorHandler_MatchUploadJobErrorType(t *testing.T) {
 		er := &router.ErrorHandler{Mapper: m}
 		jobErrorType := er.MatchUploadJobErrorType(errors.New("unknown error"))
 		require.Equal(t, jobErrorType, model.UncategorizedError)
+	})
+
+	t.Run("refused connection", func(t *testing.T) {
+		m, err := manager.New(warehouseutils.RS, config.New(), logger.NOP, stats.NOP)
+		require.NoError(t, err)
+
+		er := &router.ErrorHandler{Mapper: m}
+		require.Equal(t, model.PrivateIPError, er.MatchUploadJobErrorType(fmt.Errorf("connecting: %w", privateip.ErrDenied)))
+		require.Equal(t, model.PrivateIPError, (&router.ErrorHandler{}).MatchUploadJobErrorType(privateip.ErrDenied))
 	})
 
 	t.Run("Nil manager", func(t *testing.T) {
