@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -74,6 +75,102 @@ func TestBlockPrivateIPs(t *testing.T) {
 			require.Eventually(t, func() bool { return accepted.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
 		})
 	}
+}
+
+func TestBlockPrivateIPsTLS(t *testing.T) {
+	// The guard always refuses loopback, so the listener uses another address of this host, and the blocked ranges
+	// are narrowed to TEST-NET-1 so that address is allowed.
+	ip := hostIP(t)
+	t.Setenv("RSERVER_ROUTER_REDIS_BLOCK_PRIVATE_IPS", "true")
+	t.Setenv("RSERVER_ROUTER_REDIS_PRIVATE_IPRANGES", "192.0.2.0/24")
+
+	for _, tc := range []struct {
+		name        string
+		clusterMode bool
+	}{
+		{name: "single node", clusterMode: false},
+		{name: "cluster", clusterMode: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = listener.Close() })
+			// the listener reads the first byte of every connection, keeps the first connection's, and closes them
+			firstByte := make(chan byte, 1)
+			go func() {
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+					b := make([]byte, 1)
+					if _, err := io.ReadFull(conn, b); err == nil {
+						select {
+						case firstByte <- b[0]:
+						default:
+						}
+					}
+					_ = conn.Close()
+				}
+			}()
+
+			m := NewRedisManager(map[string]any{
+				"address": listener.Addr().String(), "clusterMode": tc.clusterMode, "secure": true,
+			})
+			t.Cleanup(func() { _ = m.Close() })
+
+			// the listener is not a Redis server, so the command fails after the client has sent its first bytes
+			require.Error(t, m.HSet("hash", "key", "value"))
+
+			select {
+			case b := <-firstByte:
+				require.Equal(t, byte(0x16), b, "the client must open with a TLS handshake record, not plaintext")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the listener received nothing")
+			}
+		})
+	}
+}
+
+func TestDialerRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		block  string
+		dials  int
+		reason string
+	}{
+		{name: "blocked", block: "true", dials: 1, reason: "the guard's dialer must dial once per attempt"},
+		{name: "not blocked", block: "false", dials: 5, reason: "go-redis' default must be kept"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RSERVER_ROUTER_REDIS_BLOCK_PRIVATE_IPS", tc.block)
+
+			single := NewRedisManager(map[string]any{"address": "192.0.2.1:6379", "clusterMode": false})
+			t.Cleanup(func() { _ = single.Close() })
+			cluster := NewRedisManager(map[string]any{"address": "192.0.2.1:6379", "clusterMode": true})
+			t.Cleanup(func() { _ = cluster.Close() })
+
+			require.Equal(t, tc.dials, single.client.Options().DialerRetries, tc.reason)
+			require.Equal(t, tc.dials, cluster.clusterClient.Options().DialerRetries, tc.reason)
+		})
+	}
+}
+
+// hostIP returns an IPv4 address of this host that is neither loopback nor link-local, or skips the test.
+func hostIP(t *testing.T) string {
+	t.Helper()
+	addrs, err := net.InterfaceAddrs()
+	require.NoError(t, err)
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok || ipNet.IP.To4() == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() {
+			continue
+		}
+		return ipNet.IP.String()
+	}
+	t.Skip("this host has no IPv4 address other than loopback and link-local")
+	return ""
 }
 
 func TestGuardedDialerTLS(t *testing.T) {

@@ -78,6 +78,13 @@ func (m *RedisManager) CreateClient() {
 	}
 
 	netDialer := privateip.NewClientDialer(kitconfig.Default, "REDIS")
+	// With a custom Dialer, go-redis retries a failed dial sequence in each of the MaxRetries+1 attempts of a
+	// command, instead of stopping after the first one. One dial per attempt keeps a dead Redis about as slow
+	// to fail as with the default dialer. Zero keeps go-redis' default when the guard is off.
+	var dialerRetries int
+	if netDialer != nil {
+		dialerRetries = 1
+	}
 
 	if m.clusterMode {
 		addrs := strings.Split(addr, ",")
@@ -85,8 +92,9 @@ func (m *RedisManager) CreateClient() {
 			addrs[i] = strings.TrimSpace(addrs[i])
 		}
 		opts := redis.ClusterOptions{
-			Addrs:    addrs,
-			Password: password,
+			Addrs:         addrs,
+			Password:      password,
+			DialerRetries: dialerRetries,
 		}
 		if shouldSecureConn {
 			opts.TLSConfig = &tlsConfig
@@ -99,9 +107,10 @@ func (m *RedisManager) CreateClient() {
 			db, _ = strconv.Atoi(dbStr)
 		}
 		opts := redis.Options{
-			Addr:     strings.TrimSpace(addr),
-			Password: password,
-			DB:       db,
+			Addr:          strings.TrimSpace(addr),
+			Password:      password,
+			DB:            db,
+			DialerRetries: dialerRetries,
 		}
 		if shouldSecureConn {
 			opts.TLSConfig = &tlsConfig
