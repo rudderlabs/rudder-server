@@ -26,7 +26,7 @@ import (
 // would tell them what is listening on it, or relay its response.
 var (
 	errUnreachable    = errors.New("unable to reach the host: check the host, port and network access")
-	errTimeout        = errors.New("connection timeout")
+	errTimeout        = errors.New("connection timed out: check the host, port and network access")
 	errTLS            = errors.New("unable to establish a TLS connection: check the SSL settings")
 	errAuthentication = errors.New("authentication failed: check the credentials")
 	errDatabase       = errors.New("database does not exist or is not accessible")

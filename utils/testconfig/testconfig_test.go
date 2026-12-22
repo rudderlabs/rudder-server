@@ -123,7 +123,6 @@ func TestCheckObjectStorage(t *testing.T) {
 				cfg := map[string]any{"bucketName": "b", "credentials": tc.credentials}
 				require.NoError(t, testconfig.CheckObjectStorage(config.New(), stats.NOP, dest, "GCS", cfg), "off by default")
 				require.NoError(t, testconfig.CheckObjectStorage(newConf("report"), stats.NOP, dest, "GCS", cfg))
-				require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), stats.NOP, dest, "S3", cfg), "only GCS uses the key")
 
 				err := testconfig.CheckObjectStorage(newConf("block"), stats.NOP, dest, "GCS", cfg)
 				if tc.blocked {
@@ -134,6 +133,9 @@ func TestCheckObjectStorage(t *testing.T) {
 				}
 			})
 		}
+
+		cfg := map[string]any{"bucketName": "b", "credentials": `{"token_uri":"https://attacker.example/token"}`}
+		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), stats.NOP, dest, "S3", cfg), "only GCS uses the key")
 	})
 
 	t.Run("provider setting overrides the global one", func(t *testing.T) {
