@@ -25,6 +25,7 @@ import (
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
@@ -53,6 +54,7 @@ func (m *Factory) Setup(ctx context.Context, backendConfig backendconfig.Backend
 	}
 
 	m.Log.Infon("Setting up Suppress User Feature")
+	setupStart := time.Now()
 
 	backendConfig.WaitForConfig(ctx)
 
@@ -68,6 +70,7 @@ func (m *Factory) Setup(ctx context.Context, backendConfig backendconfig.Backend
 		backupServiceRetryInterval: config.GetDurationVar(2, time.Second, "BackendConfig.Regulations.backupServiceRetryInterval"),
 	}
 
+	mode := "memory"
 	var repo Repository
 	var err error
 	if config.GetBoolVar(true, "BackendConfig.Regulations.useBadgerDB") {
@@ -75,9 +78,15 @@ func (m *Factory) Setup(ctx context.Context, backendConfig backendconfig.Backend
 		if err != nil {
 			return nil, fmt.Errorf("could not get repo path: %w", err)
 		}
-		if !alreadySynced(s.fullSuppressionPath) && config.IsSet("SUPPRESS_USER_BACKUP_SERVICE_URL") {
+		switch {
+		case alreadySynced(s.fullSuppressionPath):
+			mode = "alreadySynced"
+			repo, err = s.setupFromAPI(ctx)
+		case config.IsSet("SUPPRESS_USER_BACKUP_SERVICE_URL"):
+			mode = "backupService"
 			repo, err = s.setupFromBackupService(ctx)
-		} else {
+		default:
+			mode = "noBackupService"
 			repo, err = s.setupFromAPI(ctx)
 		}
 	} else {
@@ -86,6 +95,7 @@ func (m *Factory) Setup(ctx context.Context, backendConfig backendconfig.Backend
 	if err != nil {
 		return nil, err
 	}
+	m.Log.Infon("Suppress User Feature set up", logger.NewStringField("mode", mode), logger.NewDurationField("elapsed", time.Since(setupStart)))
 	return newHandler(repo, m.Log), nil
 }
 
@@ -132,7 +142,9 @@ func (s *setup) setupFromBackupService(ctx context.Context) (Repository, error) 
 		backoff.WithMaxElapsedTime(s.backupServiceMaxWait),
 	)
 	cancelLatest()
-	if err != nil {
+	if err == nil {
+		s.log.Infon("Latest suppressions export restored", logger.NewDurationField("elapsed", time.Since(start)))
+	} else {
 		s.log.Warnn("Could not restore the latest suppressions export, syncing the latest suppressions from the API",
 			logger.NewDurationField("elapsed", time.Since(start)),
 			obskit.Error(err),
@@ -152,7 +164,6 @@ func (s *setup) setupFromBackupService(ctx context.Context) (Repository, error) 
 	}
 
 	latestSyncCtx, stopLatestSync := context.WithCancel(ctx)
-	s.log.Infon("Starting latest suppression sync")
 	latestFirstSyncDone := s.startSyncLoop(latestSyncCtx, latestSyncer, latestRepo, func() {
 		if err := os.RemoveAll(s.latestSuppressionPath); err != nil {
 			s.log.Errorn("Latest Sync failed: could not remove repo", obskit.Error(err))
@@ -161,8 +172,10 @@ func (s *setup) setupFromBackupService(ctx context.Context) (Repository, error) 
 	})
 
 	repo := &RepoSwitcher{Repository: latestRepo}
+	latestRepoActive := stats.Default.NewStat("suppress_user_latest_repository_active", stats.GaugeType)
+	latestRepoActive.Gauge(1)
 	rruntime.Go(func() {
-		s.switchToFullExport(ctx, repo, stopLatestSync)
+		s.switchToFullExport(ctx, repo, stopLatestSync, latestRepoActive)
 	})
 	s.waitForFirstSync(ctx, latestFirstSyncDone)
 	return repo, nil
@@ -171,13 +184,15 @@ func (s *setup) setupFromBackupService(ctx context.Context) (Repository, error) 
 // switchToFullExport restores the full export, retrying with an exponential backoff from backupServiceRetryInterval
 // up to a minute until it is restored or ctx is done, and syncs it. 4xx responses are retried too, since the full
 // export is missing until the backup service creates it. After its first successful sync, the full repository is
-// marked as synced, repo switches to it and stopLatestSync stops the sync of the latest repository.
-func (s *setup) switchToFullExport(ctx context.Context, repo *RepoSwitcher, stopLatestSync context.CancelFunc) {
+// marked as synced, repo switches to it, latestRepoActive is set to 0 and stopLatestSync stops the sync of the
+// latest repository.
+func (s *setup) switchToFullExport(ctx context.Context, repo *RepoSwitcher, stopLatestSync context.CancelFunc, latestRepoActive stats.Gauge) {
 	retryBackoff := backoff.NewExponentialBackOff()
 	retryBackoff.InitialInterval = s.backupServiceRetryInterval
 	retryBackoff.MaxInterval = time.Minute
 	var fullSyncer *Syncer
 	var fullRepo Repository
+	start := time.Now()
 	err := backoffvoid.Retry(ctx,
 		func() (err error) {
 			fullSyncer, fullRepo, err = s.newSyncerFromExport(ctx, s.fullSuppressionPath, "full-export")
@@ -185,21 +200,20 @@ func (s *setup) switchToFullExport(ctx context.Context, repo *RepoSwitcher, stop
 		},
 		backoff.WithBackOff(retryBackoff),
 		backoff.WithMaxElapsedTime(0),
-		backoff.WithNotify(func(err error, _ time.Duration) {
-			s.log.Errorn("Could not restore the full suppressions export, retrying", obskit.Error(err))
+		backoff.WithNotify(func(err error, next time.Duration) {
+			s.log.Errorn("Could not restore the full suppressions export, retrying", logger.NewDurationField("retryIn", next), obskit.Error(err))
 		}),
 	)
 	if err != nil { // ctx is done
 		return
 	}
 
-	s.log.Infon("First full suppression sync started")
+	s.log.Infon("Full suppressions export restored", logger.NewDurationField("elapsed", time.Since(start)))
 	select {
 	case <-s.startSyncLoop(ctx, fullSyncer, fullRepo, nil):
 	case <-ctx.Done():
 		return
 	}
-	s.log.Infon("First full suppression sync done")
 
 	marker, err := os.Create(filepath.Join(s.fullSuppressionPath, model.SyncDoneMarker))
 	if err == nil {
@@ -209,6 +223,7 @@ func (s *setup) switchToFullExport(ctx context.Context, repo *RepoSwitcher, stop
 		s.log.Errorn("Could not create sync done marker", obskit.Error(err))
 	}
 	repo.Switch(fullRepo)
+	latestRepoActive.Gauge(0)
 	s.log.Infon("Switched to full suppression repository")
 	stopLatestSync()
 }
@@ -216,7 +231,6 @@ func (s *setup) switchToFullExport(ctx context.Context, repo *RepoSwitcher, stop
 // setupFromAPI syncs the full repository from the API and returns it once the first sync is done,
 // or after maxSeedWait.
 func (s *setup) setupFromAPI(ctx context.Context) (Repository, error) {
-	s.log.Infon("fullSuppression repo is already synced with backup service, starting syncLoop")
 	syncer, fullRepo, err := s.newSyncerWithBadgerRepo(s.fullSuppressionPath)
 	if err != nil {
 		return nil, err
@@ -229,7 +243,7 @@ func (s *setup) setupFromAPI(ctx context.Context) (Repository, error) {
 // or after maxSeedWait.
 func (s *setup) setupInMemory(ctx context.Context) (Repository, error) {
 	memoryRepo := NewMemoryRepository(s.log)
-	syncer, err := s.newSyncer(memoryRepo)
+	syncer, err := s.newSyncer(memoryRepo, s.log)
 	if err != nil {
 		return nil, err
 	}
@@ -268,12 +282,12 @@ func (s *setup) waitForFirstSync(ctx context.Context, firstSyncDone <-chan struc
 }
 
 // newSyncer returns a syncer of repo for the regulations API.
-func (s *setup) newSyncer(repo Repository) (*Syncer, error) {
+func (s *setup) newSyncer(repo Repository, log logger.Logger) (*Syncer, error) {
 	return NewSyncer(
 		config.GetStringVar("https://api.rudderstack.com", "SUPPRESS_USER_BACKEND_URL"),
 		s.identifier,
 		repo,
-		WithLogger(s.log),
+		WithLogger(log),
 		WithHttpClient(&http.Client{Timeout: config.GetDurationVar(30, time.Second, "HttpClient.suppressUser.timeout")}),
 		WithPageSize(config.GetIntVar(5000, 1, "BackendConfig.Regulations.pageSize")),
 		WithPollIntervalFn(func() time.Duration { return s.pollInterval.Load() }),
@@ -281,11 +295,12 @@ func (s *setup) newSyncer(repo Repository) (*Syncer, error) {
 }
 
 func (s *setup) newSyncerWithBadgerRepo(repoPath string) (*Syncer, Repository, error) {
-	repo, err := NewBadgerRepository(repoPath, s.log)
+	log := s.log.Withn(logger.NewStringField("repo", filepath.Base(repoPath)))
+	repo, err := NewBadgerRepository(repoPath, log)
 	if err != nil {
 		return nil, nil, fmt.Errorf("could not create badger repository: %w", err)
 	}
-	syncer, err := s.newSyncer(repo)
+	syncer, err := s.newSyncer(repo, log)
 	if err != nil {
 		return nil, nil, err
 	}

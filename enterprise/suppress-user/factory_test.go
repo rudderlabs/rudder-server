@@ -25,6 +25,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/rudder-go-kit/stats/memstats"
 
 	"github.com/rudderlabs/rudder-server/admin"
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
@@ -337,6 +338,14 @@ func TestSuppressionSetupBackupServiceUnavailable(t *testing.T) {
 	t.Run("syncs the latest suppressions from the API when the backup service keeps failing, then switches to the full export", func(t *testing.T) {
 		t.Setenv("RSERVER_BACKEND_CONFIG_REGULATIONS_BACKUP_SERVICE_MAX_WAIT", "200ms")
 		t.Setenv("RSERVER_BACKEND_CONFIG_REGULATIONS_BACKUP_SERVICE_RETRY_INTERVAL", "10ms")
+		statsStore, err := memstats.New()
+		require.NoError(t, err)
+		defaultStats := stats.Default
+		stats.Default = statsStore
+		t.Cleanup(func() { stats.Default = defaultStats })
+		latestRepoActive := func() float64 {
+			return statsStore.Get("suppress_user_latest_repository_active", stats.Tags{}).LastValue()
+		}
 		fullExportAvailable := make(chan struct{})
 		makeFullExportAvailable := sync.OnceFunc(func() { close(fullExportAvailable) })
 		h, tokens := setup(t, backupService{
@@ -352,6 +361,7 @@ func TestSuppressionSetupBackupServiceUnavailable(t *testing.T) {
 		})
 		t.Cleanup(makeFullExportAvailable) // runs before srv.Close, which waits for the handler
 		requireLatestFromAPI(t, h, tokens())
+		require.EqualValues(t, 1, latestRepoActive())
 
 		makeFullExportAvailable()
 		fullPath, _, err := getRepoPath()
@@ -359,6 +369,7 @@ func TestSuppressionSetupBackupServiceUnavailable(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return alreadySynced(fullPath) && h.GetSuppressedUser("workspace-2", "user-2", "src-4") != nil
 		}, 10*time.Second, 10*time.Millisecond)
+		require.Eventually(t, func() bool { return latestRepoActive() == 0 }, 10*time.Second, 10*time.Millisecond)
 	})
 
 	t.Run("retries the full export when it is missing, the backup service does not respond, its download fails, stalls or it is empty, without syncing all suppressions from the API", func(t *testing.T) {
