@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/samber/lo"
 
@@ -14,6 +15,9 @@ import (
 
 // maxSessionPolicyLen is the longest session policy STS accepts.
 const maxSessionPolicyLen = 2048
+
+// policyLiteral makes a policy match * ? and $ in a key as themselves, not as wildcards or a variable.
+var policyLiteral = strings.NewReplacer("$", "${$}", "*", "${*}", "?", "${?}")
 
 // s3ReadPolicy returns an IAM session policy that only reads the folders of the given objects, which are the
 // folders a COPY reads: all load files of a table in an upload share one generation, so one folder.
@@ -33,10 +37,10 @@ func s3ReadPolicy(locations ...string) (string, error) {
 		}
 		bucket, key, _ := strings.Cut(strings.TrimPrefix(s3Location, "s3://"), "/")
 		folder := path.Dir(key)
-		// * and ? are wildcards in a policy and ${...} is a variable: a configured prefix must not widen it.
-		if !strings.Contains(folder, "/") || strings.ContainsAny(s3Location, "*?$") {
+		if bucket == "" || !strings.Contains(folder, "/") {
 			return "", fmt.Errorf("s3 read policy: cannot limit credentials to the folder of %q", location)
 		}
+		folder = policyLiteral.Replace(folder) // table names come from event names
 		buckets = append(buckets, "arn:aws:s3:::"+bucket)
 		prefixes = append(prefixes, folder+"*") // snowflake lists the folder without the slash; reads stay in it
 		objects = append(objects, "arn:aws:s3:::"+bucket+"/"+folder+"/*")
@@ -61,8 +65,26 @@ func s3ReadPolicy(locations ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("s3 read policy: marshalling: %w", err)
 	}
-	if len(policy) > maxSessionPolicyLen {
-		return "", fmt.Errorf("s3 read policy: %d characters, at most %d are allowed", len(policy), maxSessionPolicyLen)
+	ascii := asciiJSON(string(policy))
+	if len(ascii) > maxSessionPolicyLen {
+		return "", fmt.Errorf("s3 read policy: %d characters, at most %d are allowed", len(ascii), maxSessionPolicyLen)
 	}
-	return string(policy), nil
+	return ascii, nil
+}
+
+// asciiJSON escapes every non-ASCII character of a JSON document, as STS takes only Latin-1 policies.
+func asciiJSON(document string) string {
+	var b strings.Builder
+	for _, r := range document {
+		switch {
+		case r < 0x80:
+			b.WriteRune(r)
+		case r <= 0xFFFF:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			r1, r2 := utf16.EncodeRune(r)
+			fmt.Fprintf(&b, `\u%04x\u%04x`, r1, r2)
+		}
+	}
+	return b.String()
 }

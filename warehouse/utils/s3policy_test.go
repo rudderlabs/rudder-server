@@ -60,6 +60,15 @@ func TestS3ReadPolicy(t *testing.T) {
 			{"Effect":"Allow","Action":"kms:Decrypt","Resource":"*","Condition":{"StringLike":{"kms:ViaService":"s3.*.amazonaws.com"}}}]}`, policy)
 	})
 
+	t.Run("names with wildcards and non-latin characters", func(t *testing.T) {
+		policy, err := s3ReadPolicy(bucketURL + "ns/load-objects/t%2A%3F%24%C3%BC%E8%A1%A8%F0%9F%98%80/src1/gen1/1.csv.gz")
+		require.NoError(t, err)
+		require.NotContains(t, policy, "ü", "STS takes only Latin-1")
+		var p struct{ Statement []struct{ Resource any } }
+		require.NoError(t, jsonrs.Unmarshal([]byte(policy), &p))
+		require.Equal(t, []any{"arn:aws:s3:::bucket/ns/load-objects/t${*}${?}${$}ü表😀/src1/gen1/*"}, p.Statement[1].Resource)
+	})
+
 	t.Run("the longest redshift table name fits", func(t *testing.T) {
 		// real names, because their length counts
 		const bucketURL = "https://rudder-warehouse-storage.s3.amazonaws.com/namespace/"
@@ -84,11 +93,8 @@ func TestS3ReadPolicy(t *testing.T) {
 			"no locations":      {nil, "no object locations"},
 			"top of the bucket": {[]string{bucketURL + "1.csv.gz"}, noFolder},
 			"too few folders":   {[]string{bucketURL + "tracks/1.csv.gz"}, noFolder},
-			"wildcard":          {[]string{bucketURL + "*/a/b/c/1.csv.gz"}, noFolder},
-			"escaped wildcard":  {[]string{bucketURL + "n%3Fs/a/b/c/1.csv.gz"}, noFolder},
-			"policy variable":   {[]string{bucketURL + "${aws:userid}/a/b/c/1.csv.gz"}, noFolder},
 			"not s3":            {[]string{"https://storage.googleapis.com/bucket/a/b/c/1.csv.gz"}, noFolder},
-			"s3 wildcard":       {[]string{"s3://bucket/*/a/b/c/1.csv.gz"}, noFolder},
+			"no bucket":         {[]string{"s3:///a/b/c/1.csv.gz"}, noFolder},
 			"one of many":       {[]string{testLoadFile, "https://example.com/bucket/a/b/c/1.csv.gz"}, noFolder},
 			"policy too long":   {tooLong, "at most 2048 are allowed"},
 		} {
@@ -186,7 +192,10 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 	loadFiles := []string{loadFolder + "/1.csv.gz", loadFolder + "/2.csv.gz", loadFolder + "/name with spaces+plus.csv.gz"}
 	manifest := manifests + "/source1/destination1/2026-12-21/tracks/u1/u1"
 	payload := prefix + "/rudder-test-payload/RS/validation1/2026-12-21/1.csv.gz"
+	oddFile := loadObjects + "/t*?$ü表/source1/gen1-t*?$ü表/1.csv.gz" // table names come from event names
 	others := []string{
+		loadObjects + "/t*?$ü表/source1/gen1-tXY$ü表/1.csv.gz", // what * and ? would match
+		loadObjects + "/t*?$ü表/source1/gen1-t*Z$ü表/1.csv.gz",
 		loadObjects + "/tracks/source1/gen2-tracks/1.csv.gz",  // another load of the source
 		loadObjects + "/tracks/source1/gen1-tracks2/1.csv.gz", // gen1-tracks is a prefix of it
 		loadObjects + "/tracks/source1/1.csv.gz",              // in the folder of the source
@@ -195,7 +204,7 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 		manifests + "/source1/destination1/2026-12-21/tracks/u2/u2",
 		prefix + "/rudder-test-payload/RS/validation2/2026-12-21/1.csv.gz",
 	}
-	all := slices.Concat(loadFiles, []string{manifest, payload}, others)
+	all := slices.Concat(loadFiles, []string{manifest, payload, oddFile}, others)
 	for _, key := range all {
 		_, err := owner.PutObject(ctx, &s3v2.PutObjectInput{Bucket: bucket, Key: aws.String(key), Body: strings.NewReader("data")})
 		require.NoError(t, err)
@@ -226,6 +235,11 @@ func TestS3ReadPolicyIntegration(t *testing.T) {
 			name:      "copy with a manifest",
 			locations: append(lo.Map(loadFiles, func(key string, _ int) string { return s3URL(key) }), virtualHosted(manifest)),
 			readable:  append(slices.Clone(loadFiles), manifest),
+		},
+		{
+			name:      "names with wildcards and non-latin characters",
+			locations: []string{virtualHosted(oddFile)},
+			readable:  []string{oddFile},
 		},
 		{
 			name:      "validation",
