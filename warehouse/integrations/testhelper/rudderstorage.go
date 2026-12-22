@@ -1,10 +1,12 @@
 package testhelper
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +34,9 @@ func LimitRudderStorageCredentials(t *testing.T, bucket, accessKeyID, accessKey 
 
 	roleARN, githubTokenURL := os.Getenv("WAREHOUSE_STORAGE_TEST_ROLE_ARN"), os.Getenv("ACTIONS_ID_TOKEN_REQUEST_URL")
 	webIdentity := roleARN != "" && githubTokenURL != ""
+	if os.Getenv("GITHUB_ACTIONS") == "true" && !webIdentity {
+		t.Fatal("GitHub Actions needs WAREHOUSE_STORAGE_TEST_ROLE_ARN and id-token: write to exchange a GitHub token with STS")
+	}
 
 	sts := stsv2.New(stsv2.Options{
 		Region:      "us-east-1",
@@ -44,7 +49,15 @@ func LimitRudderStorageCredentials(t *testing.T, bucket, accessKeyID, accessKey 
 			limited.Store(true)
 		}
 		if webIdentity {
-			exchangeWithSTS(w, r, githubTokenURL)
+			response, err := stsWithGitHubToken(t.Context(), githubTokenURL, r.PostForm)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer func() { _ = response.Body.Close() }()
+			w.Header().Set("Content-Type", response.Header.Get("Content-Type"))
+			w.WriteHeader(response.StatusCode)
+			_, _ = io.Copy(w, response.Body)
 			return
 		}
 		if policy == "" { // the service's own uploads and downloads
@@ -92,45 +105,22 @@ func LimitRudderStorageCredentials(t *testing.T, bucket, accessKeyID, accessKey 
 	})
 }
 
-// exchangeWithSTS sends a web identity exchange on to STS with a fresh GitHub token, as those last minutes only.
-func exchangeWithSTS(w http.ResponseWriter, r *http.Request, githubTokenURL string) {
-	if action := r.FormValue("Action"); action != "AssumeRoleWithWebIdentity" {
-		http.Error(w, "unexpected action "+action, http.StatusBadRequest)
-		return
-	}
-	request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, githubTokenURL+"&audience=sts.amazonaws.com", http.NoBody)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
+// stsWithGitHubToken sends a web identity exchange on to STS with a fresh GitHub token, as those last minutes only.
+func stsWithGitHubToken(ctx context.Context, githubTokenURL string, exchange url.Values) (*http.Response, error) {
+	request, _ := http.NewRequestWithContext(ctx, http.MethodGet, githubTokenURL+"&audience=sts.amazonaws.com", http.NoBody)
 	request.Header.Set("Authorization", "Bearer "+os.Getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
+		return nil, fmt.Errorf("requesting github token: %w", err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	var githubToken struct{ Value string }
-	if err := jsonrs.NewDecoder(response.Body).Decode(&githubToken); err != nil || githubToken.Value == "" {
-		http.Error(w, fmt.Sprintf("github token: status %d: %v", response.StatusCode, err), http.StatusBadGateway)
-		return
+	if err := jsonrs.NewDecoder(response.Body).Decode(&githubToken); err != nil {
+		return nil, fmt.Errorf("reading github token: status %d: %w", response.StatusCode, err)
 	}
 
-	form := r.PostForm
-	form.Set("WebIdentityToken", githubToken.Value)
-	request, err = http.NewRequestWithContext(r.Context(), http.MethodPost, "https://sts.amazonaws.com/", strings.NewReader(form.Encode()))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
+	exchange.Set("WebIdentityToken", githubToken.Value)
+	request, _ = http.NewRequestWithContext(ctx, http.MethodPost, "https://sts.amazonaws.com/", strings.NewReader(exchange.Encode()))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	exchange, err := http.DefaultClient.Do(request)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer func() { _ = exchange.Body.Close() }()
-	w.Header().Set("Content-Type", exchange.Header.Get("Content-Type"))
-	w.WriteHeader(exchange.StatusCode)
-	_, _ = io.Copy(w, exchange.Body)
+	return http.DefaultClient.Do(request)
 }
