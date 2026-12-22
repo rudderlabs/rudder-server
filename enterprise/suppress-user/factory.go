@@ -25,6 +25,7 @@ import (
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
@@ -171,8 +172,10 @@ func (s *setup) setupFromBackupService(ctx context.Context) (Repository, error) 
 	})
 
 	repo := &RepoSwitcher{Repository: latestRepo}
+	latestRepoActive := stats.Default.NewStat("suppress_user_latest_repository_active", stats.GaugeType)
+	latestRepoActive.Gauge(1)
 	rruntime.Go(func() {
-		s.switchToFullExport(ctx, repo, stopLatestSync)
+		s.switchToFullExport(ctx, repo, stopLatestSync, latestRepoActive)
 	})
 	s.waitForFirstSync(ctx, latestFirstSyncDone)
 	return repo, nil
@@ -181,8 +184,9 @@ func (s *setup) setupFromBackupService(ctx context.Context) (Repository, error) 
 // switchToFullExport restores the full export, retrying with an exponential backoff from backupServiceRetryInterval
 // up to a minute until it is restored or ctx is done, and syncs it. 4xx responses are retried too, since the full
 // export is missing until the backup service creates it. After its first successful sync, the full repository is
-// marked as synced, repo switches to it and stopLatestSync stops the sync of the latest repository.
-func (s *setup) switchToFullExport(ctx context.Context, repo *RepoSwitcher, stopLatestSync context.CancelFunc) {
+// marked as synced, repo switches to it, latestRepoActive is set to 0 and stopLatestSync stops the sync of the
+// latest repository.
+func (s *setup) switchToFullExport(ctx context.Context, repo *RepoSwitcher, stopLatestSync context.CancelFunc, latestRepoActive stats.Gauge) {
 	retryBackoff := backoff.NewExponentialBackOff()
 	retryBackoff.InitialInterval = s.backupServiceRetryInterval
 	retryBackoff.MaxInterval = time.Minute
@@ -219,6 +223,7 @@ func (s *setup) switchToFullExport(ctx context.Context, repo *RepoSwitcher, stop
 		s.log.Errorn("Could not create sync done marker", obskit.Error(err))
 	}
 	repo.Switch(fullRepo)
+	latestRepoActive.Gauge(0)
 	s.log.Infon("Switched to full suppression repository")
 	stopLatestSync()
 }
