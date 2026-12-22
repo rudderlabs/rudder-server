@@ -585,11 +585,11 @@ func (m *Manager) writerForTable(ctx context.Context, cfg destConfig, tableName 
 		return tableStreamWriter, nil
 	}
 
-	m.logger.Infon("Creating table stream writer for table", logger.NewStringField("table", tableName))
-
 	if err := testconfig.CheckGoogleCredentials(m.appConfig, m.statsFactory, testconfig.DestOf(m.destination), cfg.Credentials); err != nil {
 		return nil, err
 	}
+
+	m.logger.Infon("Creating table stream writer for table", logger.NewStringField("table", tableName))
 
 	tableStreamWriter, err := m.streamWriterFactory.NewTableStreamWriter(context.WithoutCancel(ctx), cfg, tableName, schema)
 	if err != nil {
