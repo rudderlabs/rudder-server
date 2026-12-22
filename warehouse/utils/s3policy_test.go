@@ -52,7 +52,7 @@ func TestS3ReadPolicy(t *testing.T) {
 				"ns/manifests/src1/dst1/date/tracks/u1*",
 				"ns/load-objects/tracks/src1/gen1*",
 				"ns/load-objects/tracks/src1/gen2*"]}}},
-			{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":[
+			{"Effect":"Allow","Action":"s3:GetObject","Resource":[
 				"arn:aws:s3:::bucket/ns/manifests/src1/dst1/date/tracks/u1/*",
 				"arn:aws:s3:::bucket/ns/load-objects/tracks/src1/gen1/*",
 				"arn:aws:s3:::bucket/ns/load-objects/tracks/src1/gen2/*"]},

@@ -56,7 +56,7 @@ func s3ReadPolicy(locations ...string) (string, error) {
 				"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::" + bucket,
 				"Condition": map[string]any{"StringLike": map[string]any{"s3:prefix": prefixes}},
 			},
-			{"Effect": "Allow", "Action": []string{"s3:GetObject", "s3:GetObjectVersion"}, "Resource": objects},
+			{"Effect": "Allow", "Action": "s3:GetObject", "Resource": objects},
 			{"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": "arn:aws:s3:::" + bucket},
 			{ // for SSE-KMS objects; only through S3, so it decrypts nothing the reads above do not
 				"Effect": "Allow", "Action": "kms:Decrypt", "Resource": "*",
