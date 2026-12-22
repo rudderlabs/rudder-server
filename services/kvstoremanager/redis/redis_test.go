@@ -14,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ory/dockertest/v3"
 	"github.com/stretchr/testify/require"
+
+	dockerredis "github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/redis"
 
 	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
@@ -54,11 +57,16 @@ func TestBlockPrivateIPs(t *testing.T) {
 			m := NewRedisManager(map[string]any{"address": addr, "clusterMode": tc.clusterMode})
 			t.Cleanup(func() { _ = m.Close() })
 
+			start := time.Now()
 			err := m.HSet("hash", "key", "value")
+			elapsed := time.Since(start)
 
 			require.ErrorIs(t, err, privateip.ErrDenied)
 			require.Equal(t, http.StatusBadRequest, m.StatusCode(err))
 			require.Zero(t, accepted.Load(), "the listener must not receive any connection")
+			// One failed dial sequence, 5 dials 100ms apart, ends the command as with go-redis' default dialer. With
+			// a custom Options.Dialer, each of the command's 4 attempts would repeat it.
+			require.Less(t, elapsed, time.Second, "the command must stop after one dial sequence")
 		})
 
 		t.Run(tc.name+" not blocked", func(t *testing.T) {
@@ -133,28 +141,67 @@ func TestBlockPrivateIPsTLS(t *testing.T) {
 	}
 }
 
-func TestDialerRetries(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		block  string
-		dials  int
-		reason string
-	}{
-		{name: "blocked", block: "true", dials: 1, reason: "the guard's dialer must dial once per attempt"},
-		{name: "not blocked", block: "false", dials: 5, reason: "go-redis' default must be kept"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("RSERVER_ROUTER_REDIS_BLOCK_PRIVATE_IPS", tc.block)
+func TestBlockPrivateIPsDialRetries(t *testing.T) {
+	// The guard always refuses loopback, so the client reaches Redis through a proxy on another address of this
+	// host, and the blocked ranges are narrowed to TEST-NET-1 so that address is allowed.
+	ip := hostIP(t)
+	t.Setenv("RSERVER_ROUTER_REDIS_BLOCK_PRIVATE_IPS", "true")
+	t.Setenv("RSERVER_ROUTER_REDIS_PRIVATE_IPRANGES", "192.0.2.0/24")
 
-			single := NewRedisManager(map[string]any{"address": "192.0.2.1:6379", "clusterMode": false})
-			t.Cleanup(func() { _ = single.Close() })
-			cluster := NewRedisManager(map[string]any{"address": "192.0.2.1:6379", "clusterMode": true})
-			t.Cleanup(func() { _ = cluster.Close() })
+	pool, err := dockertest.NewPool("")
+	require.NoError(t, err)
+	redisResource, err := dockerredis.Setup(context.Background(), pool, t)
+	require.NoError(t, err)
 
-			require.Equal(t, tc.dials, single.client.Options().DialerRetries, tc.reason)
-			require.Equal(t, tc.dials, cluster.clusterClient.Options().DialerRetries, tc.reason)
-		})
+	// the proxy's port is left closed for 250ms, so the first dials are refused
+	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	require.NoError(t, err)
+	proxyAddr := listener.Addr().String()
+	require.NoError(t, listener.Close())
+
+	m := NewRedisManager(map[string]any{"address": proxyAddr, "clusterMode": false})
+	t.Cleanup(func() { _ = m.Close() })
+
+	proxyListening := make(chan net.Listener, 1)
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		proxy, err := net.Listen("tcp", proxyAddr)
+		if err != nil {
+			close(proxyListening)
+			return
+		}
+		proxyListening <- proxy
+		for {
+			conn, err := proxy.Accept()
+			if err != nil {
+				return
+			}
+			go forward(conn, redisResource.Addr)
+		}
+	}()
+
+	err = m.HSet("hash", "key", "value")
+
+	proxy, ok := <-proxyListening
+	require.True(t, ok, "the proxy could not listen on %s", proxyAddr)
+	t.Cleanup(func() { _ = proxy.Close() })
+	// go-redis' default dialer makes 5 dials 100ms apart, so the command must wait out the refusal
+	require.NoError(t, err, "a Redis that refuses connections for 250ms must still get the command")
+}
+
+// forward copies bytes both ways between conn and a new connection to addr, until either side closes.
+func forward(conn net.Conn, addr string) {
+	defer func() { _ = conn.Close() }()
+	upstream, err := net.Dial("tcp", addr)
+	if err != nil {
+		return
 	}
+	defer func() { _ = upstream.Close() }()
+	go func() {
+		_, _ = io.Copy(upstream, conn)
+		_ = upstream.Close()
+	}()
+	_, _ = io.Copy(conn, upstream)
 }
 
 // hostIP returns an IPv4 address of this host that is neither loopback nor link-local, or skips the test.
