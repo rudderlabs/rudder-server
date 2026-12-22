@@ -185,7 +185,9 @@ func (s *setup) switchToFullExport(ctx context.Context, repo *RepoSwitcher, stop
 		},
 		backoff.WithBackOff(retryBackoff),
 		backoff.WithMaxElapsedTime(0),
-		backoff.WithNotify(func(err error, _ time.Duration) { s.log.Errorn("retry failed", obskit.Error(err)) }),
+		backoff.WithNotify(func(err error, _ time.Duration) {
+			s.log.Errorn("Could not restore the full suppressions export, retrying", obskit.Error(err))
+		}),
 	)
 	if err != nil { // ctx is done
 		return
