@@ -1,5 +1,5 @@
-// Package egress refuses warehouse connections to private IPs for destination types that have private IP blocking
-// enabled, logging and counting each refusal.
+// Package egress finds warehouse connections to private IPs, logging and counting each one, and refuses them in
+// block mode.
 package egress
 
 import (
@@ -9,6 +9,8 @@ import (
 	"database/sql"
 	"errors"
 	"net"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,40 +29,48 @@ import (
 
 const defaultTimeout = 30 * time.Second
 
-// Dialer refuses connections to private IPs. A nil Dialer blocks nothing: its Open methods and Resolve behave
+// Dialer finds connections to private IPs, and refuses them in block mode. A nil Dialer blocks nothing: its Open methods and Resolve behave
 // as if there were no dialer.
 type Dialer struct {
 	*net.Dialer
+	report bool
 }
 
-// NewDialer returns nil when private IPs aren't blocked for the warehouse's destination type, see
-// privateip.NewWarehouseDialer. The type is spelled as in other Warehouse settings, e.g. Warehouse.redshift.
+// NewDialer returns nil in off mode for the warehouse's destination, see privateip.NewWarehouseDialer. The type is
+// spelled as in other Warehouse settings, e.g. Warehouse.redshift.
 func NewDialer(conf *config.Config, stat stats.Stats, log logger.Logger, warehouse *model.Warehouse) *Dialer {
 	destType := warehouse.Destination.DestinationDefinition.Name
-	dialer := privateip.NewWarehouseDialer(conf, cmp.Or(whutils.WHDestNameMap[destType], destType))
+	dialer, report := privateip.NewWarehouseDialer(conf, whutils.WHDestNameMap[destType], warehouse.Destination.ID)
 	if dialer == nil {
 		return nil
 	}
 	control := dialer.Control
 	dialer.Control = func(network, address string, conn syscall.RawConn) error {
 		err := control(network, address, conn)
-		if errors.Is(err, privateip.ErrDenied) {
-			log.Warnn("Blocked warehouse connection to a private IP",
-				logger.NewStringField("address", address),
-				obskit.DestinationID(warehouse.Destination.ID),
-				obskit.DestinationType(destType),
-				obskit.WorkspaceID(warehouse.WorkspaceID),
-			)
-			stat.NewTaggedStat("warehouse_private_ip_blocked", stats.CountType, stats.Tags{
-				"module":      whutils.WAREHOUSE,
-				"destType":    destType,
-				"destID":      warehouse.Destination.ID,
-				"workspaceId": warehouse.WorkspaceID,
-			}).Increment()
+		if !errors.Is(err, privateip.ErrDenied) {
+			return err
+		}
+		log.Warnn("Found warehouse connection to a private IP",
+			logger.NewStringField("address", address),
+			logger.NewBoolField("blocked", !report),
+			obskit.DestinationID(warehouse.Destination.ID),
+			obskit.DestinationType(destType),
+			obskit.WorkspaceID(warehouse.WorkspaceID),
+		)
+		whutils.WHCounterStat(stat, "warehouse_private_ip_found", warehouse,
+			whutils.Tag{Name: "blocked", Value: strconv.FormatBool(!report)}).Increment()
+		if report {
+			return nil
 		}
 		return err
 	}
-	return &Dialer{Dialer: dialer}
+	return &Dialer{Dialer: dialer, report: report}
+}
+
+// Refused reports whether err comes from a refused connection, also once it has lost its wrapping, e.g. through
+// the notifier.
+func Refused(err error) bool {
+	return errors.Is(err, privateip.ErrDenied) || err != nil && strings.Contains(err.Error(), privateip.ErrDenied.Error())
 }
 
 // DialTimeout completes pq.Dialer.
@@ -108,7 +118,8 @@ func (d *Dialer) ClickHouseDialContext(timeout time.Duration, tlsConfig *tls.Con
 }
 
 // Resolve is for clients that take no dialer. It returns an IP of host, or privateip.ErrDenied if any of its IPs
-// is private. Connecting to the returned IP rather than to host keeps a second lookup from yielding another one.
+// is private. Connecting to the returned IP rather than to host keeps a second lookup from yielding another one. In
+// report mode it returns host itself.
 func (d *Dialer) Resolve(ctx context.Context, host string) (string, error) {
 	if d == nil {
 		return host, nil
@@ -123,6 +134,9 @@ func (d *Dialer) Resolve(ctx context.Context, host string) (string, error) {
 		if err := d.Control("tcp", net.JoinHostPort(addr.String(), "0"), nil); err != nil {
 			return "", err
 		}
+	}
+	if d.report {
+		return host, nil // report mode leaves the connection as it was
 	}
 	return addrs[0].Unmap().String(), nil
 }

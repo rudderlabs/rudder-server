@@ -86,13 +86,17 @@ func NewFileManagerDialer(conf *config.Config, provider string) *net.Dialer {
 	return newBlockingDialer(conf, block, logger.NewStringField("provider", provider), "privateIPRanges")
 }
 
-// NewWarehouseDialer is NewClientDialer for warehouse connections. Private IPs are blocked for destType when
-// Warehouse.<destType>.blockPrivateIPs, then Warehouse.blockPrivateIPs, is set; the Router settings don't
-// apply. The blocked ranges are read from Warehouse.<destType>.privateIPRanges, then privateIPRanges.
-func NewWarehouseDialer(conf *config.Config, destType string) *net.Dialer {
-	block := conf.GetBoolVar(false, "Warehouse."+destType+".blockPrivateIPs", "Warehouse.blockPrivateIPs")
-	return newBlockingDialer(conf, block, logger.NewStringField("destType", destType),
+// NewWarehouseDialer is NewClientDialer for warehouse connections, in the mode read from
+// Warehouse.<destID>.privateIPMode, Warehouse.<destType>.privateIPMode, then Warehouse.privateIPMode: off (the
+// default, and any other value), report or block; the Router settings don't apply. It returns nil in off mode or
+// when the ranges are invalid, which is logged as an error. In report mode report is true: the dialer still refuses,
+// and the caller lets those connections through. The ranges are read from Warehouse.<destType>.privateIPRanges, then
+// privateIPRanges.
+func NewWarehouseDialer(conf *config.Config, destType, destID string) (dialer *net.Dialer, report bool) {
+	mode := conf.GetStringVar("off", "Warehouse."+destID+".privateIPMode", "Warehouse."+destType+".privateIPMode", "Warehouse.privateIPMode")
+	dialer = newBlockingDialer(conf, mode == "report" || mode == "block", logger.NewStringField("destType", destType),
 		"Warehouse."+destType+".privateIPRanges", "privateIPRanges")
+	return dialer, dialer != nil && mode == "report"
 }
 
 // newBlockingDialer returns a dialer refusing the ranges read from rangeKeys, or nil when block is false or the

@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -34,23 +36,29 @@ import (
 )
 
 // newListener accepts and closes connections, counting them.
-func newListener(t *testing.T) (port string, accepted *atomic.Int64) {
+// newListener counts the connections it accepts and records the first byte a client sends on them.
+func newListener(t *testing.T) (port string, accepted *atomic.Int64, firstByte *atomic.Int32) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
-	accepted = &atomic.Int64{}
+	accepted, firstByte = &atomic.Int64{}, &atomic.Int32{}
 	go func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			b := make([]byte, 1)
+			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+			if n, _ := conn.Read(b); n == 1 {
+				firstByte.Store(int32(b[0]))
+			}
 			accepted.Add(1)
 			_ = conn.Close()
 		}
 	}()
-	return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port), accepted
+	return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port), accepted, firstByte
 }
 
 func newWarehouse(destType string, conf map[string]any) model.Warehouse {
@@ -82,10 +90,11 @@ func testConnection(t *testing.T, conf *config.Config, stat stats.Stats, warehou
 	return m.TestConnection(ctx, warehouse)
 }
 
-func blockedCount(t *testing.T, stat *memstats.Store, destType string) float64 {
+func foundCount(t *testing.T, stat *memstats.Store, destType string, blocked bool) float64 {
 	t.Helper()
-	m := stat.Get("warehouse_private_ip_blocked", stats.Tags{
-		"module": whutils.WAREHOUSE, "destType": destType, "destID": "destination", "workspaceId": "workspace",
+	m := stat.Get("warehouse_private_ip_found", stats.Tags{
+		"module": whutils.WAREHOUSE, "destType": destType, "destID": "destination", "workspaceId": "workspace", "sourceID": "",
+		"blocked": strconv.FormatBool(blocked),
 	})
 	if m == nil {
 		return 0
@@ -121,35 +130,54 @@ func TestTestConnectionBlocksPrivateIPs(t *testing.T) {
 		name     string
 		destType string
 		conf     func(port string) map[string]any
+		tls      bool
 	}{
-		{"postgres", whutils.POSTGRES, direct},
-		{"postgres over ssh", whutils.POSTGRES, tunnelled},
-		{"redshift", whutils.RS, direct},
-		{"redshift over ssh", whutils.RS, tunnelled},
-		{"mssql", whutils.MSSQL, direct},
-		{"azure synapse", whutils.AzureSynapse, direct},
-		{"clickhouse", whutils.CLICKHOUSE, direct},
-		{"clickhouse over tls", whutils.CLICKHOUSE, secure},
+		{"postgres", whutils.POSTGRES, direct, false},
+		{"postgres over ssh", whutils.POSTGRES, tunnelled, false},
+		{"redshift", whutils.RS, direct, false},
+		{"redshift over ssh", whutils.RS, tunnelled, false},
+		{"mssql", whutils.MSSQL, direct, false},
+		{"azure synapse", whutils.AzureSynapse, direct, false},
+		{"clickhouse", whutils.CLICKHOUSE, direct, false},
+		{"clickhouse over tls", whutils.CLICKHOUSE, secure, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			port, accepted := newListener(t)
+			port, accepted, firstByte := newListener(t)
 			warehouse := newWarehouse(tc.destType, tc.conf(port))
 			stat, err := memstats.New()
 			require.NoError(t, err)
 
 			conf := config.New()
-			conf.Set("Warehouse.blockPrivateIPs", true)
+			conf.Set("Warehouse.privateIPMode", "block")
 			require.ErrorIs(t, testConnection(t, conf, stat, warehouse), privateip.ErrDenied)
 			require.Zero(t, accepted.Load())
-			require.Positive(t, blockedCount(t, stat, tc.destType))
+			require.Positive(t, foundCount(t, stat, tc.destType, true))
+
+			allowed := func(t *testing.T, conf *config.Config) {
+				t.Helper()
+				before := accepted.Load()
+				err := testConnection(t, conf, stat, warehouse)
+				require.Error(t, err, "the listener is not a warehouse")
+				require.NotErrorIs(t, err, privateip.ErrDenied)
+				require.Greater(t, accepted.Load(), before)
+			}
 
 			conf = config.New()
-			conf.Set("Warehouse.blockPrivateIPs", true)
-			conf.Set("Warehouse."+whutils.WHDestNameMap[tc.destType]+".blockPrivateIPs", false)
-			err = testConnection(t, conf, stat, warehouse)
-			require.Error(t, err, "the listener is not a warehouse")
-			require.NotErrorIs(t, err, privateip.ErrDenied)
-			require.Positive(t, accepted.Load())
+			conf.Set("Warehouse.privateIPMode", "block")
+			conf.Set("Warehouse."+whutils.WHDestNameMap[tc.destType]+".privateIPMode", "off")
+			allowed(t, conf)
+
+			conf = config.New()
+			conf.Set("Warehouse.privateIPMode", "block")
+			conf.Set("Warehouse.destination.privateIPMode", "off")
+			allowed(t, conf)
+
+			conf = config.New()
+			conf.Set("Warehouse.privateIPMode", "report")
+			allowed(t, conf)
+			require.Positive(t, foundCount(t, stat, tc.destType, false))
+			const tlsHandshake = 0x16 // the record type a TLS client starts with
+			require.Equal(t, tc.tls, firstByte.Load() == tlsHandshake, "tls through the dialer")
 		})
 	}
 
@@ -164,9 +192,9 @@ func TestTestConnectionBlocksPrivateIPs(t *testing.T) {
 			stat, err := memstats.New()
 			require.NoError(t, err)
 			conf := config.New()
-			conf.Set("Warehouse."+destType+".blockPrivateIPs", true)
+			conf.Set("Warehouse."+destType+".privateIPMode", "block")
 			require.ErrorIs(t, testConnection(t, conf, stat, newWarehouse(destType, warehouseConf)), privateip.ErrDenied)
-			require.EqualValues(t, 1, blockedCount(t, stat, destType))
+			require.EqualValues(t, 1, foundCount(t, stat, destType, true))
 		})
 	}
 }
@@ -217,7 +245,7 @@ func TestResolve(t *testing.T) {
 	})
 
 	conf := config.New()
-	conf.Set("Warehouse.blockPrivateIPs", true)
+	conf.Set("Warehouse.privateIPMode", "block")
 	dialer := egress.NewDialer(conf, stats.NOP, logger.NOP, &warehouse)
 
 	for _, host := range []string{"localhost", "10.0.0.1", "172.20.0.1", "169.254.169.254", "::1", "::ffff:10.0.0.1", "0.0.0.0"} {
@@ -231,4 +259,24 @@ func TestResolve(t *testing.T) {
 	}
 	_, err := dialer.Resolve(t.Context(), "")
 	require.Error(t, err, "an empty host would be dialled as localhost")
+}
+
+func TestResolveReportMode(t *testing.T) {
+	warehouse := newWarehouse(whutils.POSTGRES, nil)
+	conf := config.New()
+	conf.Set("Warehouse.privateIPMode", "report")
+	host, err := egress.NewDialer(conf, stats.NOP, logger.NOP, &warehouse).Resolve(t.Context(), "10.0.0.1")
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.1", host)
+
+	host, err = egress.NewDialer(conf, stats.NOP, logger.NOP, &warehouse).Resolve(t.Context(), "localhost")
+	require.NoError(t, err)
+	require.Equal(t, "localhost", host, "the host is left as it was")
+}
+
+func TestRefused(t *testing.T) {
+	require.True(t, egress.Refused(fmt.Errorf("connecting: %w", privateip.ErrDenied)))
+	require.True(t, egress.Refused(errors.New("upload failed: "+privateip.ErrDenied.Error())), "the notifier keeps only the message")
+	require.False(t, egress.Refused(errors.New("connection refused")))
+	require.False(t, egress.Refused(nil))
 }
