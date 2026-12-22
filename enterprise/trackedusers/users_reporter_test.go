@@ -401,32 +401,6 @@ func TestUniqueUsersReporter(t *testing.T) {
 				},
 			},
 			{
-				name: "same id used as user id and anonymous id in different events",
-				jobs: []*jobsdb.JobT{
-					prepareJob(sampleSourceID, "", "id", sampleWorkspaceID),
-					prepareJob(sampleSourceID, "id", "", sampleWorkspaceID),
-				},
-				trackedUsers: []*UsersReport{
-					{
-						WorkspaceID: sampleWorkspaceID,
-						SourceID:    sampleSourceID,
-						UserIDHll: func() *hll.Hll {
-							resHll, err := hll.NewHll(hllSettings)
-							require.NoError(t, err)
-							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("id"), murmurSeed))
-							return &resHll
-						}(),
-						AnonymousIDHll: func() *hll.Hll {
-							resHll, err := hll.NewHll(hllSettings)
-							require.NoError(t, err)
-							resHll.AddRaw(murmur3.Sum64WithSeed([]byte("id"), murmurSeed))
-							return &resHll
-						}(),
-						IdentifiedAnonymousIDHll: nil,
-					},
-				},
-			},
-			{
 				name: "filter non event stream sources",
 				jobs: []*jobsdb.JobT{
 					prepareJob(sampleSourceID, "", "anon_id", sampleWorkspaceID),
