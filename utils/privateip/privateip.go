@@ -51,15 +51,8 @@ func NewDialer(conf *config.Config, destType string) *net.Dialer {
 // default dialer, when private IPs aren't blocked for destType or when the configured ranges are invalid;
 // the latter is logged as an error.
 func NewClientDialer(conf *config.Config, destType string) *net.Dialer {
-	if !Enabled(conf, destType) {
-		return nil
-	}
-	ranges, err := loadRanges(conf, destType)
-	if err != nil {
-		logInvalidRanges(logger.NewStringField("destType", destType), err)
-		return nil
-	}
-	return &net.Dialer{Control: Control(ranges)}
+	return newBlockingDialer(conf, Enabled(conf, destType), logger.NewStringField("destType", destType),
+		"Router."+destType+".privateIPRanges", "privateIPRanges")
 }
 
 // loadRanges returns the IP ranges blocked for destType, read from Router.<destType>.privateIPRanges, then
@@ -89,12 +82,32 @@ func logInvalidRanges(field logger.Field, err error) {
 // The dialer only takes effect for MINIO, DIGITAL_OCEAN_SPACES and ALIBABA_OSS: go-kit's filemanager ignores
 // it for other providers, whose customer endpoints are covered by testconfig's testConfigMode.
 func NewFileManagerDialer(conf *config.Config, provider string) *net.Dialer {
-	if !conf.GetBoolVar(false, "FileManager."+provider+".blockPrivateIPs", "FileManager.blockPrivateIPs") {
+	block := conf.GetBoolVar(false, "FileManager."+provider+".blockPrivateIPs", "FileManager.blockPrivateIPs")
+	return newBlockingDialer(conf, block, logger.NewStringField("provider", provider), "privateIPRanges")
+}
+
+// NewWarehouseDialer is NewClientDialer for warehouse connections, in the mode read from
+// Warehouse.<destType>.<destID>.privateIPMode, Warehouse.<destType>.privateIPMode, then Warehouse.privateIPMode: off (the
+// default, and any other value), report or block; the Router settings don't apply. It returns nil in off mode or
+// when the ranges are invalid, which is logged as an error. In report mode report is true: the dialer still refuses,
+// and the caller lets those connections through. The ranges are read from Warehouse.<destType>.privateIPRanges, then
+// privateIPRanges.
+func NewWarehouseDialer(conf *config.Config, destType, destID string) (dialer *net.Dialer, report bool) {
+	mode := conf.GetStringVar("off", "Warehouse."+destType+"."+destID+".privateIPMode", "Warehouse."+destType+".privateIPMode", "Warehouse.privateIPMode")
+	dialer = newBlockingDialer(conf, mode == "report" || mode == "block", logger.NewStringField("destType", destType),
+		"Warehouse."+destType+".privateIPRanges", "privateIPRanges")
+	return dialer, dialer != nil && mode == "report"
+}
+
+// newBlockingDialer returns a dialer refusing the ranges read from rangeKeys, or nil when block is false or the
+// ranges are invalid, which is logged as an error.
+func newBlockingDialer(conf *config.Config, block bool, field logger.Field, rangeKeys ...string) *net.Dialer {
+	if !block {
 		return nil
 	}
-	ranges, err := parseRanges(conf.GetStringVar(netutil.DefaultPrivateIPRanges, "privateIPRanges"))
+	ranges, err := parseRanges(conf.GetStringVar(netutil.DefaultPrivateIPRanges, rangeKeys...))
 	if err != nil {
-		logInvalidRanges(logger.NewStringField("provider", provider), err)
+		logInvalidRanges(field, err)
 		return nil
 	}
 	return &net.Dialer{Control: Control(ranges)}

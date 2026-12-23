@@ -36,6 +36,7 @@ const (
 	ColumnSizeError           JobErrorType = "column_size_error"
 	InsufficientResourceError JobErrorType = "insufficient_resource_error"
 	ConcurrentQueriesError    JobErrorType = "concurrent_queries_error"
+	PrivateIPError            JobErrorType = "private_ip_error"
 )
 
 var userFriendlyJobErrorCategoryMap = map[JobErrorType]string{
@@ -47,6 +48,7 @@ var userFriendlyJobErrorCategoryMap = map[JobErrorType]string{
 	ColumnSizeError:           "Column size error",
 	InsufficientResourceError: "Insufficient resource error",
 	ConcurrentQueriesError:    "Concurrent queries error",
+	PrivateIPError:            "Private IP error",
 }
 
 type JobError struct {

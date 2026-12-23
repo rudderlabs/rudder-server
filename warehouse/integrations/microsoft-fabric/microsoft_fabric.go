@@ -23,6 +23,7 @@ import (
 	"github.com/rudderlabs/rudder-server/warehouse/client"
 	sqlmw "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/types"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/egress"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/logfield"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
@@ -130,7 +131,7 @@ func (f *MicrosoftFabric) connect() (*sqlmw.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshalling credentials: %w", err)
 	}
-	sqlConnectDB, err := sqlconnect.NewDB("fabric", credentialsJSON)
+	sqlConnectDB, err := sqlconnect.NewDB("fabric", credentialsJSON, egress.NewDialer(f.conf, f.stats, f.logger, &f.warehouse).DBOptions()...)
 	if err != nil {
 		return nil, fmt.Errorf("creating sqlconnect db: %w", err)
 	}

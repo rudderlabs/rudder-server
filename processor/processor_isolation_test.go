@@ -225,7 +225,6 @@ func ProcIsolationScenario(t testing.TB, spec *ProcIsolationScenarioSpec) (overa
 	mockCBE := m.newMockConfigBackend(t, configJsonPath)
 	config.Set("CONFIG_BACKEND_URL", mockCBE.URL)
 
-	config.Set("forceStaticModeProvider", true)
 	config.Set("DEPLOYMENT_TYPE", string(deployment.MultiTenantType))
 	config.Set("WORKSPACE_NAMESPACE", "proc_isolation_test")
 	config.Set("HOSTED_SERVICE_SECRET", "proc_isolation_secret")

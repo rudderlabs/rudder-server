@@ -214,7 +214,7 @@ func testPartitionMigrationGatewayProcessorMode(t *testing.T, extraStressWorkspa
 		"HOSTED_SERVICE_SECRET": "123",   // random one
 		"enableStats":           "false", // disable stats for simplicity
 		"RUDDER_TMPDIR":         t.TempDir(),
-		"DEPLOYMENT_TYPE":       string(deployment.MultiTenantType), // we need etcd
+		"DEPLOYMENT_TYPE":       string(deployment.MultiTenantType),
 
 		"AdminServer.enabled": "false", // disable admin server for simplicity
 		"Profiler.Enabled":    "false", // we don't need to specify a port if disabled
@@ -252,8 +252,8 @@ func testPartitionMigrationGatewayProcessorMode(t *testing.T, extraStressWorkspa
 		"Warehouse.mode":        "off",   // turn off warehouse for simiplicity
 		"enableStats":           "false", // disable stats for simplicity
 		"RUDDER_TMPDIR":         t.TempDir(),
-		"DEPLOYMENT_TYPE":       string(deployment.MultiTenantType), // we need etcd
-		"archival.Enabled":      "false",                            // disable archival for simplicity
+		"DEPLOYMENT_TYPE":       string(deployment.MultiTenantType),
+		"archival.Enabled":      "false", // disable archival for simplicity
 
 		// disable all live event debuggers for simplicity
 		"DestinationDebugger.disableEventDeliveryStatusUploads":     "true",

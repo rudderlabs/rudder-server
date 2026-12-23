@@ -228,39 +228,20 @@ func testGatewayByAppType(t *testing.T, appType, rsBinaryPath string) {
 			require.Equal(t, "messageId_1", m["messageId"])
 		}
 
-		// Only the Gateway is running, so we don't expect any destinations to be hit.
-		require.Empty(t, webhook.Requests(), "webhook should have no requests because there is no processor")
+		if appType == app.GATEWAY {
+			// The gateway app runs no processor, so no destination is hit.
+			require.Empty(t, webhook.Requests(), "webhook should have no requests because there is no processor")
+		}
 	})
 
 	if appType == app.EMBEDDED {
-		// Trigger normal mode for the processor to start
-		t.Run("switch to normal mode", func(t *testing.T) {
+		t.Run("events are delivered to the destination", func(t *testing.T) {
 			sendEventsToGateway(t, httpPort, writeKey, sourceID, workspaceID)
 			t.Cleanup(cleanupGwJobs)
 
 			require.Eventuallyf(t, func() bool {
 				return webhook.RequestsCount() == 2
 			}, 60*time.Second, 100*time.Millisecond, "Webhook should have received %d requests on %d", webhook.RequestsCount(), httpPort)
-		})
-
-		// Trigger degraded mode, the Gateway should still work
-		t.Run("switch to degraded mode", func(t *testing.T) {
-			sendEventsToGateway(t, httpPort, writeKey, sourceID, workspaceID)
-			t.Cleanup(cleanupGwJobs)
-
-			var count int
-			err = postgresContainer.DB.QueryRowContext(ctx,
-				"SELECT COUNT(*) FROM gw_jobs_1 WHERE workspace_id = $1", workspaceID,
-			).Scan(&count)
-			require.NoError(t, err)
-			require.Equal(t, 2, count)
-
-			var userId string
-			err = postgresContainer.DB.QueryRowContext(ctx,
-				"SELECT user_id FROM gw_jobs_1 WHERE workspace_id = $1", workspaceID,
-			).Scan(&userId)
-			require.NoError(t, err)
-			require.Equal(t, "anonymousId_header<<>>anonymousId_1<<>>identified_user_id", userId)
 		})
 	}
 }

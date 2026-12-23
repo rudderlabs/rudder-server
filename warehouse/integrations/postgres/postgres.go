@@ -19,6 +19,7 @@ import (
 	"github.com/rudderlabs/rudder-server/warehouse/client"
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/tunnelling"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/egress"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/service/loadfiles/downloader"
 	"github.com/rudderlabs/rudder-server/warehouse/logfield"
@@ -218,16 +219,17 @@ func (pg *Postgres) connect() (*sqlmiddleware.DB, error) {
 		db  *sql.DB
 	)
 
+	dialer := egress.NewDialer(pg.conf, pg.stats, pg.logger, &pg.Warehouse)
 	if cred.tunnelInfo != nil {
 
-		db, err = tunnelling.Connect(dsn.String(), cred.tunnelInfo.Config)
+		db, err = tunnelling.Connect(dsn.String(), cred.tunnelInfo.Config, dialer)
 		if err != nil {
 			return nil, fmt.Errorf("opening connection to postgres through tunnelling: %w", err)
 		}
 		return pg.getNewMiddleWare(db), nil
 	}
 
-	if db, err = sql.Open("postgres", dsn.String()); err != nil {
+	if db, err = dialer.OpenPostgres(dsn.String()); err != nil {
 		return nil, fmt.Errorf("opening connection to postgres: %w", err)
 	}
 

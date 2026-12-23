@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	clientv3 "go.etcd.io/etcd/client/v3"
+
 	"github.com/rudderlabs/rudder-go-kit/bytesize"
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -21,6 +23,21 @@ import (
 	"github.com/rudderlabs/rudder-server/cluster/partitionbuffer"
 	"github.com/rudderlabs/rudder-server/jobsdb"
 )
+
+// newEtcdClient connects to the etcd endpoints in ETCD_HOSTS.
+func newEtcdClient(conf *config.Config) (etcdclient.Client, error) {
+	endpoints := strings.Split(conf.GetStringVar("127.0.0.1:2379", "ETCD_HOSTS"), ",")
+	client, err := clientv3.New(clientv3.Config{
+		Endpoints:            endpoints,
+		DialTimeout:          conf.GetDurationVar(20, time.Second, "etcd.dialTimeout"),
+		DialKeepAliveTime:    conf.GetDurationVar(30, time.Second, "etcd.keepaliveTime"),
+		DialKeepAliveTimeout: conf.GetDurationVar(10, time.Second, "etcd.keepaliveTimeout"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("etcd client connect (%q): %w", strings.Join(endpoints, ","), err)
+	}
+	return client, nil
+}
 
 type PartitionMigrator interface {
 	Start() error
@@ -47,7 +64,6 @@ func setupProcessorPartitionMigrator(ctx context.Context,
 	gwRODB, gwWODB, // gateway reader and writer jobsDB handles. if gwWODB is nil, gwRODB is used for reading and a new writer gw DB is created internally
 	rtRWDB, brtRWDB,
 	procRWDB jobsdb.JobsDB, // may be nil if destination isolation is disabled
-	etcdClientProvider func() (etcdclient.Client, error),
 ) (ProcessorPartitionMigratorSetup, error) {
 	if !config.GetBoolVar(false, "PartitionMigration.enabled") {
 		finally := func() {}
@@ -242,7 +258,7 @@ func setupProcessorPartitionMigrator(ctx context.Context,
 	}
 
 	// setup partition migrator
-	etcdClient, err := etcdClientProvider()
+	etcdClient, err := newEtcdClient(config)
 	if err != nil {
 		return ppmSetup, fmt.Errorf("getting etcd client: %w", err)
 	}
@@ -341,7 +357,6 @@ func setupGatewayPartitionMigrator(ctx context.Context,
 	maintenancePool *sql.DB, // maintenance database handle (may be nil; jobsdb falls back to dbPool)
 	config *config.Config, stats stats.Stats,
 	gwWODB jobsdb.JobsDB,
-	etcdClientProvider func() (etcdclient.Client, error),
 ) (partitionMigrator PartitionMigrator, gwDB jobsdb.JobsDB, err error) {
 	if !config.GetBoolVar(false, "PartitionMigration.enabled") {
 		return &noOpPartitionMigrator{}, gwWODB, nil
@@ -375,7 +390,7 @@ func setupGatewayPartitionMigrator(ctx context.Context,
 	}
 
 	// setup partition migrator
-	etcdClient, err := etcdClientProvider()
+	etcdClient, err := newEtcdClient(config)
 	if err != nil {
 		return nil, nil, fmt.Errorf("getting etcd client: %w", err)
 	}

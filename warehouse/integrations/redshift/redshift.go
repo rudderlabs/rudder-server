@@ -33,6 +33,7 @@ import (
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/tunnelling"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/types"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/egress"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/logfield"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
@@ -617,20 +618,14 @@ func (rs *Redshift) copyIntoLoadTable(
 	stagingTableName string,
 	strKeys []string,
 ) error {
-	var tempAccessKeyId, tempSecretAccessKey, token string
-	var err error
-	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination)
+	// all load files of a table in an upload share one folder, so one of them is enough for the credentials
+	objectLocation, err := rs.Uploader.GetSampleLoadFileLocation(ctx, tableName)
 	if err != nil {
-		return fmt.Errorf("getting temporary s3 credentials: %w", err)
+		return fmt.Errorf("getting sample load file location: %w", err)
 	}
-
 	var manifestSQL, s3Location, region string
+	var manifestLocations []string
 	if rs.config.loadByFolderPath {
-		objectLocation, err := rs.Uploader.GetSampleLoadFileLocation(ctx, tableName)
-		if err != nil {
-			return fmt.Errorf("getting sample load file location: %w", err)
-		}
-
 		s3Location, region = warehouseutils.GetS3Location(objectLocation)
 		if region == "" {
 			region = "us-east-1"
@@ -643,10 +638,16 @@ func (rs *Redshift) copyIntoLoadTable(
 		if err != nil {
 			return fmt.Errorf("generating manifest: %w", err)
 		}
+		manifestLocations = []string{manifestLocation}
 		s3Location, region = warehouseutils.GetS3Location(manifestLocation)
 		if region == "" {
 			region = "us-east-1"
 		}
+	}
+
+	tempAccessKeyId, tempSecretAccessKey, token, err := warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination, objectLocation, manifestLocations...)
+	if err != nil {
+		return fmt.Errorf("getting temporary s3 credentials: %w", err)
 	}
 
 	sortedColumnNames := warehouseutils.JoinWithFormatting(strKeys, func(_ int, name string) string {
@@ -1027,7 +1028,8 @@ func (rs *Redshift) connect(ctx context.Context) (*sqlmiddleware.DB, error) {
 
 	_, err = db.ExecContext(ctx, `SET query_group to 'RudderStack'`)
 	if err != nil {
-		return nil, fmt.Errorf("redshift set query_group error : %v", err)
+		_ = db.Close() // also closes the ssh tunnel
+		return nil, fmt.Errorf("redshift set query_group error : %w", err)
 	}
 	middleware := sqlmiddleware.New(
 		db,
@@ -1125,12 +1127,13 @@ func (rs *Redshift) connectUsingPassword() (*sql.DB, error) {
 
 	dsn.RawQuery = params.Encode()
 
+	dialer := egress.NewDialer(rs.conf, rs.stats, rs.logger, &rs.Warehouse)
 	if tunnelInfo != nil {
-		if db, err = tunnelling.Connect(dsn.String(), tunnelInfo.Config); err != nil {
+		if db, err = tunnelling.Connect(dsn.String(), tunnelInfo.Config, dialer); err != nil {
 			return nil, fmt.Errorf("connectUsingPassword: connecting to redshift through tunnel: %w", err)
 		}
 	} else {
-		if db, err = sql.Open("postgres", dsn.String()); err != nil {
+		if db, err = dialer.OpenPostgres(dsn.String()); err != nil {
 			return nil, fmt.Errorf("connectUsingPassword: connecting to redshift: %w", err)
 		}
 	}
@@ -1437,7 +1440,7 @@ func (rs *Redshift) Connect(ctx context.Context, warehouse model.Warehouse) (cli
 
 func (rs *Redshift) TestLoadTable(ctx context.Context, location, tableName string, _ map[string]any, format string) (err error) {
 	var tempAccessKeyId, tempSecretAccessKey, token string
-	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination)
+	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination, location)
 	if err != nil {
 		rs.logger.Errorn("RS: Failed to create temp credentials before copying",
 			logger.NewStringField(logfield.TableName, tableName),

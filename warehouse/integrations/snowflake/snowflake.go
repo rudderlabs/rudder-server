@@ -597,7 +597,7 @@ func (sf *Snowflake) copyInto(
 		sf.ObjectStorage,
 		csvObjectLocation,
 	)
-	copyStmt, err := sf.newCopyStatement(func(authClause string) string {
+	copyStmt, err := sf.newCopyStatement(csvObjectLocation, func(authClause string) string {
 		return fmt.Sprintf(
 			`COPY INTO
 			%s(%v)
@@ -691,7 +691,7 @@ func (sf *Snowflake) LoadIdentityMergeRulesTable(ctx context.Context) error {
 		"MERGE_PROPERTY_1_TYPE", "MERGE_PROPERTY_1_VALUE", "MERGE_PROPERTY_2_TYPE", "MERGE_PROPERTY_2_VALUE",
 	}, whutils.DoubleQuoteIdentifier, ",")
 	loadLocation := whutils.GetObjectLocation(sf.ObjectStorage, loadFile.Location)
-	copyStmt, err := sf.newCopyStatement(func(authClause string) string {
+	copyStmt, err := sf.newCopyStatement(loadFile.Location, func(authClause string) string {
 		return fmt.Sprintf(`
 		COPY INTO %s(%v)
 		FROM %s
@@ -771,7 +771,7 @@ func (sf *Snowflake) LoadIdentityMappingsTable(ctx context.Context) error {
 	}
 
 	loadLocation := whutils.GetObjectLocation(sf.ObjectStorage, loadFile.Location)
-	copyStmt, err := sf.newCopyStatement(func(authClause string) string {
+	copyStmt, err := sf.newCopyStatement(loadFile.Location, func(authClause string) string {
 		return fmt.Sprintf(
 			`COPY INTO %s("MERGE_PROPERTY_TYPE", "MERGE_PROPERTY_VALUE", "RUDDER_ID", "UPDATED_AT")
 		FROM %s %s PATTERN = '.*\.csv\.gz'
@@ -1441,7 +1441,7 @@ func (sf *Snowflake) TestLoadTable(
 	ctx context.Context, location, tableName string, _ map[string]any, _ string,
 ) error {
 	loadFolder := whutils.GetObjectFolder(sf.ObjectStorage, location)
-	copyStmt, err := sf.newCopyStatement(func(authClause string) string {
+	copyStmt, err := sf.newCopyStatement(location, func(authClause string) string {
 		return fmt.Sprintf(`COPY INTO %v(%v) FROM %s %s PATTERN = '.*\.csv\.gz'
 		FILE_FORMAT = ( TYPE = csv FIELD_OPTIONALLY_ENCLOSED_BY = '"' ESCAPE_UNENCLOSED_FIELD = NONE )
 		TRUNCATECOLUMNS = TRUE`,
