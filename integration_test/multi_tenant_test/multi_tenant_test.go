@@ -19,7 +19,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/ory/dockertest/v3"
 	"github.com/stretchr/testify/require"
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -43,9 +42,13 @@ func TestMultiTenant(t *testing.T) {
 	rudderserver.BuildRudderServerBinary(t, "../../main.go", rsBinaryPath)
 	for _, appType := range []string{app.GATEWAY, app.EMBEDDED} {
 		t.Run(appType, func(t *testing.T) {
-			testMultiTenantByAppType(t, appType, rsBinaryPath)
+			testMultiTenantByAppType(t, appType, rsBinaryPath, true)
 		})
 	}
+	// With the router disabled, the embedded app runs no processing components, but its gateway keeps storing events.
+	t.Run(app.EMBEDDED+" with router disabled", func(t *testing.T) {
+		testMultiTenantByAppType(t, app.EMBEDDED, rsBinaryPath, false)
+	})
 }
 
 func requireAuth(t *testing.T, secret string, handler http.HandlerFunc) http.HandlerFunc {
@@ -60,7 +63,7 @@ func requireAuth(t *testing.T, secret string, handler http.HandlerFunc) http.Han
 	}
 }
 
-func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
+func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string, routerEnabled bool) {
 	ctx, _ := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
@@ -73,7 +76,6 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 		etcdContainer        *thEtcd.Resource
 		postgresContainer    *postgres.Resource
 		transformerContainer *transformertest.Resource
-		serverInstanceID     = "1"
 		workspaceNamespace   = "test-workspace-namespace"
 
 		hostedServiceSecret = "service-secret"
@@ -155,7 +157,11 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 	var (
 		done        = make(chan struct{})
 		releaseName = t.Name() + "_" + appType
+		serverName  = "mt-test-" + strings.ToLower(appType)
 	)
+	if !routerEnabled {
+		serverName += "-router-disabled"
+	}
 	go func() {
 		defer close(done)
 		defer cancel()
@@ -187,8 +193,9 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 			"DEST_TRANSFORM_URL="+transformerContainer.TransformerURL,
 			"HOSTED_SERVICE_SECRET="+hostedServiceSecret,
 			"WORKSPACE_NAMESPACE="+workspaceNamespace,
-			"RSERVER_WAREHOUSE_MODE=off")
-		rudderserver.StartRudderServer(t, ctx, g, "mt-test-"+strings.ToLower(appType), rsBinaryPath, map[string]string{}, envs...)
+			"RSERVER_WAREHOUSE_MODE=off",
+			"RSERVER_ENABLE_ROUTER="+strconv.FormatBool(routerEnabled))
+		rudderserver.StartRudderServer(t, ctx, g, serverName, rsBinaryPath, map[string]string{}, envs...)
 
 		err := g.Wait()
 		if err != nil {
@@ -199,7 +206,6 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 	}()
 	t.Cleanup(func() { cancel(); <-done })
 
-	// The Gateway will not become healthy until we trigger a valid configuration via ETCD
 	healthEndpoint := fmt.Sprintf("http://localhost:%d/health", httpPort)
 	resp, err := http.Get(healthEndpoint)
 	require.ErrorContains(t, err, "connection refused")
@@ -237,6 +243,11 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 				"SELECT event_payload FROM gw_jobs_1 WHERE workspace_id = $1", workspaceID,
 			).Scan(&eventPayload) == nil
 		}, time.Minute, 50*time.Millisecond)
+		var count int
+		require.NoError(t, postgresContainer.DB.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM gw_jobs_1 WHERE workspace_id = $1", workspaceID,
+		).Scan(&count))
+		require.Equal(t, 1, count)
 		require.NoError(t, jsonrs.Unmarshal([]byte(eventPayload), &message))
 
 		batch, ok := message["batch"].([]any)
@@ -253,70 +264,19 @@ func testMultiTenantByAppType(t *testing.T, appType, rsBinaryPath string) {
 			require.Equal(t, "messageId_1", m["messageId"])
 		}
 
-		// Only the Gateway is running, so we don't expect any destinations to be hit.
-		require.Empty(t, webhook.Requests(), "webhook should have no requests because there is no processor")
-	})
-
-	if appType == app.EMBEDDED {
-		// Triger normal mode for the processor to start
-		t.Run("switch to normal mode", func(t *testing.T) {
-			serverModeReqKey := getETCDServerModeReqKey(releaseName, serverInstanceID)
-			t.Logf("Server mode ETCD key: %s", serverModeReqKey)
-
-			_, err := etcdContainer.Client.Put(ctx, serverModeReqKey, `{"mode":"NORMAL","ack_key":"test-ack/normal"}`)
-			require.NoError(t, err)
-			t.Log("Triggering degraded mode")
-
-			select {
-			case ack := <-etcdContainer.Client.Watch(ctx, "test-ack/", clientv3.WithPrefix(), clientv3.WithRev(1)):
-				require.Len(t, ack.Events, 1)
-				require.Equal(t, "test-ack/normal", string(ack.Events[0].Kv.Key))
-				require.Equal(t, `{"status":"NORMAL"}`, string(ack.Events[0].Kv.Value))
-			case <-time.After(60 * time.Second):
-				t.Fatal("Timeout waiting for server-mode test-ack")
-			}
-			sendEventsToGateway(t, httpPort, writeKey)
-			t.Cleanup(cleanupGwJobs)
-			t.Logf("Message sent to gateway")
+		switch {
+		case appType == app.GATEWAY:
+			require.Empty(t, webhook.Requests(), "webhook should have no requests because there is no processor")
+		case routerEnabled:
 			require.Eventually(t, func() bool {
-				pgcont := postgresContainer
-				_ = pgcont.Port
 				return len(webhook.Requests()) == 1
-			}, 60*time.Second, 100*time.Millisecond)
-		})
-
-		// Trigger degraded mode, the Gateway should still work
-		t.Run("switch to degraded mode", func(t *testing.T) {
-			serverModeReqKey := getETCDServerModeReqKey(releaseName, serverInstanceID)
-			t.Logf("Server mode ETCD key: %s", serverModeReqKey)
-
-			_, err := etcdContainer.Client.Put(ctx, serverModeReqKey, `{"mode":"DEGRADED","ack_key":"test-ack-2/2"}`)
-			require.NoError(t, err)
-			t.Log("Triggering degraded mode")
-
-			select {
-			case ack := <-etcdContainer.Client.Watch(ctx, "test-ack-2/", clientv3.WithPrefix(), clientv3.WithRev(1)):
-				require.Len(t, ack.Events, 1)
-				require.Equal(t, "test-ack-2/2", string(ack.Events[0].Kv.Key))
-				require.Equal(t, `{"status":"DEGRADED"}`, string(ack.Events[0].Kv.Value))
-			case <-time.After(60 * time.Second):
-				t.Fatal("Timeout waiting for server-mode test-ack-2")
-			}
-
-			sendEventsToGateway(t, httpPort, writeKey)
-			t.Cleanup(cleanupGwJobs)
-			var count int
-			err = postgresContainer.DB.QueryRowContext(ctx,
-				"SELECT COUNT(*) FROM gw_jobs_1 WHERE workspace_id = $1", workspaceID,
-			).Scan(&count)
-			require.NoError(t, err)
-			require.Equal(t, 1, count)
-		})
-	}
-}
-
-func getETCDServerModeReqKey(releaseName, instance string) string {
-	return fmt.Sprintf("/%s/SERVER/%s/MODE", releaseName, instance)
+			}, 60*time.Second, 100*time.Millisecond, "the event should be delivered to the webhook destination")
+		default:
+			require.Never(t, func() bool {
+				return len(webhook.Requests()) > 0
+			}, 5*time.Second, 100*time.Millisecond, "webhook should have no requests because the router is disabled")
+		}
+	})
 }
 
 func sendEventsToGateway(t *testing.T, httpPort int, writeKey string) {

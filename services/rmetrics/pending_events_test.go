@@ -30,6 +30,8 @@ func TestPendingEventsRegistry(t *testing.T) {
 		require.EqualValues(t, 1, r.PendingEvents(tablePrefix, workspaceID, destType, destinationID1).IntValue())
 		r.DecreasePendingEvents(tablePrefix, workspaceID, destType, destinationID, 1)
 		require.EqualValues(t, 1, r.PendingEvents(tablePrefix, workspaceID, destType, destinationID).IntValue())
+		require.EqualValues(t, 2, r.PendingEventsAll(tablePrefix, destType).IntValue())
+		require.EqualValues(t, 2, r.PendingEventsAll(tablePrefix, rmetrics.All).IntValue())
 
 		mi.GetRegistry(metric.PublishedMetrics).Range(func(key, value any) bool {
 			require.FailNow(t, "unexpected metric in published metrics")
@@ -41,7 +43,7 @@ func TestPendingEventsRegistry(t *testing.T) {
 			metricsCount++
 			return true
 		})
-		require.Equal(t, 6, metricsCount, "for each pending event, 3 gauges are created, plus 2 aggregate gauges")
+		require.Equal(t, 4, metricsCount, "one gauge per destination, plus the destType and global _all gauges")
 		r.Publish() // should be a no-op
 
 		r.Reset()
@@ -63,7 +65,7 @@ func TestPendingEventsRegistry(t *testing.T) {
 			metricsCount++
 			return true
 		})
-		require.Equal(t, 6, metricsCount, "a publish after a reset should publish any pending events recorded after reset")
+		require.Equal(t, 4, metricsCount, "a publish after a reset should publish any pending events recorded after reset")
 	})
 
 	t.Run("published", func(t *testing.T) {
@@ -77,7 +79,7 @@ func TestPendingEventsRegistry(t *testing.T) {
 			metricsCount++
 			return true
 		})
-		require.Equal(t, 5, metricsCount, "for each pending event, 3 gauges are created, plus 2 aggregate gauges")
+		require.Equal(t, 3, metricsCount, "one gauge per destination, plus the destType and global _all gauges")
 		r.Publish() // should be a no-op
 		r.Reset()
 		mi.GetRegistry(metric.PublishedMetrics).Range(func(key, value any) bool {
@@ -95,6 +97,6 @@ func TestPendingEventsRegistry(t *testing.T) {
 			metricsCount++
 			return true
 		})
-		require.Equal(t, 5, metricsCount, "a publish after a reset should publish any pending events recorded after reset")
+		require.Equal(t, 3, metricsCount, "a publish after a reset should publish any pending events recorded after reset")
 	})
 }

@@ -1,14 +1,17 @@
 package slave
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1629,19 +1632,16 @@ func TestLoadFileDeterministicNaming(t *testing.T) {
 		"bucketProvider":   "MINIO",
 	}
 
-	t.Run("deterministic load file naming disabled", func(t *testing.T) {
+	t.Run("unique load file name for non datalake destinations", func(t *testing.T) {
 		jobLocation := uploadFile(t, ctx, destConf, "testdata/staging.json.gz")
 
 		schemaMap := stagingSchema(t)
 		ef := encoding.NewFactory(config.New())
 
-		c := config.New()
-		c.Set("Warehouse.useDeterministicLoadFileName", false)
-
 		tenantManager := multitenant.New(config.New(), backendconfig.DefaultBackendConfig)
 
 		slaveWorker := newWorker(
-			c,
+			config.New(),
 			logger.NOP,
 			stats.NOP,
 			nil, // notifier not needed for direct call
@@ -1750,13 +1750,10 @@ func TestLoadFileDeterministicNaming(t *testing.T) {
 		schemaMap := stagingSchema(t)
 		ef := encoding.NewFactory(config.New())
 
-		c := config.New()
-		c.Set("Warehouse.useDeterministicLoadFileName", true)
-
 		tenantManager := multitenant.New(config.New(), backendconfig.DefaultBackendConfig)
 
 		slaveWorker := newWorker(
-			c,
+			config.New(),
 			logger.NOP,
 			stats.NOP,
 			nil,
@@ -1814,5 +1811,158 @@ func TestLoadFileDeterministicNaming(t *testing.T) {
 		for _, result := range output {
 			require.Empty(t, result.Location, "location should be empty")
 		}
+	})
+}
+
+// failingLoadFileWriter is a load file writer that cannot write rows, e.g. because the disk is full.
+type failingLoadFileWriter struct {
+	encoding.LoadFileWriter
+}
+
+func (failingLoadFileWriter) WriteGZ(string) error {
+	return errors.New("no space left on device")
+}
+
+func TestTableLockReleasedOnError(t *testing.T) {
+	misc.Init()
+
+	const (
+		workerIdx = 1
+		timeout   = 10 * time.Second
+	)
+
+	stagingFileContent := func(t *testing.T, rows ...string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		gzWriter := gzip.NewWriter(&buf)
+		for _, row := range rows {
+			_, err := gzWriter.Write([]byte(row + "\n"))
+			require.NoError(t, err)
+		}
+		require.NoError(t, gzWriter.Close())
+		return buf.Bytes()
+	}
+	// nonEmptyFiles ignores the empty file that the parquet writer leaves behind when it cannot be created.
+	nonEmptyFiles := func(t *testing.T, dir string) (files []string) {
+		t.Helper()
+		require.NoError(t, filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			info, err := d.Info()
+			if err == nil && info.Size() > 0 {
+				files = append(files, path)
+			}
+			return err
+		}))
+		return files
+	}
+	requireErrorBeforeTimeout := func(t *testing.T, expected string, f func() error) {
+		t.Helper()
+		errCh := make(chan error, 1)
+		go func() { errCh <- f() }()
+		select {
+		case err := <-errCh:
+			require.ErrorContains(t, err, expected)
+		case <-time.After(timeout):
+			require.FailNow(t, "blocked on the table lock")
+		}
+	}
+
+	t.Run("row write fails", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("RUDDER_TMPDIR", tmpDir)
+
+		ef := encoding.NewFactory(config.New())
+		w := newWorker(config.New(), logger.NOP, stats.NOP, nil, nil, constraints.New(config.New()), ef, workerIdx)
+		jr := newJobRun(basePayload{
+			DestinationType: warehouseutils.POSTGRES,
+			DestinationID:   "test_destination_id",
+			LoadFileType:    warehouseutils.LoadFileTypeCsv,
+			UploadSchema:    model.Schema{"tracks": {"id": "string"}},
+		}, workerIdx, config.New(), logger.NOP, stats.NOP, ef)
+
+		content := stagingFileContent(t, `{"metadata":{"table":"tracks","columns":{"id":"string"}},"data":{"id":"1"}}`)
+		jr.downloadStagingFile = func(_ context.Context, stagingFile stagingFileInfo) error {
+			stagingFilePath, err := jr.path(stagingFile)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(stagingFilePath, content, 0o600)
+		}
+
+		file1 := stagingFileInfo{ID: 1, Location: "staging/1.json.gz"}
+		file2 := stagingFileInfo{ID: 2, Location: "staging/2.json.gz"}
+
+		writer, release, err := jr.writer("tracks", file1, "")
+		require.NoError(t, err)
+		jr.outputFileWritersMap["tracks"] = failingLoadFileWriter{writer}
+		release()
+
+		for _, file := range []stagingFileInfo{file1, file2} {
+			requireErrorBeforeTimeout(t, "no space left on device", func() error {
+				return w.processSingleStagingFile(t.Context(), jr, &jr.job, file, "")
+			})
+		}
+		require.Len(t, nonEmptyFiles(t, tmpDir), 2)
+
+		jr.cleanup()
+		require.Empty(t, nonEmptyFiles(t, tmpDir))
+	})
+
+	t.Run("discards writer fails", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("RUDDER_TMPDIR", tmpDir)
+
+		// The good rows give every staging file time to be downloaded before the first one fails.
+		rows := make([]string, 0, 5001)
+		for i := range 5000 {
+			rows = append(rows, fmt.Sprintf(`{"metadata":{"table":"tracks","columns":{"id":"string","num":"int"}},"data":{"id":"%d","num":1}}`, i))
+		}
+		rows = append(rows, `{"metadata":{"table":"tracks","columns":{"id":"string","num":"string"}},"data":{"id":"bad","num":"not a number"}}`)
+		content := stagingFileContent(t, rows...)
+
+		const bucket = "test-bucket"
+		var (
+			objects      []fakestorage.Object
+			stagingFiles []stagingFileInfo
+		)
+		for i := range 4 {
+			location := fmt.Sprintf("staging/%d.json.gz", i)
+			objects = append(objects, fakestorage.Object{BucketName: bucket, Name: location, Content: content})
+			stagingFiles = append(stagingFiles, stagingFileInfo{ID: int64(i + 1), Location: location})
+		}
+		port, err := testhelper.GetFreePort()
+		require.NoError(t, err)
+		server, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+			Scheme: "http", Host: "127.0.0.1", Port: uint16(port), InitialObjects: objects,
+		})
+		require.NoError(t, err)
+		defer server.Stop()
+		t.Setenv("STORAGE_EMULATOR_HOST", server.URL())
+		t.Setenv("RSERVER_WORKLOAD_IDENTITY_TYPE", "GKE")
+
+		w := newWorker(config.New(), logger.NOP, stats.NOP, nil, nil, constraints.New(config.New()), encoding.NewFactory(config.New()), workerIdx)
+		job := payloadV2{
+			DestinationType: warehouseutils.GCSDatalake,
+			DestinationID:   "test_destination_id",
+			DestinationConfig: map[string]any{
+				"bucketName": bucket,
+				"endPoint":   server.URL() + "/storage/v1/",
+				"disableSSL": true,
+				"jsonReads":  true,
+			},
+			LoadFileType: warehouseutils.LoadFileTypeParquet,
+			UploadSchema: model.Schema{
+				"tracks":                     {"id": "string", "num": "int"},
+				warehouseutils.DiscardsTable: {"reason": "unsupported"},
+			},
+			StagingFiles: stagingFiles,
+		}
+		requireErrorBeforeTimeout(t, "creating new writer for table rudder_discards", func() error {
+			_, err := w.processMultiStagingFiles(t.Context(), &job)
+			return err
+		})
+		require.Empty(t, nonEmptyFiles(t, tmpDir))
 	})
 }

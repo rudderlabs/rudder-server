@@ -4,14 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
 	"github.com/dgraph-io/badger/v4/options"
-	"github.com/samber/lo"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -25,25 +23,6 @@ import (
 // the key used in badgerdb to store the current token
 const tokenKey = "__token__"
 
-// Opt is a function that configures a badgerdb repository
-type Opt func(*Repository)
-
-// WithSeederSource sets the source of the seed data
-func WithSeederSource(seederSource func() (io.ReadCloser, error)) Opt {
-	return func(r *Repository) {
-		r.seederSource = seederSource
-	}
-}
-
-// WithMaxSeedWait sets the maximum time to wait for the seed to complete.
-// If the seed takes longer than this, the repository will be started in restoring state and all
-// repository methods will return [ErrRestoring] until the seed completes. The default wait time is 10 seconds.
-func WithMaxSeedWait(maxSeedWait time.Duration) Opt {
-	return func(r *Repository) {
-		r.maxSeedWait = maxSeedWait
-	}
-}
-
 // Repository is a repository backed by badgerdb
 type Repository struct {
 	// logger to use
@@ -52,9 +31,6 @@ type Repository struct {
 	path string
 	// max number of goroutines to use (badger config)
 	maxGoroutines int
-
-	maxSeedWait  time.Duration
-	seederSource func() (io.ReadCloser, error)
 
 	db *badger.DB
 
@@ -67,16 +43,12 @@ type Repository struct {
 }
 
 // NewRepository returns a new repository backed by badgerdb.
-func NewRepository(basePath string, log logger.Logger, stats stats.Stats, opts ...Opt) (*Repository, error) {
+func NewRepository(basePath string, log logger.Logger, stats stats.Stats) (*Repository, error) {
 	b := &Repository{
 		log:           log,
 		path:          filepath.Join(basePath, "badgerdbv4"),
 		maxGoroutines: 1,
-		maxSeedWait:   10 * time.Second,
 		stats:         stats,
-	}
-	for _, opt := range opts {
-		opt(b)
 	}
 	err := b.start()
 	return b, err
@@ -211,17 +183,6 @@ func (b *Repository) Add(suppressions []model.Suppression, token []byte) error {
 // start the repository
 func (b *Repository) start() (startErr error) {
 	b.closed = make(chan struct{})
-	var seeder io.ReadCloser
-	if _, err := os.Stat(b.path); os.IsNotExist(err) && b.seederSource != nil {
-		if seeder, err = b.seederSource(); err != nil {
-			return err
-		}
-		defer func() {
-			if startErr != nil && seeder != nil {
-				_ = seeder.Close()
-			}
-		}()
-	}
 
 	opts := badger.
 		DefaultOptions(b.path).
@@ -233,26 +194,6 @@ func (b *Repository) start() (startErr error) {
 	if startErr != nil {
 		startErr = fmt.Errorf("could not open badgerdb: %w", startErr)
 		return startErr
-	}
-
-	if seeder != nil {
-		restoreDone := lo.Async(func() error {
-			defer func() { _ = seeder.Close() }()
-			if err := b.Restore(seeder); err != nil {
-				b.log.Errorn("Failed to restore badgerdb", obskit.Error(err))
-				return err
-			}
-			return nil
-		})
-		select {
-		case startErr = <-restoreDone:
-			if startErr != nil {
-				startErr = fmt.Errorf("could not restore badgerdb: %w", startErr)
-				return startErr
-			}
-		case <-time.After(b.maxSeedWait):
-			b.log.Warnn("Badgerdb still restoring after period, proceeding...", logger.NewDurationField("period", b.maxSeedWait))
-		}
 	}
 
 	go func() {

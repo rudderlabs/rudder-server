@@ -111,13 +111,13 @@ func TestUpload(t *testing.T) {
 				Errors: nil,
 			}, nil)
 
-		asyncDestStruct := &common.AsyncDestinationStruct{
+		input := &common.AsyncUploadInput{
 			Destination:     destination,
 			FileName:        tempFile.Name(),
 			ImportingJobIDs: []int64{1},
 		}
 
-		output := uploader.Upload(context.Background(), asyncDestStruct)
+		output := uploader.Upload(context.Background(), input)
 		require.Equal(t, common.AsyncUploadOutput{
 			ImportingJobIDs:        []int64{1},
 			ImportingParameters:    output.ImportingParameters,
@@ -144,13 +144,13 @@ func TestUpload(t *testing.T) {
 				{Detail: "upload failed"},
 			}))
 
-		asyncDestStruct := &common.AsyncDestinationStruct{
+		input := &common.AsyncUploadInput{
 			Destination:     destination,
 			FileName:        tempFile.Name(),
 			ImportingJobIDs: []int64{1},
 		}
 
-		output := uploader.Upload(context.Background(), asyncDestStruct)
+		output := uploader.Upload(context.Background(), input)
 		require.Equal(t, common.AsyncUploadOutput{
 			ImportingJobIDs:        []int64{},
 			ImportingParameters:    output.ImportingParameters,
@@ -243,7 +243,7 @@ func TestUpload(t *testing.T) {
 				return nil, fmt.Errorf("unexpected call count: %d", callCount)
 			}).Times(3)
 
-		output := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+		output := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 			Destination:     destination,
 			FileName:        tempFile.Name(),
 			ImportingJobIDs: []int64{1, 2, 3, 4, 5, 6},
@@ -344,7 +344,7 @@ func TestUploadStripAndRetryInvalidProfiles(t *testing.T) {
 			return nil, fmt.Errorf("unexpected call count: %d", callCount)
 		}).Times(2)
 
-	output := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+	output := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 		Destination:     destination,
 		FileName:        tempFile.Name(),
 		ImportingJobIDs: []int64{1, 2, 3},
@@ -424,7 +424,7 @@ func TestUploadRetryAlsoFails(t *testing.T) {
 			return nil, fmt.Errorf("unexpected call count: %d", callCount)
 		}).Times(2)
 
-	output := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+	output := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 		Destination:     destination,
 		FileName:        tempFile.Name(),
 		ImportingJobIDs: []int64{1, 2, 3},
@@ -495,13 +495,13 @@ func TestUploadIntegration(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, kbu)
 
-	asyncDestStruct := &common.AsyncDestinationStruct{
+	input := &common.AsyncUploadInput{
 		Destination:     destination,
 		FileName:        filepath.Join(currentDir, "testdata/uploadData.jsonl"),
 		ImportingJobIDs: []int64{1, 2, 3},
 	}
 
-	uploadResp := kbu.Upload(context.Background(), asyncDestStruct)
+	uploadResp := kbu.Upload(context.Background(), input)
 	assert.NotNil(t, uploadResp)
 	assert.Equal(t, destination.ID, uploadResp.DestinationID)
 	assert.Empty(t, uploadResp.FailedJobIDs)
@@ -759,7 +759,7 @@ func TestUploadStatsAfterManagerReplacement(t *testing.T) {
 		Logger: logger.NOP, StatsFactory: stats.NOP, KlaviyoAPIService: api,
 		BatchSize: 10000, MaxPayloadSize: 4600000, MaxAllowedProfileSize: 512000,
 	}
-	output := uploader.Upload(context.Background(), &common.AsyncDestinationStruct{
+	output := uploader.Upload(context.Background(), &common.AsyncUploadInput{
 		Destination: destination, FileName: file, ImportingJobIDs: []int64{42, 43},
 	})
 	require.Equal(t, []int64{42, 43}, output.ImportingJobIDs)

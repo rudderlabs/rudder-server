@@ -4,16 +4,24 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
+	"strings"
 
-	stunnel "github.com/rudderlabs/sql-tunnels/driver/ssh"
+	stunnel "github.com/rudderlabs/rudder-go-kit/sqltunnels/driver/ssh"
 
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
 var (
-	ErrMissingKey     = errors.New("missing mandatory key")
-	ErrUnexpectedType = errors.New("unexpected type")
+	ErrMissingKey      = errors.New("missing mandatory key")
+	ErrUnexpectedType  = errors.New("unexpected type")
+	ErrEncodingDSN     = errors.New("encoding ssh tunnel dsn")
+	ErrOpeningTunnel   = errors.New("opening ssh tunnel connection")
+	ErrSSHHostNotFound = errors.New("ssh host not found")
+	ErrSSHUnreachable  = errors.New("ssh host unreachable")
+	ErrSSHAuthFailed   = errors.New("ssh authentication failed")
+	ErrSSHInvalidKey   = errors.New("invalid ssh private key")
 )
 
 const (
@@ -48,14 +56,15 @@ func Connect(dsn string, config Config) (*sql.DB, error) {
 		return nil, fmt.Errorf("reading ssh tunnel config: %w", err)
 	}
 
+	// Do not wrap these errors: they can contain credentials.
 	encodedDSN, err := tunnelConfig.EncodeWithDSN(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("encoding with dsn: %w", err)
+		return nil, ErrEncodingDSN
 	}
 
 	db, err := sql.Open("sql+ssh", encodedDSN)
 	if err != nil {
-		return nil, fmt.Errorf("opening warehouse connection sql+ssh driver: %w", err)
+		return nil, classifyTunnelError(err)
 	}
 
 	err = db.Ping()
@@ -64,6 +73,24 @@ func Connect(dsn string, config Config) (*sql.DB, error) {
 	}
 
 	return db, nil
+}
+
+// classifyTunnelError maps an error from opening the tunnel to a fixed error per failure class.
+func classifyTunnelError(err error) error {
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return ErrSSHHostNotFound
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "parsing private key"):
+		return ErrSSHInvalidKey
+	case strings.Contains(msg, "unable to authenticate"):
+		return ErrSSHAuthFailed
+	}
+	if _, ok := errors.AsType[*net.OpError](err); ok {
+		return ErrSSHUnreachable
+	}
+	return ErrOpeningTunnel
 }
 
 func extractTunnelConfig(config Config) (*stunnel.Config, error) {

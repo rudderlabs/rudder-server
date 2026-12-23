@@ -67,6 +67,7 @@ type getReportMetricsParams struct {
 	StatusList    []*jobsdb.JobStatusT
 	ParametersMap map[int64]stdjson.RawMessage
 	JobsList      []*jobsdb.JobT
+	Payloads      *asyncPayloads // the payloads of the jobs, unless the jobs hold them
 }
 
 type setMultipleJobStatusParams struct {
@@ -99,14 +100,4 @@ func newAsyncJobMetadata(jobList []*jobsdb.JobT) asyncJobMetadata {
 		metadata.PartitionIDs[job.JobID] = job.PartitionID
 	}
 	return metadata
-}
-
-// newAsyncJobMetadataFromDestinationStruct creates asyncJobMetadata from an AsyncDestinationStruct
-func newAsyncJobMetadataFromDestinationStruct(asyncDestinationStruct *common.AsyncDestinationStruct) asyncJobMetadata {
-	return asyncJobMetadata{
-		AttemptNums:       asyncDestinationStruct.AttemptNums,
-		FirstAttemptedAts: asyncDestinationStruct.FirstAttemptedAts,
-		JobParameters:     asyncDestinationStruct.JobParameters,
-		PartitionIDs:      asyncDestinationStruct.PartitionIDs,
-	}
 }

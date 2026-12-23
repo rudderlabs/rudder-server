@@ -13,6 +13,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/rudderlabs/rudder-server/services/oauth/v2/common"
+	cntx "github.com/rudderlabs/rudder-server/services/oauth/v2/context"
 	oauthv2extensions "github.com/rudderlabs/rudder-server/services/oauth/v2/extensions"
 )
 
@@ -37,7 +38,13 @@ func (s *requestAugmenter) Augment(r *http.Request, body []byte, secret json.Raw
 	if accessToken == "" {
 		return ErrAccessTokenEmpty
 	}
-	instanceURL := gjson.GetBytes(secret, "instance_url").String()
+	var instanceURL string
+	if destination, ok := cntx.DestinationFromCtx(r.Context()); ok && destination != nil && destination.DeliveryAccount != nil {
+		instanceURL, _ = destination.DeliveryAccount.Options["instance_url"].(string)
+	}
+	if instanceURL == "" {
+		instanceURL = gjson.GetBytes(secret, "instance_url").String()
+	}
 	if instanceURL == "" {
 		return ErrInstanceURLEmpty
 	}

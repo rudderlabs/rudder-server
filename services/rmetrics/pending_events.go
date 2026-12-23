@@ -19,12 +19,14 @@ type (
 
 // PendingEventsRegistry is a registry for pending events metrics
 type PendingEventsRegistry interface {
-	// IncreasePendingEvents increments three gauges, the dest & workspace-specific gauge, plus two aggregate (global) gauges
+	// IncreasePendingEvents increments the workspace & destination gauge, plus the destType and global gauges of the _all metric
 	IncreasePendingEvents(tablePrefix, workspaceID, destType, destinationID string, value float64)
-	// DecreasePendingEvents decrements three gauges, the dest & workspace-specific gauge, plus two aggregate (global) gauges
+	// DecreasePendingEvents decrements the workspace & destination gauge, plus the destType and global gauges of the _all metric
 	DecreasePendingEvents(tablePrefix, workspaceID, destType, destinationID string, value float64)
 	// PendingEvents gets the measurement for pending events metric
 	PendingEvents(tablePrefix, workspaceID, destType, destinationID string) metric.Gauge
+	// PendingEventsAll gets the measurement for the _all pending events metric of a destType, or of all destTypes when destType is [All]
+	PendingEventsAll(tablePrefix, destType string) metric.Gauge
 	// Publish publishes the metrics to the global published metrics registry
 	Publish()
 	// Reset resets the registry to a new, non published one and clears the global published metrics registry
@@ -58,32 +60,33 @@ type pendingEventsRegistry struct {
 	registry   metric.Registry
 }
 
-// IncreasePendingEvents increments three gauges, the dest & workspace-specific gauge, plus two aggregate (global) gauges
+// IncreasePendingEvents increments the workspace & destination gauge, plus the destType and global gauges of the _all metric
 func (pem *pendingEventsRegistry) IncreasePendingEvents(tablePrefix, workspaceID, destType, destinationID string, value float64) {
 	pem.registryMu.RLock()
 	defer pem.registryMu.RUnlock()
 
 	pem.PendingEvents(tablePrefix, workspaceID, destType, destinationID).Add(value)
-	pem.PendingEvents(tablePrefix, All, destType, All).Add(value)
-	pem.PendingEvents(tablePrefix, All, All, All).Add(value)
-	pem.registry.MustGetGauge(pendingEventsMeasurementAll{tablePrefix, destType}).Add(value)
-	pem.registry.MustGetGauge(pendingEventsMeasurementAll{tablePrefix, All}).Add(value)
+	pem.PendingEventsAll(tablePrefix, destType).Add(value)
+	pem.PendingEventsAll(tablePrefix, All).Add(value)
 }
 
-// DecreasePendingEvents decrements three gauges, the dest & workspace-specific gauge, plus two aggregate (global) gauges
+// DecreasePendingEvents decrements the workspace & destination gauge, plus the destType and global gauges of the _all metric
 func (pem *pendingEventsRegistry) DecreasePendingEvents(tablePrefix, workspaceID, destType, destinationID string, value float64) {
 	pem.registryMu.RLock()
 	defer pem.registryMu.RUnlock()
 	pem.PendingEvents(tablePrefix, workspaceID, destType, destinationID).Sub(value)
-	pem.PendingEvents(tablePrefix, All, destType, All).Sub(value)
-	pem.PendingEvents(tablePrefix, All, All, All).Sub(value)
-	pem.registry.MustGetGauge(pendingEventsMeasurementAll{tablePrefix, destType}).Sub(value)
-	pem.registry.MustGetGauge(pendingEventsMeasurementAll{tablePrefix, All}).Sub(value)
+	pem.PendingEventsAll(tablePrefix, destType).Sub(value)
+	pem.PendingEventsAll(tablePrefix, All).Sub(value)
 }
 
 // PendingEvents gets the measurement for pending events metric
 func (pem *pendingEventsRegistry) PendingEvents(tablePrefix, workspaceID, destType, destinationID string) metric.Gauge {
 	return pem.registry.MustGetGauge(newPendingEventsMeasurement(tablePrefix, workspaceID, destType, destinationID))
+}
+
+// PendingEventsAll gets the measurement for the _all pending events metric of a destType, or of all destTypes when destType is [All]
+func (pem *pendingEventsRegistry) PendingEventsAll(tablePrefix, destType string) metric.Gauge {
+	return pem.registry.MustGetGauge(pendingEventsMeasurementAll{tablePrefix, destType})
 }
 
 // Publish publishes the metrics to the global published metrics registry

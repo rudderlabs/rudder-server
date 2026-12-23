@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,10 +23,24 @@ import (
 
 	"github.com/rudderlabs/rudder-server/app"
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
+	"github.com/rudderlabs/rudder-server/enterprise/reporting"
 	"github.com/rudderlabs/rudder-server/services/diagnostics"
 	"github.com/rudderlabs/rudder-server/testhelper/health"
 	"github.com/rudderlabs/rudder-server/testhelper/transformertest"
+	"github.com/rudderlabs/rudder-server/utils/types"
 )
+
+// reportingSpy is a reporting feature that hands out itself as the reporting instance and counts Stop calls
+type reportingSpy struct {
+	reporting.NOOP
+	stops atomic.Int32
+}
+
+func (s *reportingSpy) Setup(context.Context, *config.Config, backendconfig.BackendConfig) types.Reporting {
+	return s
+}
+
+func (s *reportingSpy) Stop() { s.stops.Add(1) }
 
 func TestAppHandlerStartSequence(t *testing.T) {
 	options := app.LoadOptions([]string{"app"})
@@ -161,6 +176,8 @@ func TestAppHandlerStartSequence(t *testing.T) {
 			backendconfig.DefaultBackendConfig.StartWithIDs(ctx, "")
 
 			require.NoError(t, appHandler.Setup())
+			report := &reportingSpy{}
+			application.Features().Reporting = report
 
 			wg, ctx := errgroup.WithContext(ctx)
 			wg.Go(func() error {
@@ -184,6 +201,7 @@ func TestAppHandlerStartSequence(t *testing.T) {
 
 			cancel()
 			require.NoError(t, wg.Wait())
+			require.Zero(t, report.stops.Load(), "reporting is shared with the warehouse, which may still report")
 		})
 	}
 

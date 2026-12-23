@@ -19,14 +19,14 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 
-	"github.com/rudderlabs/compose-test/compose"
-	"github.com/rudderlabs/compose-test/testcompose"
 	"github.com/rudderlabs/rudder-go-kit/bytesize"
 	"github.com/rudderlabs/rudder-go-kit/config"
 	kithttputil "github.com/rudderlabs/rudder-go-kit/httputil"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	kithelper "github.com/rudderlabs/rudder-go-kit/testhelper"
+	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/compose"
+	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/compose/testcompose"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/postgres"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/httptest"
 
@@ -1488,13 +1488,11 @@ func runRudderServer(
 	config.Set("DB.name", postgresContainer.Database)
 	config.Set("DB.password", postgresContainer.Password)
 	config.Set("SnowpipeStreaming.Client.URL", snowpipeClientsURL)
-	config.Set("BatchRouter.SNOWPIPE_STREAMING.asyncWorker.enabled", os.Getenv("TEST_ASYNC_WORKER") == "true")
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.pingFrequency", "1s")                    // default 30s
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.uploadFreq", "1s")                       // default 30s
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.minIdleSleep", "1s")                     // default 2s
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.maxEventsInABatch", 10000)               // default 10000
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.maxPayloadSizeInBytes", 512*bytesize.KB) // default 10kb
-	config.Set("BatchRouter.SNOWPIPE_STREAMING.asyncUploadWorkerTimeout", "1s")         // default 10s
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.asyncUploadTimeout", "1s")               // default 30m
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.pollStatusLoopSleep", "1s")              // default 10s
 	config.Set("BatchRouter.SNOWPIPE_STREAMING.writeImportIdRefs", true)                // default false

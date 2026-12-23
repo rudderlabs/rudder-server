@@ -17,6 +17,54 @@ import (
 	oauthv2 "github.com/rudderlabs/rudder-server/services/oauth/v2"
 )
 
+func TestAsyncManagerRefreshesOnAccountOptionsChange(t *testing.T) {
+	previousDestination := backendconfig.DestinationT{
+		ID:         "destination-1",
+		RevisionID: "rev-1",
+		DeliveryAccount: &backendconfig.Account{
+			ID:      "account-1",
+			Options: map[string]any{},
+		},
+	}
+	previousManager := &fakeAsyncManager{}
+	brt := defaultHandle("ELOQUA")
+	brt.asyncDestinations = map[string]*asyncDestination{
+		"destination-1": {
+			DestinationWithSources: routerutils.DestinationWithSources{Destination: previousDestination},
+			manager:                previousManager,
+		},
+	}
+	var createdFor []*backendconfig.DestinationT
+	brt.asyncManagerFactory = func(_ *config.Config, _ logger.Logger, _ stats.Stats, destination *backendconfig.DestinationT, _ backendconfig.BackendConfig, _ oauthv2.SecretVersionProvider) (asynccommon.AsyncDestinationManager, error) {
+		createdFor = append(createdFor, destination)
+		return &fakeAsyncManager{}, nil
+	}
+
+	updatedDestination := previousDestination
+	updatedDestination.DeliveryAccount = &backendconfig.Account{
+		ID:      "account-1",
+		Options: map[string]any{"endpoint": "https://new.example.com"},
+	}
+	newDestinations := brt.newAsyncDestinations(
+		map[string]*routerutils.DestinationWithSources{"destination-1": {Destination: updatedDestination}}, nil,
+	)
+	require.Len(t, createdFor, 1)
+	require.Same(t, updatedDestination.DeliveryAccount, createdFor[0].DeliveryAccount)
+	require.NotSame(t, previousManager, newDestinations["destination-1"].manager)
+
+	brt.asyncDestinations = newDestinations
+	unchangedDestination := updatedDestination
+	unchangedDestination.DeliveryAccount = &backendconfig.Account{
+		ID:      "account-1",
+		Options: map[string]any{"endpoint": "https://new.example.com"},
+	}
+	sameDestinations := brt.newAsyncDestinations(
+		map[string]*routerutils.DestinationWithSources{"destination-1": {Destination: unchangedDestination}}, nil,
+	)
+	require.Len(t, createdFor, 1, "unchanged account options must keep the manager")
+	require.Same(t, newDestinations["destination-1"].manager, sameDestinations["destination-1"].manager)
+}
+
 func TestNewAsyncDestinations(t *testing.T) {
 	const retryInterval = time.Minute
 	now := time.Now()
@@ -35,6 +83,8 @@ func TestNewAsyncDestinations(t *testing.T) {
 		{name: "a revision gets its own manager", previous: manager, revision: "rev-2"},
 		{name: "an invalid manager is kept until its retry is due", previous: invalid(retryInterval / 2), revision: "rev-1", keeps: true},
 		{name: "an invalid manager is replaced when its retry is due", previous: invalid(retryInterval), revision: "rev-1"},
+		{name: "an invalid manager is replaced by a revision before its retry is due", previous: invalid(0), revision: "rev-2"},
+		{name: "an invalid manager without a failure time is replaced", previous: &asynccommon.InvalidManager{Error: errors.New("invalid")}, revision: "rev-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			created := &fakeAsyncManager{}
@@ -42,6 +92,9 @@ func TestNewAsyncDestinations(t *testing.T) {
 			brt.now = func() time.Time { return now }
 			brt.invalidManagerRetryInterval = config.SingleValueLoader(retryInterval)
 			brt.asyncManagerFactory = func(*config.Config, logger.Logger, stats.Stats, *backendconfig.DestinationT, backendconfig.BackendConfig, oauthv2.SecretVersionProvider) (asynccommon.AsyncDestinationManager, error) {
+				if tc.keeps {
+					t.Fatal("a kept manager must not be created again")
+				}
 				return created, nil
 			}
 			if tc.previous != nil {
@@ -67,4 +120,27 @@ func TestNewAsyncDestinations(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("an invalid manager whose retry fails is replaced by one with the time of the new failure", func(t *testing.T) {
+		brt := defaultHandle("ELOQUA")
+		brt.now = func() time.Time { return now }
+		brt.invalidManagerRetryInterval = config.SingleValueLoader(retryInterval)
+		brt.asyncManagerFactory = func(*config.Config, logger.Logger, stats.Stats, *backendconfig.DestinationT, backendconfig.BackendConfig, oauthv2.SecretVersionProvider) (asynccommon.AsyncDestinationManager, error) {
+			return nil, errors.New("still failing")
+		}
+		brt.asyncDestinations = map[string]*asyncDestination{"destination-1": {
+			DestinationWithSources: routerutils.DestinationWithSources{Destination: backendconfig.DestinationT{ID: "destination-1", RevisionID: "rev-1"}},
+			manager:                invalid(2 * retryInterval),
+		}}
+
+		destinations := brt.newAsyncDestinations(
+			map[string]*routerutils.DestinationWithSources{"destination-1": {Destination: backendconfig.DestinationT{ID: "destination-1", RevisionID: "rev-1"}}},
+			map[string]time.Duration{"destination-1": time.Hour},
+		)
+
+		invalidManager, ok := destinations["destination-1"].manager.(*asynccommon.InvalidManager)
+		require.True(t, ok)
+		require.Equal(t, now, invalidManager.FailedAt)
+		require.ErrorContains(t, invalidManager.Error, "still failing")
+	})
 }

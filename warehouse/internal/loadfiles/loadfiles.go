@@ -23,6 +23,7 @@ import (
 	schemarepository "github.com/rudderlabs/rudder-server/warehouse/integrations/datalake/schema-repository"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/repo"
+	"github.com/rudderlabs/rudder-server/warehouse/logfield"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -325,10 +326,13 @@ func (lf *LoadFileGenerator) processNotifierResponseV2(ctx context.Context, ch <
 			return fmt.Errorf("unmarshalling response from notifier: %w", err)
 		}
 
-		if resp.Status == notifier.Aborted && resp.Error != nil {
+		// Fail the upload so that it is retried, otherwise it continues without the rows of this job.
+		if resp.Status == notifier.Aborted {
 			lf.Logger.Errorn("[WH]: Error in generating load files",
+				logger.NewIntField(logfield.UploadJobID, job.Upload.ID),
+				logger.NewIntSliceField("stagingFileIDs", repo.StagingFileIDs(chunk)),
 				obskit.Error(resp.Error))
-			continue
+			return fmt.Errorf("generating load files: %w", resp.Error)
 		}
 		if len(response.Output) == 0 {
 			lf.Logger.Errorn("[WH]: No LoadFiles returned by worker")
@@ -490,9 +494,11 @@ func (lf *LoadFileGenerator) groupBySize(files []*model.StagingFile, maxSizeMB i
 	maxTable := lo.Reduce(files, func(acc tableSizeResult, file *model.StagingFile, _ int) tableSizeResult {
 		for tableName, size := range file.BytesPerTable {
 			acc.sizes[tableName] += size
-			if acc.sizes[tableName] > acc.size {
+			// Break ties by name. Map order is random and the order of the files must not change between attempts,
+			// because the names of datalake load files depend on it.
+			if total := acc.sizes[tableName]; total > acc.size || (total == acc.size && tableName < acc.name) {
 				acc.name = tableName
-				acc.size = acc.sizes[tableName]
+				acc.size = total
 			}
 		}
 		return acc

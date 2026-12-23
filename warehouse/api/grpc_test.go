@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -69,16 +69,16 @@ func TestValidateMaxComputeRoleReachesValidationSteps(t *testing.T) {
 				},
 			})
 			require.NoError(t, err)
-			res, err := g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "steps"})
+			res, err := g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "steps", WorkspaceId: workspaceID})
 			require.NoError(t, err)
 			require.Contains(t, res.GetData(), "Verifying Object Storage")
-			res, err = g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "validate", Step: "1"})
+			res, err = g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "validate", Step: "1", WorkspaceId: workspaceID})
 			require.NoError(t, err)
 			require.Contains(t, res.GetData(), "Verifying Object Storage")
 		})
 	}
 
-	// Static keys still reach the ordinary validation path without a workspace ID.
+	// Static keys still reach the ordinary validation path when the body carries no workspace ID.
 	body, err := jsonrs.Marshal(map[string]any{
 		"destination": backendconfig.DestinationT{
 			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: whutils.MAXCOMPUTE},
@@ -89,7 +89,7 @@ func TestValidateMaxComputeRoleReachesValidationSteps(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	res, err := g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "steps"})
+	res, err := g.Validate(context.Background(), &proto.WHValidationRequest{Body: string(body), Path: "steps", WorkspaceId: "workspace-id"})
 	require.NoError(t, err)
 	require.Contains(t, res.GetData(), "Verifying Object Storage")
 }
@@ -130,6 +130,10 @@ func TestGRPC(t *testing.T) {
 		db := sqlmw.New(pgResource.DB)
 
 		controlPlane := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/dataplane/admin/workspaces/workspace-a/sshKeys" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			_, _ = w.Write([]byte(`{"publicKey": "public_key", "privateKey": "private_key"}`))
 		}))
 		t.Cleanup(func() {
@@ -1055,7 +1059,8 @@ func TestGRPC(t *testing.T) {
 			t.Run("warehouse destination", func(t *testing.T) {
 				t.Run("invalid payload", func(t *testing.T) {
 					res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-						Body: "invalid",
+						Body:        "invalid",
+						WorkspaceId: "workspace-a",
 					})
 					require.Error(t, err)
 					require.Empty(t, res)
@@ -1067,10 +1072,20 @@ func TestGRPC(t *testing.T) {
 				})
 				t.Run("empty destination config", func(t *testing.T) {
 					res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-						Body: `{}`,
+						Body:        `{}`,
+						WorkspaceId: "workspace-a",
 					})
 					require.Error(t, err)
 					require.Empty(t, res)
+				})
+				t.Run("missing workspace id", func(t *testing.T) {
+					res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
+						Body: `{"destination":{"workspaceId":"workspace-a","config":{"host":"h"}}}`,
+						Path: "validate",
+					})
+					require.Empty(t, res)
+					require.Equal(t, codes.InvalidArgument, status.Code(err))
+					require.ErrorContains(t, err, "missing workspace id")
 				})
 				t.Run("unsupported destination type", func(t *testing.T) {
 					for _, destType := range []string{"", "invalid", "../../../../../../../../../../etc/hostname/pwn"} {
@@ -1083,9 +1098,10 @@ func TestGRPC(t *testing.T) {
 						require.NoError(t, err)
 
 						res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-							Body: string(body),
-							Path: "validate",
-							Step: "1",
+							Body:        string(body),
+							Path:        "validate",
+							Step:        "1",
+							WorkspaceId: "workspace-a",
 						})
 						require.Empty(t, res)
 
@@ -1121,8 +1137,9 @@ func TestGRPC(t *testing.T) {
 
 					t.Run("steps", func(t *testing.T) {
 						res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-							Body: string(destConfig),
-							Path: "steps",
+							Body:        string(destConfig),
+							Path:        "steps",
+							WorkspaceId: "workspace-a",
 						})
 						require.NoError(t, err)
 						require.NotEmpty(t, res)
@@ -1131,8 +1148,9 @@ func TestGRPC(t *testing.T) {
 					})
 					t.Run("validate", func(t *testing.T) {
 						res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
-							Body: string(destConfig),
-							Path: "validate",
+							Body:        string(destConfig),
+							Path:        "validate",
+							WorkspaceId: "workspace-a",
 						})
 						require.NoError(t, err)
 						require.NotEmpty(t, res)
@@ -1143,12 +1161,14 @@ func TestGRPC(t *testing.T) {
 				t.Run("tunneling", func(t *testing.T) {
 					testCases := []struct {
 						name           string
+						workspaceID    string
 						inputConfig    map[string]any
 						wantError      error
 						expectedConfig map[string]any
 					}{
 						{
-							name: "no tunneling",
+							name:        "no tunneling",
+							workspaceID: "workspace-a",
 							inputConfig: map[string]any{
 								"host":   "host",
 								"useSSH": false,
@@ -1159,31 +1179,24 @@ func TestGRPC(t *testing.T) {
 							},
 						},
 						{
-							name: "no SSH key id",
-							inputConfig: map[string]any{
-								"host":   "host",
-								"useSSH": true,
-							},
-							wantError: errors.New("missing sshKeyId in validation payload"),
-						},
-						{
-							name: "with SSH key id",
+							name:        "ignores a caller supplied ssh key id of another workspace",
+							workspaceID: "workspace-a",
 							inputConfig: map[string]any{
 								"host":     "host",
 								"useSSH":   true,
-								"sshKeyId": "sshKeyId",
+								"sshKeyId": "ssh-key-of-workspace-b",
 							},
 							expectedConfig: map[string]any{
 								"host":          "host",
 								"useSSH":        true,
-								"sshKeyId":      "sshKeyId",
+								"sshKeyId":      "ssh-key-of-workspace-b",
 								"sshPrivateKey": "private_key",
 							},
 						},
 					}
 					for _, tc := range testCases {
 						t.Run(tc.name, func(t *testing.T) {
-							err := grpcServer.manageTunnellingSecrets(ctx, tc.inputConfig)
+							err := grpcServer.manageTunnellingSecrets(ctx, tc.workspaceID, tc.inputConfig)
 							if tc.wantError != nil {
 								require.Equal(t, tc.wantError, err)
 								return
@@ -1192,6 +1205,46 @@ func TestGRPC(t *testing.T) {
 							require.Equal(t, tc.expectedConfig, tc.inputConfig)
 						})
 					}
+				})
+				t.Run("ssh key comes from the request workspace", func(t *testing.T) {
+					body := `{"destination":{"workspaceId":"workspace-b",` +
+						`"destinationDefinition":{"name":"POSTGRES"},` +
+						`"config":{"host":"db","port":"5432","database":"x","user":"u","password":"p","sslMode":"disable",` +
+						`"namespace":"ns","useSSH":true,"sshHost":"bastion","sshUser":"user","sshPort":"22"}}}`
+
+					res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
+						Body: body, Path: "validate", Step: "2", WorkspaceId: "workspace-a",
+					})
+					require.NoError(t, err, "the key of workspace-a is fetched, so validation reaches the tunnel")
+					require.Contains(t, res.GetData(), "invalid ssh private key", "the stub key of workspace-a reached the tunnel")
+
+					_, err = grpcClient.Validate(ctx, &proto.WHValidationRequest{
+						Body: strings.ReplaceAll(body, "workspace-b", "workspace-a"), Path: "validate", Step: "2",
+					})
+					require.Equal(t, codes.InvalidArgument, status.Code(err), "a request without workspace_id is rejected")
+					require.ErrorContains(t, err, "missing workspace id")
+				})
+				t.Run("tunneling errors do not leak the private key", func(t *testing.T) {
+					body, err := jsonrs.Marshal(map[string]any{
+						"destination": map[string]any{
+							"workspaceId":           "workspace-a",
+							"destinationDefinition": map[string]any{"name": whutils.POSTGRES},
+							"config": map[string]any{
+								"host": "db", "port": "5432", "database": "x", "user": "u", "password": "p",
+								"sslMode": "disable", "namespace": "ns",
+								"useSSH": true, "sshHost": "bastion", "sshPort": "22", "sshUser": "ro%zzot",
+								"sshKeyId": "ssh-key-of-another-workspace",
+							},
+						},
+					})
+					require.NoError(t, err)
+
+					res, err := grpcClient.Validate(ctx, &proto.WHValidationRequest{
+						Body: string(body), Path: "validate", Step: "2", WorkspaceId: "workspace-a",
+					})
+					require.NoError(t, err)
+					require.NotContains(t, res.GetData(), "private_key")
+					require.Contains(t, res.GetData(), "opening ssh tunnel connection")
 				})
 			})
 			t.Run("object storage", func(t *testing.T) {

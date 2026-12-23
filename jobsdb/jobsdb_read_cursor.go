@@ -32,7 +32,7 @@ import (
 //     its job;
 //   - the executing jobs of a previous run are recovered before the first read;
 //   - the other non-terminal states that a previous run can leave behind are read together with unprocessed,
-//     except importing, which the batch router checks before every read of the rest.
+//     except importing, which an async worker loads before its first read and finishes before it reads the rest.
 //
 // Read-excluded partitions need nothing: none of their jobs is pending here once the exclusion is removed. A
 // status or a read that the pipelines cannot account for disables the decorator, see [readCursor.disable].

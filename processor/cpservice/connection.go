@@ -31,10 +31,10 @@ func ShouldConnect(conf *config.Config) bool {
 	return conf.GetBoolVar(false, "Processor.cpRouterConnection.enabled") && isNode0()
 }
 
-// isNode0 reports whether this pod is the node-0 pod, using the same instance-ID
-// ordinal signal as app/cluster/state. misc.GetInstanceID already returns the
-// trailing ordinal of INSTANCE_ID ("0", "1", …); an unset INSTANCE_ID yields ""
-// (not node-0), so local runs never connect.
+// isNode0 reports whether this pod is the node-0 pod, using the instance-ID
+// ordinal. misc.GetInstanceID already returns the trailing ordinal of
+// INSTANCE_ID ("0", "1", …); an unset INSTANCE_ID yields "" (not node-0), so
+// local runs never connect.
 func isNode0() bool {
 	return misc.GetInstanceID() == "0"
 }

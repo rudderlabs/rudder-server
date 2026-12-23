@@ -2,8 +2,7 @@ package reporting
 
 import (
 	"context"
-
-	"golang.org/x/sync/errgroup"
+	"sync"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -13,6 +12,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	erridx "github.com/rudderlabs/rudder-server/enterprise/reporting/error_index"
 	"github.com/rudderlabs/rudder-server/enterprise/reporting/flusher"
+	"github.com/rudderlabs/rudder-server/rruntime"
 	. "github.com/rudderlabs/rudder-server/utils/tx" //nolint:staticcheck
 	"github.com/rudderlabs/rudder-server/utils/types"
 )
@@ -25,23 +25,22 @@ const (
 type Mediator struct {
 	log logger.Logger
 
-	g         *errgroup.Group
 	ctx       context.Context
 	cancel    context.CancelFunc
 	reporters []types.Reporting
 	stats     stats.Stats
 
 	cronRunners []flusher.Runner
+
+	stopConfigSubscriber func() // nil when reporting is disabled
 }
 
 func NewReportingMediator(ctx context.Context, conf *config.Config, log logger.Logger, enterpriseToken string, backendConfig backendconfig.BackendConfig) *Mediator {
 	ctx, cancel := context.WithCancel(ctx)
-	g, ctx := errgroup.WithContext(ctx)
 
 	rm := &Mediator{
 		log:    log,
 		stats:  stats.Default,
-		g:      g,
 		ctx:    ctx,
 		cancel: cancel,
 	}
@@ -51,11 +50,19 @@ func NewReportingMediator(ctx context.Context, conf *config.Config, log logger.L
 		return rm
 	}
 
+	// The config subscriber outlives ctx and runs until Stop: components that call Report, such as the routers,
+	// keep running after ctx ends and need every source's workspace until they stop.
 	configSubscriber := newConfigSubscriber(rm.log)
-	rm.g.Go(func() error {
-		configSubscriber.Subscribe(rm.ctx, backendConfig)
-		return nil
+	subscriberCtx, cancelSubscriber := context.WithCancel(context.WithoutCancel(ctx))
+	subscriberDone := make(chan struct{})
+	rruntime.Go(func() {
+		defer close(subscriberDone)
+		configSubscriber.Subscribe(subscriberCtx, backendConfig)
 	})
+	rm.stopConfigSubscriber = func() {
+		cancelSubscriber()
+		<-subscriberDone
+	}
 
 	// default reporting implementation
 	defaultReporter := NewDefaultReporter(rm.ctx, conf, rm.log, configSubscriber, rm.stats)
@@ -102,39 +109,30 @@ func (rm *Mediator) DatabaseSyncer(c types.SyncerConfig) types.ReportingSyncer {
 			rm.log.Errorn("error creating tracked users flusher", obskit.Error(err))
 			panic(err) //  TODO: Should we panic here?
 		}
-		rm.cronRunners = append(rm.cronRunners, trackedUsersFlusher)
-
 		activationRecordsFlusher, err := flusher.CreateRunner(rm.ctx, ActivationRecordsReportsTable, rm.log, rm.stats, config.Default, c.Label)
 		if err != nil {
 			rm.log.Errorn("error creating activation records flusher", obskit.Error(err))
 			panic(err)
 		}
-		rm.cronRunners = append(rm.cronRunners, activationRecordsFlusher)
+		rm.cronRunners = append(rm.cronRunners, trackedUsersFlusher, activationRecordsFlusher)
+		syncers = append(syncers, trackedUsersFlusher.Run, activationRecordsFlusher.Run)
 	}
 
 	return func() {
-		for i := range syncers {
-			syncer := syncers[i]
-			rm.g.Go(func() error {
-				syncer()
-				return nil
-			})
+		var wg sync.WaitGroup
+		for _, syncer := range syncers {
+			wg.Go(syncer)
 		}
-
-		for _, f := range rm.cronRunners {
-			rm.g.Go(func() error {
-				f.Run()
-				return nil
-			})
-		}
-
-		_ = rm.g.Wait()
+		wg.Wait()
 	}
 }
 
 func (rm *Mediator) Stop() {
 	rm.cancel()
-	_ = rm.g.Wait()
+	// before the reporters, whose syncers wait for the config subscriber's first config
+	if rm.stopConfigSubscriber != nil {
+		rm.stopConfigSubscriber()
+	}
 	for _, reporter := range rm.reporters {
 		reporter.Stop()
 	}

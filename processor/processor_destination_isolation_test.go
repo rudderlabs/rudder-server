@@ -205,7 +205,6 @@ func procDestinationIsolationScenario(tb testing.TB, sc destIsolationScenario) {
 	mockCBE := (procIsolationMethods{}).newMockConfigBackend(tb, configJSONPath)
 	config.Set("CONFIG_BACKEND_URL", mockCBE.URL)
 
-	config.Set("forceStaticModeProvider", true)
 	config.Set("DEPLOYMENT_TYPE", string(deployment.MultiTenantType))
 	config.Set("WORKSPACE_NAMESPACE", "proc_destination_isolation_test")
 	config.Set("HOSTED_SERVICE_SECRET", "proc_destination_isolation_secret")

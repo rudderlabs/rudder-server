@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
@@ -42,8 +42,16 @@ import (
 //	        └─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 //
 // So a worker uploads only while no import is in progress, its batches go out in job ID order, and its manager gets one
-// call at a time. The number of workers of a destination type that upload, or poll, at the same time is limited.
-// jobsdb is the source of truth: after a restart, the worker finds its imports in jobsdb and fetches its batch again.
+// upload or poll at a time. The number of workers of a destination type that upload, or poll, at the same time is
+// limited. jobsdb is the source of truth: after a restart, the worker finds its imports in jobsdb and fetches its batch
+// again.
+//
+// With prefetch on for its destination type, a worker that starts an upload while its last fetch found more jobs waiting
+// than the batch could take, and while its breaker is closed, also fills its next batch with the same fetch, on a second
+// goroutine, which turns jobs into lines with the manager while the manager uploads or polls. If the upload or the
+// import leaves any job failed, the worker throws the next batch away, so that the next fetch reads its jobs together
+// with the failed ones, in job ID order. Otherwise, once the batch is done, the next batch becomes the batch. So, given
+// the same outcomes, batches that end full are the same with prefetch on or off.
 type asyncWorker struct {
 	ctx           context.Context
 	destinationID string
@@ -55,14 +63,22 @@ type asyncWorker struct {
 	imports        []*asyncImport // imports in progress, oldest first
 	batch          *asyncBatch    // the batch that is filling
 	backlog        bool           // whether the last fetch left jobs behind
+	next           *asyncNext     // the next batch, from the upload that starts its fill until it is taken or thrown away
+	batchDoneAt    time.Time      // when the last batch was done
 	partFileNumber int            // number of the last part uploaded for sourceJobRunID (SFTP)
 	sourceJobRunID string         // source job run of the last batch
+
+	beforeFillRead func(ctx context.Context) // test hook, called by a fill before each of its reads if set
 
 	stats struct {
 		uploadsFull    stats.Counter
 		uploadsAge     stats.Counter
 		batchJobs      stats.Histogram
 		pollsPerImport stats.Histogram
+		nextTaken      stats.Counter
+		nextThrownAway stats.Counter
+		fillTime       stats.Timer // time to fill a next batch
+		uploadGap      stats.Timer // time from the end of a batch to the next upload, under a backlog
 	}
 }
 
@@ -93,6 +109,10 @@ func newAsyncWorker(ctx context.Context, destinationID string, brt *Handle) *asy
 	w.stats.uploadsAge = stats.Default.NewTaggedStat("async_worker_uploads", stats.CountType, lo.Assign(tags, stats.Tags{"cause": "age"}))
 	w.stats.batchJobs = stats.Default.NewTaggedStat("async_worker_batch_jobs", stats.HistogramType, tags)
 	w.stats.pollsPerImport = stats.Default.NewTaggedStat("async_worker_polls_per_import", stats.HistogramType, tags)
+	w.stats.nextTaken = stats.Default.NewTaggedStat("async_worker_next_batches", stats.CountType, lo.Assign(tags, stats.Tags{"outcome": "taken"}))
+	w.stats.nextThrownAway = stats.Default.NewTaggedStat("async_worker_next_batches", stats.CountType, lo.Assign(tags, stats.Tags{"outcome": "thrown_away"}))
+	w.stats.fillTime = stats.Default.NewTaggedStat("async_worker_fill_time", stats.TimerType, tags)
+	w.stats.uploadGap = stats.Default.NewTaggedStat("async_worker_upload_gap", stats.TimerType, tags)
 	return w
 }
 
@@ -138,7 +158,7 @@ func (w *asyncWorker) step() asyncStep {
 	}
 	step := stepIdle
 	if !w.batch.full { // a fetch without room would have no limits
-		step = w.fetch()
+		step, w.backlog = w.fetch(w.ctx, w.batch)
 	}
 	if w.batch.ready(dest.uploadInterval) {
 		return w.uploadBatch()
@@ -167,32 +187,35 @@ func (w *asyncWorker) nextDue() time.Time {
 	return time.Time{}
 }
 
-// Stop is a no-op: a worker that the pool stops while idle keeps its state. At shutdown, the jobs of its batch stay
-// executing, and the next start resets them and removes the upload files.
-func (w *asyncWorker) Stop() {}
+// Stop waits for the fill of the next batch to end. A worker that the pool stops while idle keeps its state. At
+// shutdown, the jobs of its batches stay executing, and the next start resets them and removes the local files of its
+// batches and imports.
+func (w *asyncWorker) Stop() {
+	if w.next != nil {
+		<-w.next.done
+	}
+}
 
 // loadImports loads all importing jobs of the destination and groups them by import, oldest import first. It returns
 // an error only if the worker is stopping.
 func (w *asyncWorker) loadImports() error {
 	brt := w.brt
 	defer brt.asyncDestinationTimer("async_find_import_time", w.destinationID).RecordDuration()()
-	res, err := brt.getImportingJobs(w.ctx, func(gqp *jobsdb.GetQueryParams) {
-		gqp.ParameterFilters = []jobsdb.ParameterFilterT{{Name: "destination_id", Value: w.destinationID}}
-	}, math.MaxInt)
+	jobs, err := brt.getImportingJobs(w.ctx, w.destinationID)
 	if err != nil {
 		if w.ctx.Err() != nil {
 			return err
 		}
 		panic(fmt.Errorf("finding the imports in progress of %s destination %s: %w", brt.destType, w.destinationID, err))
 	}
-	for _, imp := range asyncImportsOf(res.Jobs) {
+	for _, imp := range asyncImportsOf(jobs) {
 		w.addImport(imp)
 	}
 	w.importsLoaded = true
 	if len(w.imports) > 0 {
 		w.logger.Infon("Found imports in progress",
 			logger.NewIntField("imports", int64(len(w.imports))),
-			logger.NewIntField("jobs", int64(len(res.Jobs))),
+			logger.NewIntField("jobs", int64(len(jobs))),
 		)
 	}
 	return nil
@@ -209,7 +232,8 @@ func (w *asyncWorker) pollImport(imp *asyncImport) asyncStep {
 	if time.Now().Before(imp.nextPoll) {
 		return stepIdle
 	}
-	defer brt.limiter.asyncPoll.Begin(w.destinationID)()
+	release := sync.OnceFunc(brt.limiter.asyncPoll.Begin(w.destinationID))
+	defer release()
 	if w.ctx.Err() != nil {
 		return stepIdle
 	}
@@ -237,6 +261,7 @@ func (w *asyncWorker) pollImport(imp *asyncImport) asyncStep {
 		sourceID:         sourceID,
 		importParameters: imp.parameters,
 		importingList:    imp.jobs,
+		payloads:         imp.payloads,
 		pollResp:         pollResp,
 	})
 	if err != nil {
@@ -248,8 +273,10 @@ func (w *asyncWorker) pollImport(imp *asyncImport) asyncStep {
 	brt.asyncDestinationTimer("async_import_duration", w.destinationID).Since(imp.startedAt)
 	w.stats.pollsPerImport.Observe(float64(imp.polls))
 	imp.tracked()
+	imp.payloads.remove()
 	w.imports = slices.Delete(w.imports, 0, 1)
-	return w.recordOutcome(statusList)
+	release() // recordOutcome can wait for the fill of the next batch
+	return w.recordOutcome(statusList, true)
 }
 
 // poll returns the manager's response for an import, or an error if the import ID can't be looked up right now.
@@ -274,7 +301,8 @@ func (w *asyncWorker) poll(dest *asyncDestination, imp *asyncImport) (asynccommo
 // uploadBatch uploads the batch and writes the statuses of its jobs: importing, or final.
 func (w *asyncWorker) uploadBatch() asyncStep {
 	brt := w.brt
-	defer brt.limiter.asyncUpload.Begin(w.destinationID)()
+	release := sync.OnceFunc(brt.limiter.asyncUpload.Begin(w.destinationID))
+	defer release()
 	if w.ctx.Err() != nil {
 		return stepIdle
 	}
@@ -290,7 +318,11 @@ func (w *asyncWorker) uploadBatch() asyncStep {
 	}
 	w.stats.batchJobs.Observe(float64(len(batch.jobs)))
 	brt.asyncDestinationTimer("async_upload_wait_time", w.destinationID).Since(batch.createdAt)
+	if w.backlog && !w.batchDoneAt.IsZero() { // without a backlog, the gap is the wait for new jobs
+		w.stats.uploadGap.Since(w.batchDoneAt)
+	}
 
+	w.startFill(dest.uploadInterval)
 	out := w.upload(dest, batch)
 	statusUpdateStart := time.Now()
 	statusList := brt.setMultipleJobStatus(setMultipleJobStatusParams{
@@ -301,17 +333,18 @@ func (w *asyncWorker) uploadBatch() asyncStep {
 	statusList = append(statusList, w.failLeftOut(batch.jobs, statusList, true)...)
 	brt.asyncDestinationTimer("async_upload_status_update_time", w.destinationID).Since(statusUpdateStart)
 
+	jobs := importingJobs(batch.jobs, statusList)
+	if len(jobs) > 0 {
+		// the manager's own parameters: the statuses may only hold a reference to the import ID
+		imp := newAsyncImport(out.ImportingParameters, jobs)
+		imp.payloads, batch.payloads = batch.payloads, nil // kept until the import finishes
+		imp.nextPoll = time.Now().Add(brt.pollStatusLoopSleep.Load())
+		w.addImport(imp)
+	}
 	batch.removeFile()
 	w.batch = w.newBatch()
-	jobs := importingJobs(batch.jobs, statusList)
-	if len(jobs) == 0 {
-		return w.recordOutcome(statusList)
-	}
-	// the manager's own parameters: the statuses may only hold a reference to the import ID
-	imp := newAsyncImport(out.ImportingParameters, jobs)
-	imp.nextPoll = time.Now().Add(brt.pollStatusLoopSleep.Load())
-	w.addImport(imp)
-	return stepDone
+	release() // recordOutcome can wait for the fill of the next batch
+	return w.recordOutcome(statusList, len(jobs) == 0)
 }
 
 func (w *asyncWorker) upload(dest *asyncDestination, batch *asyncBatch) asynccommon.AsyncUploadOutput {
@@ -324,12 +357,11 @@ func (w *asyncWorker) upload(dest *asyncDestination, batch *asyncBatch) asynccom
 	defer brt.asyncDestinationTimer("async_manager_upload_time", w.destinationID).RecordDuration()()
 	defer brt.asyncCalls.start(w.destinationID, asyncCallUpload, time.Now())()
 	// an upload isn't safe to repeat, so it continues during shutdown until its statuses are written
-	out := dest.manager.Upload(context.WithoutCancel(w.ctx), &asynccommon.AsyncDestinationStruct{
+	out := dest.manager.Upload(context.WithoutCancel(w.ctx), &asynccommon.AsyncUploadInput{
 		ImportingJobIDs: jobIDs(batch.jobs),
 		Size:            batch.size,
 		CreatedAt:       batch.createdAt,
 		FileName:        batch.fileName,
-		Count:           len(batch.jobs),
 		Destination:     &dest.Destination,
 		PartFileNumber:  w.partFileNumber,
 		SourceJobRunID:  w.sourceJobRunID,
@@ -362,11 +394,22 @@ func (w *asyncWorker) failLeftOut(jobs []*jobsdb.JobT, statusList []*jobsdb.JobS
 	})
 }
 
-// recordOutcome counts an upload that left no job importing, or a finished import, in the circuit breaker: a failure
-// if all of its jobs failed and will be retried, a success otherwise. It returns the result of the step. After a
-// failure, the next fetch waits for a ping, so that the failed jobs aren't retried at once.
-func (w *asyncWorker) recordOutcome(statusList []*jobsdb.JobStatusT) asyncStep {
-	if lo.EveryBy(statusList, func(s *jobsdb.JobStatusT) bool { return s.JobState == jobsdb.Failed.State }) {
+// recordOutcome handles the statuses that an upload or a finished import wrote, and returns the result of the step. A
+// failed job throws the next batch away, so that the failed jobs are retried before the jobs that it took. Once the
+// batch is done, because its upload left no job importing or its import finished, the next batch becomes the batch,
+// and the outcome counts in the circuit breaker: a failure if all of its jobs failed and will be retried, a success
+// otherwise. After a failure, the next fetch waits for a ping, so that the failed jobs aren't retried at once.
+func (w *asyncWorker) recordOutcome(statusList []*jobsdb.JobStatusT, done bool) asyncStep {
+	failed := func(s *jobsdb.JobStatusT) bool { return s.JobState == jobsdb.Failed.State }
+	if lo.ContainsBy(statusList, failed) {
+		w.discardNext()
+	}
+	if !done {
+		return stepDone
+	}
+	w.batchDoneAt = time.Now()
+	w.takeNext()
+	if lo.EveryBy(statusList, failed) {
 		w.cb.Failure()
 		return stepDone
 	}
@@ -377,17 +420,17 @@ func (w *asyncWorker) recordOutcome(statusList []*jobsdb.JobStatusT) asyncStep {
 	return stepDone
 }
 
-// fetch fetches the jobs that the batch can still take, adds them to the batch in job ID order and marks them
-// executing.
-func (w *asyncWorker) fetch() asyncStep {
+// fetch fetches the jobs that a batch can still take, adds them to the batch in job ID order and marks them executing.
+// It returns the result of the step, and whether more jobs were waiting than the batch could take.
+func (w *asyncWorker) fetch(ctx context.Context, batch *asyncBatch) (step asyncStep, more bool) {
 	brt := w.brt
-	jobs := w.getJobs()
+	jobs, more := w.getJobs(ctx, batch)
 	if len(jobs) == 0 {
-		return stepIdle
+		return stepIdle, more
 	}
 	dest, ok := brt.asyncDestination(w.destinationID) // after the query, during which the config can change
 	if !ok {
-		return stepIdle
+		return stepIdle, more
 	}
 	jobs = brt.abortDrainedJobs(&dest.DestinationWithSources, jobs)
 	if brt.disableEgress {
@@ -400,27 +443,28 @@ func (w *asyncWorker) fetch() asyncStep {
 			},
 			JobsList: jobs,
 		})
-		return stepDone
+		return stepDone, more
 	}
 	if invalidManager, ok := dest.manager.(*asynccommon.InvalidManager); ok {
 		w.abortJobs(dest, jobs, invalidManager.Error)
 		w.cb.Failure()
-		return stepDone
+		return stepDone, more
 	}
-	w.addToBatch(dest, jobs)
-	if w.backlog || w.batch.full {
-		return stepMore
+	more = w.addToBatch(dest, batch, jobs) || more
+	if more {
+		return stepMore, more
 	}
-	return stepDone
+	return stepDone, more
 }
 
-// getJobs fetches the failed and unprocessed jobs that the batch can still take, in job ID order.
-func (w *asyncWorker) getJobs() []*jobsdb.JobT {
+// getJobs fetches the failed and unprocessed jobs that a batch can still take, in job ID order. It returns them, and
+// whether more jobs were waiting.
+func (w *asyncWorker) getJobs(ctx context.Context, batch *asyncBatch) (jobs []*jobsdb.JobT, more bool) {
 	brt := w.brt
 	defer brt.limiter.read.Begin("")()
 	jobsLimit := brt.jobQueryBatchSize.Load()
-	if w.batch.limits.jobs > 0 {
-		jobsLimit = min(jobsLimit, w.batch.limits.jobs-len(w.batch.jobs))
+	if batch.limits.jobs > 0 {
+		jobsLimit = min(jobsLimit, batch.limits.jobs-len(batch.jobs))
 	}
 	payloadLimit := brt.payloadLimit.Load()
 	adaptiveLimit := brt.adaptiveLimit(payloadLimit) // lower than payloadLimit under memory pressure
@@ -428,18 +472,18 @@ func (w *asyncWorker) getJobs() []*jobsdb.JobT {
 		CustomValFilters: []string{brt.destType},
 		ParameterFilters: []jobsdb.ParameterFilterT{{Name: "destination_id", Value: w.destinationID}},
 		JobsLimit:        jobsLimit,
-		PayloadSizeLimit: min(adaptiveLimit, int64(w.batch.limits.bytes-w.batch.size)),
+		PayloadSizeLimit: min(adaptiveLimit, int64(batch.limits.bytes-batch.size)),
 	}
 	queryStart := time.Now()
 	var res jobsdb.JobsResult
 	for query := true; query; { // keep trying while no jobs are returned because ds limits are being reached
 		var err error
-		res, err = misc.QueryWithRetriesAndNotify(w.ctx, brt.jobdDBQueryRequestTimeout.Load(), brt.jobdDBMaxRetries.Load(), func(ctx context.Context) (jobsdb.JobsResult, error) {
+		res, err = misc.QueryWithRetriesAndNotify(ctx, brt.jobdDBQueryRequestTimeout.Load(), brt.jobdDBMaxRetries.Load(), func(ctx context.Context) (jobsdb.JobsResult, error) {
 			return brt.jobsDB.GetJobs(ctx, []string{jobsdb.Failed.State, jobsdb.Unprocessed.State}, queryParams)
 		}, brt.sendQueryRetryStats)
 		if err != nil {
-			if w.ctx.Err() != nil {
-				return nil
+			if ctx.Err() != nil {
+				return nil, false
 			}
 			panic(fmt.Errorf("fetching jobs of %s destination %s: %w", brt.destType, w.destinationID, err))
 		}
@@ -448,17 +492,15 @@ func (w *asyncWorker) getJobs() []*jobsdb.JobT {
 	stats.Default.NewTaggedStat("batch_router.jobsdb_query_time", stats.TimerType, stats.Tags{"function": "getJobs", "destType": brt.destType, "partition": w.destinationID}).Since(queryStart)
 	// under memory pressure, the next fetch waits for a ping
 	memoryPressure := adaptiveLimit < payloadLimit
-	w.backlog = !memoryPressure && (res.LimitsReached || res.DSLimitsReached)
 	brt.pipelineDelayStats(w.destinationID, lo.FirstOrEmpty(res.Jobs), lo.LastOrEmpty(res.Jobs))
-	return res.Jobs
+	return res.Jobs, !memoryPressure && (res.LimitsReached || res.DSLimitsReached)
 }
 
-// addToBatch adds jobs to the batch until one doesn't fit, and marks the added jobs executing. The jobs after it keep
-// their status, and a later fetch reads them again.
-func (w *asyncWorker) addToBatch(dest *asyncDestination, jobs []*jobsdb.JobT) {
+// addToBatch adds jobs to a batch until one doesn't fit, and marks the added jobs executing. The jobs after it keep
+// their status, and a later fetch reads them again. It returns true if a job didn't fit.
+func (w *asyncWorker) addToBatch(dest *asyncDestination, batch *asyncBatch, jobs []*jobsdb.JobT) (leftBehind bool) {
 	brt := w.brt
 	prepareStart := time.Now()
-	defer w.batch.closeFile()
 	var added []*jobsdb.JobT
 	for _, job := range jobs {
 		line, err := dest.manager.Transform(job)
@@ -466,21 +508,29 @@ func (w *asyncWorker) addToBatch(dest *asyncDestination, jobs []*jobsdb.JobT) {
 			w.abortJobs(dest, []*jobsdb.JobT{job}, err)
 			continue
 		}
-		ok, err := w.batch.add(job, line+"\n")
+		ok, err := batch.add(job, line+"\n")
 		if err != nil {
 			panic(fmt.Errorf("adding a job to the batch of %s destination %s: %w", brt.destType, w.destinationID, err))
 		}
 		if !ok {
-			w.backlog = true
+			leftBehind = true
 			break
 		}
 		added = append(added, job)
 	}
-	brt.asyncDestinationTimer("async_prepare_time", w.destinationID).Since(prepareStart)
-	if len(added) == 0 {
-		return
+	if err := batch.closeFile(); err != nil {
+		panic(fmt.Errorf("writing the files of the batch of %s destination %s: %w", brt.destType, w.destinationID, err))
 	}
-	statusList := lo.Map(added, func(job *jobsdb.JobT, _ int) *jobsdb.JobStatusT { return executingStatus(job) })
+	brt.asyncDestinationTimer("async_prepare_time", w.destinationID).Since(prepareStart)
+	if len(added) > 0 {
+		w.writeStatuses(lo.Map(added, func(job *jobsdb.JobT, _ int) *jobsdb.JobStatusT { return executingStatus(job) }))
+	}
+	return leftBehind
+}
+
+// writeStatuses writes statuses straight to jobsdb, without reporting them or checking the retry limits
+func (w *asyncWorker) writeStatuses(statusList []*jobsdb.JobStatusT) {
+	brt := w.brt
 	err := misc.RetryWithNotify(context.Background(), brt.jobsDBCommandTimeout.Load(), brt.jobdDBMaxRetries.Load(), func(ctx context.Context) error {
 		return brt.jobsDB.UpdateJobStatus(ctx, statusList)
 	}, brt.sendRetryUpdateStats)
@@ -491,11 +541,15 @@ func (w *asyncWorker) addToBatch(dest *asyncDestination, jobs []*jobsdb.JobT) {
 
 // newBatch returns an empty batch. SFTP batches are limited only by bytes.
 func (w *asyncWorker) newBatch() *asyncBatch {
-	limits := asyncBatchLimits{jobs: w.brt.maxEventsInABatch, bytes: w.brt.maxPayloadSizeInBytes}
+	limits := asyncBatchLimits{jobs: w.brt.maxEventsInABatch.Load(), bytes: w.brt.maxPayloadSizeInBytes.Load()}
 	if asynccommon.IsSFTPDestination(w.brt.destType) {
 		limits.jobs = 0
 	}
-	return &asyncBatch{destinationID: w.destinationID, limits: limits}
+	batch := &asyncBatch{destinationID: w.destinationID, limits: limits}
+	if w.brt.asyncPayloadsOnDisk.Load() {
+		batch.payloads = newAsyncPayloads()
+	}
+	return batch
 }
 
 // abortJobs aborts jobs that the worker must not deliver

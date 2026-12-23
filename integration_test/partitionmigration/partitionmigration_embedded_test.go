@@ -3,6 +3,7 @@ package partitionmigration_test
 import (
 	"context"
 	"fmt"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/etcd"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/postgres"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/rudo"
+	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/sshserver"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/transformer"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/localip"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/rudoacker"
@@ -48,6 +50,12 @@ import (
 // 12. Waits for all requests to complete.
 // 13. Verifies that all requests were received successfully and in order.
 func TestPartitionMigrationEmbeddedMode(t *testing.T) {
+	// one SFTP server for all cases: the server installs a package from the internet each time it starts
+	pool, err := dockertest.NewPool("")
+	require.NoError(t, err)
+	sftpServer, err := sshserver.Setup(pool, t, sshserver.WithCredentials(sftpUser, sftpPassword))
+	require.NoError(t, err)
+
 	for _, tc := range []struct {
 		name                string
 		jobsDBFanoutEnabled bool // whether source nodes declare per-jobsdb fan-out on migration acknowledgement
@@ -57,18 +65,19 @@ func TestPartitionMigrationEmbeddedMode(t *testing.T) {
 		{name: "legacy_no_jobsdb_fanout", jobsDBFanoutEnabled: false, forkDestinations: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testPartitionMigrationEmbeddedMode(t, tc.jobsDBFanoutEnabled, tc.forkDestinations)
+			testPartitionMigrationEmbeddedMode(t, tc.jobsDBFanoutEnabled, tc.forkDestinations, sftpServer)
 		})
 	}
 }
 
-func testPartitionMigrationEmbeddedMode(t *testing.T, jobsDBFanoutEnabled, forkDestinations bool) {
+func testPartitionMigrationEmbeddedMode(t *testing.T, jobsDBFanoutEnabled, forkDestinations bool, sftpServer *sshserver.Resource) {
 	const (
 		namespace          = "namespace123"
 		workspaceID        = "workspace123"
 		sourceID           = "source123"
 		destinationID      = "destination123"
 		abortDestinationID = "destination-abort-123" // second destination, aborted at the router
+		sftpDestinationID  = "destination-sftp-123"  // async destination, whose workers prefetch
 		writeKey           = "writekey123"
 
 		numPartitions             = 4 // needs to be a power of 2 (e.g., 2, 4, 8, 16, ...)
@@ -118,6 +127,22 @@ func testPartitionMigrationEmbeddedMode(t *testing.T, jobsDBFanoutEnabled, forkD
 	wh := newTestWebhook(t)
 	t.Cleanup(wh.Close)
 
+	// the SFTP files are read back to verify event order based on userId
+	sftpClient := newSFTPClient(t, sftpServer)
+	sftpDir := path.Join("/tmp", t.Name()) // the destination writes to sftpDir/sftpDestinationID
+	sftpDestination := backendconfigtest.NewDestinationBuilder("SFTP").
+		WithID(sftpDestinationID).
+		WithDefinitionConfigOption("transformAtV1", "none"). // events are uploaded as they are sent
+		WithConfigOption("authMethod", "passwordAuth").
+		WithConfigOption("username", sftpUser).
+		WithConfigOption("password", sftpPassword).
+		WithConfigOption("host", "localhost").
+		WithConfigOption("port", strconv.Itoa(sftpServer.Port)).
+		WithConfigOption("fileFormat", "json").
+		WithConfigOption("filePath", sftpDir+"/{destinationID}/{jobRunID}{timestampInMS}.json").
+		Build()
+	sftpDestination.DestinationDefinition.DisplayName = "SFTP" // the processor tells the destination types of a source apart by display name
+
 	// start a test backendconfig with 1 source connected to the webhook. When forking, add a
 	// second destination on the same source that the router aborts (never delivered), so each
 	// forked proc job carries two consumers and migration must move all pending consumers.
@@ -130,7 +155,8 @@ func testPartitionMigrationEmbeddedMode(t *testing.T, jobsDBFanoutEnabled, forkD
 				WithID(destinationID).
 				WithConfigOption("webhookMethod", "POST").
 				WithConfigOption("webhookUrl", wh.URL).
-				Build())
+				Build()).
+		WithConnection(sftpDestination)
 	if forkDestinations {
 		sourceBuilder = sourceBuilder.WithConnection(
 			backendconfigtest.NewDestinationBuilder("WEBHOOK").
@@ -202,8 +228,8 @@ func testPartitionMigrationEmbeddedMode(t *testing.T, jobsDBFanoutEnabled, forkD
 		"Warehouse.mode":        "off",   // turn off warehouse for simiplicity
 		"enableStats":           "false", // disable stats for simplicity
 		"RUDDER_TMPDIR":         t.TempDir(),
-		"DEPLOYMENT_TYPE":       string(deployment.MultiTenantType), // we need etcd
-		"archival.Enabled":      "false",                            // disable archival for simplicity
+		"DEPLOYMENT_TYPE":       string(deployment.MultiTenantType),
+		"archival.Enabled":      "false", // disable archival for simplicity
 
 		// disable all live event debuggers for simplicity
 		"DestinationDebugger.disableEventDeliveryStatusUploads":     "true",
@@ -228,6 +254,11 @@ func testPartitionMigrationEmbeddedMode(t *testing.T, jobsDBFanoutEnabled, forkD
 		"JobsDB.addNewDSLoopSleepDuration":      "1s",
 		"JobsDB.dsLimit":                        "2",
 		"JobsDB.refreshDSListLoopSleepDuration": "5s",
+
+		// small SFTP files, so that its workers have a backlog and prefetch their next batches while partitions move
+		"BatchRouter.SFTP.asyncWorker.prefetch": "true",
+		"BatchRouter.maxPayloadSizeInBytes":     "4000",
+		"BatchRouter.asyncUploadTimeout":        "1s",
 	}
 	if forkDestinations {
 		// fork both destinations to the proc jobsdb (isolation already enabled above) so each
@@ -360,6 +391,34 @@ func testPartitionMigrationEmbeddedMode(t *testing.T, jobsDBFanoutEnabled, forkD
 
 	require.NoError(t, ctx.Err(), "context should not have been cancelled or timed out")
 	require.EqualValuesf(t, 0, wh.outOfOrderCount.Load(), "there should be no out of order events: %+v", wh.outOfOrderEvents)
+
+	// wait until all sent events are in the SFTP files, then verify that each user's events are there once, in upload order
+	var sftpFiles []sftpFile
+	var sftpEvents map[string][]int
+	require.Eventually(t, func() bool {
+		sftpFiles = readSFTPFiles(t, sftpClient, path.Join(sftpDir, sftpDestinationID))
+		sftpEvents = sftpEventIndexes(sftpFiles)
+		received := lo.SumBy(lo.Values(sftpEvents), func(indexes []int) int { return len(indexes) })
+		t.Logf("testscenario: total sent: %d, total in SFTP files: %d", gwClient.GetTotalSent(), received)
+		return int64(received) >= gwClient.GetTotalSent()
+	}, 2*time.Minute, 2*time.Second, "all sent events should be in the SFTP files")
+	require.Len(t, sftpEvents, numPartitions)
+	for user, indexes := range sftpEvents {
+		require.Equal(t, lo.Range(len(indexes)), indexes, "the events of %s are in the SFTP files once each, in order", user)
+	}
+	require.EqualValues(t, gwClient.GetTotalSent(), lo.SumBy(lo.Values(sftpEvents), func(indexes []int) int { return len(indexes) }))
+	fullUploads := sftpFullUploads(sftpFiles, time.Second) // BatchRouter.asyncUploadTimeout
+	t.Logf("testscenario: %d SFTP files, %d of them full", len(sftpFiles), fullUploads)
+	require.Greater(t, fullUploads, len(sftpFiles)/2, "most SFTP uploads should be full, so that the workers prefetch")
+	prefixes := map[string]map[string]bool{} // user -> prefixes of the files with their events
+	for _, f := range sftpFiles {
+		for _, e := range f.events {
+			prefixes[e.user] = lo.Assign(prefixes[e.user], map[string]bool{f.prefix: true})
+		}
+	}
+	movedUsers := lo.PickBy(prefixes, func(_ string, p map[string]bool) bool { return len(p) > 1 })
+	t.Logf("testscenario: users whose events both nodes uploaded: %v", lo.Keys(movedUsers))
+	require.Len(t, movedUsers, 2, "the users of the migrated partitions should have files from both nodes")
 	cancel() // cancel the main test context to stop all servers
 	require.NoError(t, g.Wait(), "all goroutines should complete without error")
 	require.Len(t, srcRouterAcks, 1)

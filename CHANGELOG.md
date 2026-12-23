@@ -1,5 +1,86 @@
 # Changelog
 
+## [1.97.1](https://github.com/rudderlabs/rudder-server/compare/v1.97.0...v1.97.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **batchrouter:** read salesforce bulk instance URL from account options ([#7754](https://github.com/rudderlabs/rudder-server/issues/7754)) ([a5e0d2a](https://github.com/rudderlabs/rudder-server/commit/a5e0d2a724ddbb95adbc4b19ad2ac770d2e847c3))
+* **gateway:** request bodies of unbounded nesting depth are accepted ([#7775](https://github.com/rudderlabs/rudder-server/issues/7775)) ([4d845b5](https://github.com/rudderlabs/rudder-server/commit/4d845b5d47b2ae2bb3c22fa70682645367205d18))
+* idle etcd watches fail with "required revision has been compacted" after a reconnect ([#7766](https://github.com/rudderlabs/rudder-server/issues/7766)) ([c6d8928](https://github.com/rudderlabs/rudder-server/commit/c6d8928ef96e9d16bfc7557abae0f9a9f2b80f53))
+* reporting misses the first backend config after shutdown starts ([#7765](https://github.com/rudderlabs/rudder-server/issues/7765)) ([ec0898e](https://github.com/rudderlabs/rudder-server/commit/ec0898e84bf3513749f171f15d36581ae2629d78))
+* validate warehouse local file paths ([#7760](https://github.com/rudderlabs/rudder-server/issues/7760)) ([be08a15](https://github.com/rudderlabs/rudder-server/commit/be08a1555337179fc2dc051ad3fc2ce03c0f9b3c))
+* **warehouse:** authenticate the staging file API ([#7772](https://github.com/rudderlabs/rudder-server/issues/7772)) ([d7c448b](https://github.com/rudderlabs/rudder-server/commit/d7c448b13b75a4b3c7ba4f0fecc1dddc112be4d9))
+* **warehouse:** clean up leftover slave temp files and release table locks on error ([#7769](https://github.com/rudderlabs/rudder-server/issues/7769)) ([e6bc10d](https://github.com/rudderlabs/rudder-server/commit/e6bc10d4680e0e44b3f1b35984e4b60e007bb12f))
+* **warehouse:** keep datalake load file names the same across retries ([#7774](https://github.com/rudderlabs/rudder-server/issues/7774)) ([ae121ce](https://github.com/rudderlabs/rudder-server/commit/ae121ce23b3e74a7dd42ec4045894ac823cc8a37))
+* **warehouse:** stop losing rows when a slave job or load file close fails ([#7771](https://github.com/rudderlabs/rudder-server/issues/7771)) ([147179e](https://github.com/rudderlabs/rudder-server/commit/147179eea9a0f4cd45c0f7ebde23d808ea361533))
+
+
+### Miscellaneous
+
+* bump bing-ads-go-sdk to v0.3.2 ([#7755](https://github.com/rudderlabs/rudder-server/issues/7755)) ([cf8de0f](https://github.com/rudderlabs/rudder-server/commit/cf8de0f6b1184c608e958058b8c0895c6826d462))
+* **deps:** bump github.com/aliyun/aliyun-odps-go-sdk from 0.4.26 to 1.0.0 ([#7723](https://github.com/rudderlabs/rudder-server/issues/7723)) ([edba1ad](https://github.com/rudderlabs/rudder-server/commit/edba1ad3059b6d518ad2f12f769b08fc1b01def5))
+* **deps:** bump the docker-deps group across 3 directories with 3 updates ([#7756](https://github.com/rudderlabs/rudder-server/issues/7756)) ([49ec832](https://github.com/rudderlabs/rudder-server/commit/49ec83293cd907931770574bfda290284d57670d))
+* **gateway:** webhook test expects rudderId from an untrimmed userId ([#7768](https://github.com/rudderlabs/rudder-server/issues/7768)) ([d6e09fa](https://github.com/rudderlabs/rudder-server/commit/d6e09fa90493ba86dbbd460632a65903512795ac))
+
+## [1.97.0](https://github.com/rudderlabs/rudder-server/compare/v1.96.0...v1.97.0) (2026-12-15)
+
+
+### Features
+
+* **batchrouter:** async workers are the only path for async destinations ([#7714](https://github.com/rudderlabs/rudder-server/issues/7714)) ([7aa2fcd](https://github.com/rudderlabs/rudder-server/commit/7aa2fcdbc6fc76721b24241a98568969b5436e54))
+* **batchrouter:** keep async job payloads on disk while imports run ([#7700](https://github.com/rudderlabs/rudder-server/issues/7700)) ([1ef0ffa](https://github.com/rudderlabs/rudder-server/commit/1ef0ffa21477e8ab32a0655ee0cd7d6c5b947101))
+* **batchrouter:** prefetch the next async batch while the current one is in flight ([#7732](https://github.com/rudderlabs/rudder-server/issues/7732)) ([e5da951](https://github.com/rudderlabs/rudder-server/commit/e5da9514ce2a21224069c2b033e56bc05e17a2fd))
+* kafka destinations negotiate TLS 1.3 and can require TLS 1.2 ([#7719](https://github.com/rudderlabs/rudder-server/issues/7719)) ([c7f8f13](https://github.com/rudderlabs/rudder-server/commit/c7f8f13d968cbb5ed6bc35797643bc2aab18ccbf))
+
+
+### Bug Fixes
+
+* **gateway:** add no CORS headers to the internal routes and reject browser requests to them ([#7711](https://github.com/rudderlabs/rudder-server/issues/7711)) ([662a72c](https://github.com/rudderlabs/rudder-server/commit/662a72ca2b536d52bcdca5cb88cd7881f1ccdc2a))
+* reuse IRSA credentials across AWS configs ([#7735](https://github.com/rudderlabs/rudder-server/issues/7735)) ([1bbd817](https://github.com/rudderlabs/rudder-server/commit/1bbd8174ada203963bab60063c86216ceee9d12f))
+* **warehouse:** resolve validation ssh tunnel key by workspace ([#7725](https://github.com/rudderlabs/rudder-server/issues/7725)) ([4152994](https://github.com/rudderlabs/rudder-server/commit/415299450a5fb49e51c581e3974e5cf1a6417d17))
+
+
+### Miscellaneous
+
+* **batchrouter:** name the async upload input and document its fields ([#7716](https://github.com/rudderlabs/rudder-server/issues/7716)) ([2df73e2](https://github.com/rudderlabs/rudder-server/commit/2df73e21230fafa466ec8bc7a4906e3c43852b92))
+* bump rudder-go-kit to v0.91.1, sqlconnect-go to v1.38.4, parquet-go to v0.0.5, and migrate sqltunnels and compose-test ([#7750](https://github.com/rudderlabs/rudder-server/issues/7750)) ([c68087a](https://github.com/rudderlabs/rudder-server/commit/c68087a4699869b7213ac509a31accc2e61d2030))
+* **ci:** remove pr-description-enforcer workflow ([#7734](https://github.com/rudderlabs/rudder-server/issues/7734)) ([e1a7f65](https://github.com/rudderlabs/rudder-server/commit/e1a7f65461a048541faa8b73f36135a0c3db50c4))
+* **deps:** bump amannn/action-semantic-pull-request from 6.1.3 to 6.1.4 ([#7697](https://github.com/rudderlabs/rudder-server/issues/7697)) ([dd1723b](https://github.com/rudderlabs/rudder-server/commit/dd1723b29eafa9d14ce92b58123b03fb21f93d7e))
+* **deps:** bump aws-actions/configure-aws-credentials from 6.3.0 to 6.3.1 ([#7696](https://github.com/rudderlabs/rudder-server/issues/7696)) ([55c0616](https://github.com/rudderlabs/rudder-server/commit/55c0616d89b743552ddbf78d22ebb4ccf8d0aa59))
+* **deps:** bump aws-actions/configure-aws-credentials from 6.3.1 to 6.3.2 ([#7721](https://github.com/rudderlabs/rudder-server/issues/7721)) ([812e762](https://github.com/rudderlabs/rudder-server/commit/812e7622c3343c00ac1c5cf3b3996b278dddb62f))
+* **deps:** bump cloud.google.com/go/bigquery from 1.86.3 to 1.86.4 in the frequent group across 1 directory ([#7676](https://github.com/rudderlabs/rudder-server/issues/7676)) ([fb51eef](https://github.com/rudderlabs/rudder-server/commit/fb51eefd0377bfa0b0303637f73157930e609bf3))
+* **deps:** bump github.com/olekukonko/tablewriter from 0.0.5 to 1.1.5 ([#7530](https://github.com/rudderlabs/rudder-server/issues/7530)) ([713a664](https://github.com/rudderlabs/rudder-server/commit/713a6641363e807b81bd213e55c359693384e215))
+* **deps:** bump github.com/trinodb/trino-go-client from 0.333.0 to 1.6.0 ([#7644](https://github.com/rudderlabs/rudder-server/issues/7644)) ([4244640](https://github.com/rudderlabs/rudder-server/commit/4244640ede4762bdf48ef55edfbda2e9d242caa0))
+* **deps:** bump rudderlabs/build-scan-push-action from 2.4.0 to 2.5.0 ([#7720](https://github.com/rudderlabs/rudder-server/issues/7720)) ([153f9f6](https://github.com/rudderlabs/rudder-server/commit/153f9f6d02483e9899914a5a56575326d1bfea1a))
+* **deps:** bump step-security/harden-runner from 2.23.0 to 2.24.0 ([#7730](https://github.com/rudderlabs/rudder-server/issues/7730)) ([b1608c4](https://github.com/rudderlabs/rudder-server/commit/b1608c4278e1f483c5ac2bd642a17b24b3ba13a8))
+* **deps:** bump the go-deps group across 1 directory with 16 updates ([#7731](https://github.com/rudderlabs/rudder-server/issues/7731)) ([ff08254](https://github.com/rudderlabs/rudder-server/commit/ff0825454dd20a22210f1b0b404f98f22698104e))
+* **deps:** bump the go-deps group across 1 directory with 23 updates ([#7718](https://github.com/rudderlabs/rudder-server/issues/7718)) ([a12bec1](https://github.com/rudderlabs/rudder-server/commit/a12bec1f30d50065105ac5456848e4f9801d0058))
+* **jobsdb:** turn off postgres jit for jobsdb queries ([#7733](https://github.com/rudderlabs/rudder-server/issues/7733)) ([7799550](https://github.com/rudderlabs/rudder-server/commit/77995502ed452843db50e3ceadeb62c741ad4d4b))
+* remove ALL-labelled series from jobsdb pending events count ([#7712](https://github.com/rudderlabs/rudder-server/issues/7712)) ([1899e09](https://github.com/rudderlabs/rudder-server/commit/1899e09335fce7dd3473c7f499acded914cbb479))
+* **warehouse:** bump sqlconnect-go to v1.38.3 ([#7701](https://github.com/rudderlabs/rudder-server/issues/7701)) ([8a4bb0c](https://github.com/rudderlabs/rudder-server/commit/8a4bb0c63b3bcbd618e4596567fed3ff0a1cc1a7))
+* **warehouse:** run the ClickHouse TLS and cluster tests on the go-kit resource ([#7486](https://github.com/rudderlabs/rudder-server/issues/7486)) ([be31912](https://github.com/rudderlabs/rudder-server/commit/be319129a22498c154e59d8f345aed5c870a5fbe))
+
+## [1.96.0](https://github.com/rudderlabs/rudder-server/compare/v1.95.0...v1.96.0) (2026-12-09)
+
+
+### Features
+
+* **processor:** send tracking plan validation to its own transformer url ([#7698](https://github.com/rudderlabs/rudder-server/issues/7698)) ([b94bd91](https://github.com/rudderlabs/rudder-server/commit/b94bd91bf26a3286dcf2fe75e935f5d7d0be62fa))
+
+
+### Bug Fixes
+
+* pickup lag counts replayed events ([#7703](https://github.com/rudderlabs/rudder-server/issues/7703)) ([82c1971](https://github.com/rudderlabs/rudder-server/commit/82c197125b985a0e5c6cd74df81b73de99aa2175))
+* **router:** concurrent map access in custom destination manager ([#7699](https://github.com/rudderlabs/rudder-server/issues/7699)) ([887a188](https://github.com/rudderlabs/rudder-server/commit/887a188b4c9500947fefa114d8faca6deab71c80))
+
+
+### Miscellaneous
+
+* move to Go 1.27.5 for the December Go security release ([#7708](https://github.com/rudderlabs/rudder-server/issues/7708)) ([f924c68](https://github.com/rudderlabs/rudder-server/commit/f924c6859291a2d5edf8b1e707bc7f7548bbd292))
+* **processor:** drop the tracking plan validation startup log ([#7710](https://github.com/rudderlabs/rudder-server/issues/7710)) ([c9abbb4](https://github.com/rudderlabs/rudder-server/commit/c9abbb46eb389001aa618d39f15d0839b1ab6c98))
+* **warehouse:** bump sqlconnect-go to v1.38.2 ([#7645](https://github.com/rudderlabs/rudder-server/issues/7645)) ([03d1714](https://github.com/rudderlabs/rudder-server/commit/03d1714391f548f1a3c51f2e10bcd6a2e9bb54fd))
+
 ## [1.95.0](https://github.com/rudderlabs/rudder-server/compare/v1.94.4...v1.95.0) (2026-12-07)
 
 

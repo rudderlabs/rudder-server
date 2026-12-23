@@ -265,15 +265,15 @@ func (kbu *KlaviyoBulkUploader) ExtractProfile(Data Data) Profile {
 	return profileObject
 }
 
-func (kbu *KlaviyoBulkUploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
-	destination := asyncDestStruct.Destination
+func (kbu *KlaviyoBulkUploader) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
+	destination := input.Destination
 	var failedJobs []int64
 	var failedReason string
 	var abortedJobs []int64
 	var abortReason string
 	var successJobs []int64
-	filePath := asyncDestStruct.FileName
-	importingJobIDs := asyncDestStruct.ImportingJobIDs
+	filePath := input.FileName
+	importingJobIDs := input.ImportingJobIDs
 	destType := destination.DestinationDefinition.Name
 	destinationID := destination.ID
 	listId, _ := destination.Config["listId"].(string)
@@ -284,7 +284,7 @@ func (kbu *KlaviyoBulkUploader) Upload(_ context.Context, asyncDestStruct *commo
 	}
 	file, err := os.Open(filePath)
 	if err != nil {
-		return kbu.generateKlaviyoErrorOutput("Error while opening file. ", err, asyncDestStruct.ImportingJobIDs, destinationID)
+		return kbu.generateKlaviyoErrorOutput("Error while opening file. ", err, input.ImportingJobIDs, destinationID)
 	}
 	defer file.Close()
 	var combinedProfiles []Profile
@@ -366,7 +366,7 @@ func (kbu *KlaviyoBulkUploader) Upload(_ context.Context, asyncDestStruct *commo
 	if err != nil {
 		return kbu.generateKlaviyoErrorOutput("Error while marshaling parameters.", err, importingJobIDs, destinationID)
 	}
-	eventsSuccessStat.Count(len(asyncDestStruct.ImportingJobIDs))
+	eventsSuccessStat.Count(len(input.ImportingJobIDs))
 
 	return common.AsyncUploadOutput{
 		ImportingParameters:    importParameters,

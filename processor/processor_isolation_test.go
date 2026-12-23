@@ -225,7 +225,6 @@ func ProcIsolationScenario(t testing.TB, spec *ProcIsolationScenarioSpec) (overa
 	mockCBE := m.newMockConfigBackend(t, configJsonPath)
 	config.Set("CONFIG_BACKEND_URL", mockCBE.URL)
 
-	config.Set("forceStaticModeProvider", true)
 	config.Set("DEPLOYMENT_TYPE", string(deployment.MultiTenantType))
 	config.Set("WORKSPACE_NAMESPACE", "proc_isolation_test")
 	config.Set("HOSTED_SERVICE_SECRET", "proc_isolation_secret")
@@ -363,7 +362,7 @@ func ProcIsolationScenario(t testing.TB, spec *ProcIsolationScenarioSpec) (overa
 
 	r := rmetrics.NewPendingEventsRegistry(rmetrics.WithPublished())
 	require.Eventually(t, func() bool {
-		return r.PendingEvents("rt", rmetrics.All, rmetrics.All, rmetrics.All).IntValue() == 0
+		return r.PendingEventsAll("rt", rmetrics.All).IntValue() == 0
 	}, 300*time.Second, 1*time.Second, "all rt jobs should be aborted")
 	t.Log("shutting down rudder-server")
 	cancel()

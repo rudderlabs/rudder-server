@@ -19,11 +19,11 @@ import (
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
 )
 
-func (b *EloquaBulkUploader) createAsyncUploadErrorOutput(errorString string, err error, destinationId string, asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
+func (b *EloquaBulkUploader) createAsyncUploadErrorOutput(errorString string, err error, destinationId string, input *common.AsyncUploadInput) common.AsyncUploadOutput {
 	return common.AsyncUploadOutput{
-		FailedJobIDs:  append(asyncDestStruct.FailedJobIDs, asyncDestStruct.ImportingJobIDs...),
+		FailedJobIDs:  input.ImportingJobIDs,
 		FailedReason:  fmt.Sprintf(errorString+"%v", err),
-		FailedCount:   len(asyncDestStruct.FailedJobIDs) + len(asyncDestStruct.ImportingJobIDs),
+		FailedCount:   len(input.ImportingJobIDs),
 		DestinationID: destinationId,
 	}
 }
@@ -32,20 +32,20 @@ func (*EloquaBulkUploader) Transform(job *jobsdb.JobT) (string, error) {
 	return common.GetMarshalledData(gjson.GetBytes(job.EventPayload, "body.JSON").String(), job.JobID)
 }
 
-func (b *EloquaBulkUploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
-	destination := asyncDestStruct.Destination
+func (b *EloquaBulkUploader) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
+	destination := input.Destination
 	uploadRetryableStat := b.statsFactory.NewTaggedStat("events_over_prescribed_limit", stats.CountType, map[string]string{
 		"module":   "batch_router",
 		"destType": b.destName,
 	})
-	file, err := os.Open(asyncDestStruct.FileName)
+	file, err := os.Open(input.FileName)
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("got error while opening the file. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("got error while opening the file. ", err, destination.ID, input)
 	}
 	defer file.Close()
 	eventDetails, err := getEventDetails(file)
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("got error while checking the event type. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("got error while checking the event type. ", err, destination.ID, input)
 	}
 
 	customObjectData := HttpRequestData{
@@ -57,22 +57,22 @@ func (b *EloquaBulkUploader) Upload(_ context.Context, asyncDestStruct *common.A
 	}
 	eloquaFields, err := b.service.FetchFields(&customObjectData)
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("got error while fetching fields. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("got error while fetching fields. ", err, destination.ID, input)
 	}
 
 	uniqueKeys := getUniqueKeys(eloquaFields)
 	uploadJobInfo := JobInfo{
 		fileSizeLimit: b.fileSizeLimit,
-		importingJobs: asyncDestStruct.ImportingJobIDs,
+		importingJobs: input.ImportingJobIDs,
 	}
 
 	importDefinitionBody, err := createBodyForImportDefinition(eventDetails, eloquaFields)
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("got error while creating body for import definition. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("got error while creating body for import definition. ", err, destination.ID, input)
 	}
 	marshalledData, err := jsonrs.Marshal(importDefinitionBody)
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("unable marshal importDefinitionBody. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("unable marshal importDefinitionBody. ", err, destination.ID, input)
 	}
 
 	importDefinitionData := HttpRequestData{
@@ -84,7 +84,7 @@ func (b *EloquaBulkUploader) Upload(_ context.Context, asyncDestStruct *common.A
 
 	importDefinition, err := b.service.CreateImportDefinition(&importDefinitionData, eventDetails.Type)
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("unable to create importdefinition. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("unable to create importdefinition. ", err, destination.ID, input)
 	}
 
 	uploadDataData := HttpRequestData{
@@ -95,7 +95,7 @@ func (b *EloquaBulkUploader) Upload(_ context.Context, asyncDestStruct *common.A
 	jobIdRowMap := make(map[int64]int64)
 	filePAth, fileSize, err := createCSVFile(eventDetails.Fields, file, &uploadJobInfo, jobIdRowMap)
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("unable to create csv file. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("unable to create csv file. ", err, destination.ID, input)
 	}
 	CSVFileSizeStat := b.statsFactory.NewTaggedStat("csv_file_size", stats.HistogramType,
 		map[string]string{
@@ -112,14 +112,14 @@ func (b *EloquaBulkUploader) Upload(_ context.Context, asyncDestStruct *common.A
 	err = b.service.UploadData(&uploadDataData, filePAth)
 	uploadTimeStat.Since(startTime)
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("unable to upload the data. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("unable to upload the data. ", err, destination.ID, input)
 	}
 	runSyncBody := map[string]any{
 		"syncedInstanceUri": importDefinition.URI,
 	}
 	marshalledData, err = jsonrs.Marshal(runSyncBody)
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("unable marshal importDefinitionBody. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("unable marshal importDefinitionBody. ", err, destination.ID, input)
 	}
 	runSyncData := HttpRequestData{
 		BaseEndpoint:  b.baseEndpoint,
@@ -128,7 +128,7 @@ func (b *EloquaBulkUploader) Upload(_ context.Context, asyncDestStruct *common.A
 	}
 	syncURI, err := b.service.RunSync(&runSyncData)
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("unable to run the sync after uploading the file. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("unable to run the sync after uploading the file. ", err, destination.ID, input)
 	}
 	jobImportingParameters := make(map[int64]stdjson.RawMessage, len(jobIdRowMap))
 	for row, jobID := range jobIdRowMap {
@@ -145,18 +145,18 @@ func (b *EloquaBulkUploader) Upload(_ context.Context, asyncDestStruct *common.A
 		UniqueKeys:  uniqueKeys,
 	})
 	if err != nil {
-		return b.createAsyncUploadErrorOutput("error while marshaling parameters. ", err, destination.ID, asyncDestStruct)
+		return b.createAsyncUploadErrorOutput("error while marshaling parameters. ", err, destination.ID, input)
 	}
 	uploadRetryableStat.Count(len(uploadJobInfo.failedJobs))
 	return common.AsyncUploadOutput{
 		ImportingJobIDs:        uploadJobInfo.succeededJobs,
-		FailedJobIDs:           append(asyncDestStruct.FailedJobIDs, uploadJobInfo.failedJobs...),
+		FailedJobIDs:           uploadJobInfo.failedJobs,
 		FailedReason:           "failed as the fileSizeLimit has over",
 		ImportingParameters:    importParameters,
 		JobImportingParameters: jobImportingParameters,
 		ImportingCount:         len(uploadJobInfo.succeededJobs),
-		FailedCount:            len(asyncDestStruct.FailedJobIDs) + len(uploadJobInfo.failedJobs),
-		DestinationID:          asyncDestStruct.Destination.ID,
+		FailedCount:            len(uploadJobInfo.failedJobs),
+		DestinationID:          input.Destination.ID,
 	}
 }
 

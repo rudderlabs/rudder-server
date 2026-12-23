@@ -4,7 +4,6 @@ import (
 	"context"
 	stdjson "encoding/json"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
@@ -15,7 +14,7 @@ import (
 )
 
 type AsyncUploadAndTransformManager interface {
-	Upload(ctx context.Context, asyncDestStruct *AsyncDestinationStruct) AsyncUploadOutput
+	Upload(ctx context.Context, input *AsyncUploadInput) AsyncUploadOutput
 	Transform(job *jobsdb.JobT) (string, error)
 }
 
@@ -29,8 +28,8 @@ type SimpleAsyncDestinationManager struct {
 	UploaderAndTransformer AsyncUploadAndTransformManager
 }
 
-func (m SimpleAsyncDestinationManager) Upload(ctx context.Context, asyncDestStruct *AsyncDestinationStruct) AsyncUploadOutput {
-	return m.UploaderAndTransformer.Upload(ctx, asyncDestStruct)
+func (m SimpleAsyncDestinationManager) Upload(ctx context.Context, input *AsyncUploadInput) AsyncUploadOutput {
+	return m.UploaderAndTransformer.Upload(ctx, input)
 }
 
 func (m SimpleAsyncDestinationManager) Poll(_ context.Context, _ AsyncPoll) PollStatusResponse {
@@ -101,29 +100,26 @@ type ImportParameters struct {
 	ImportCount int `json:"importCount"`
 }
 
-type AsyncDestinationStruct struct {
-	ImportingJobIDs      []int64
-	FailedJobIDs         []int64
-	Exists               bool
-	Size                 int
-	CreatedAt            time.Time
-	FileName             string
-	Count                int
-	CanUpload            bool
-	UploadInProgress     bool
-	UploadMutex          sync.RWMutex
-	DestinationUploadURL string
-	Destination          *backendconfig.DestinationT
-	Manager              AsyncDestinationManager
-	PartFileNumber       int
-	SourceJobRunID       string
-
-	// Maps jobID to various metadata
-
-	AttemptNums       map[int64]int
-	FirstAttemptedAts map[int64]time.Time
-	PartitionIDs      map[int64]string
-	JobParameters     map[int64]stdjson.RawMessage
+// AsyncUploadInput is the input of one upload: one batch file of one destination. The batch router's async worker builds
+// it and passes it to AsyncDestinationManager.Upload.
+type AsyncUploadInput struct {
+	// ImportingJobIDs are the IDs of the jobs in the file, in the order of its lines.
+	ImportingJobIDs []int64
+	// Size is the size of the file in bytes.
+	Size int
+	// CreatedAt is when the batch took its first job.
+	CreatedAt time.Time
+	// FileName is the path of the local file. It holds one line per job: the line that the manager's Transform returned
+	// for the job, followed by a newline.
+	FileName string
+	// Destination is the destination's config at the time of the upload.
+	Destination *backendconfig.DestinationT
+	// PartFileNumber counts the worker's consecutive uploads for SourceJobRunID, starting at 1. The worker keeps the count
+	// in memory and starts again at 1 when SourceJobRunID changes. The SFTP manager uses it to name the remote files of a
+	// source job run.
+	PartFileNumber int
+	// SourceJobRunID is the source_job_run_id parameter of the batch's first job, empty when it has none.
+	SourceJobRunID string
 }
 
 type GetUploadStatsInput struct {

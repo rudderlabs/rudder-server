@@ -146,21 +146,15 @@ func TestImportIDRefs(t *testing.T) {
 		missingRef := ksuid.New().String()
 		storeImportingJobs(t, brt, destinationID, `{"importIdRef":"`+missingRef+`","importCount":2}`)
 		// Polling would keep the jobs importing, so failed jobs show that the destination was not polled.
-		startPolling(t, brt, destinationID, common.PollStatusResponse{InProgress: true})
+		pollImport(t, brt, destinationID, 1, common.PollStatusResponse{InProgress: true})
 
-		require.Eventually(t, func() bool {
-			failed, err := brt.jobsDB.GetFailed(ctx, jobsdb.GetQueryParams{CustomValFilters: []string{importIDLookupDestType}, JobsLimit: 10})
-			if err != nil || len(failed.Jobs) != 2 {
-				return false
-			}
-			for _, job := range failed.Jobs {
-				if job.LastJobStatus.ErrorCode != "500" ||
-					gjson.GetBytes(job.LastJobStatus.ErrorResponse, "error").String() != "import ID not found: "+missingRef {
-					return false
-				}
-			}
-			return true
-		}, 10*time.Second, 10*time.Millisecond)
+		failed, err := brt.jobsDB.GetFailed(ctx, jobsdb.GetQueryParams{CustomValFilters: []string{importIDLookupDestType}, JobsLimit: 10})
+		require.NoError(t, err)
+		require.Len(t, failed.Jobs, 2)
+		for _, job := range failed.Jobs {
+			require.Equal(t, "500", job.LastJobStatus.ErrorCode)
+			require.Equal(t, "import ID not found: "+missingRef, gjson.GetBytes(job.LastJobStatus.ErrorResponse, "error").String())
+		}
 	})
 
 	t.Run("a lookup error keeps the import importing without polling the destination", func(t *testing.T) {
@@ -171,12 +165,9 @@ func TestImportIDRefs(t *testing.T) {
 			return err
 		}))
 		// Polling would complete the import, so jobs that stay importing show that the destination was not polled.
-		statsStore := startPolling(t, brt, destinationID, common.PollStatusResponse{StatusCode: 200, Complete: true})
+		statsStore := pollImport(t, brt, destinationID, 3, common.PollStatusResponse{StatusCode: 200, Complete: true})
 
-		require.Eventually(t, func() bool {
-			lookupErrors := statsStore.Get("async_import_id_lookup_errors", brt.asyncDestinationTags(destinationID))
-			return lookupErrors != nil && lookupErrors.LastValue() >= 3
-		}, 10*time.Second, 10*time.Millisecond)
+		require.EqualValues(t, 3, statsStore.Get("async_import_id_lookup_errors", brt.asyncDestinationTags(destinationID)).LastValue())
 		importing, err := brt.jobsDB.GetImporting(ctx, jobsdb.GetQueryParams{CustomValFilters: []string{importIDLookupDestType}, JobsLimit: 10}, nil)
 		require.NoError(t, err)
 		require.Len(t, importing.Jobs, 2)
@@ -205,30 +196,24 @@ func storeImportingJobs(t *testing.T, brt *Handle, destinationID, statusParamete
 	require.NoError(t, brt.jobsDB.UpdateJobStatus(context.Background(), statuses))
 }
 
-// startPolling runs the poll loop of brt until the test ends, with a destination manager whose Poll returns
-// pollOutput, and returns the store of the stats it records.
-func startPolling(t *testing.T, brt *Handle, destinationID string, pollOutput common.PollStatusResponse) *memstats.Store {
+// pollImport finds the import in progress of the destination, as its async worker does at start, and polls it up to
+// times times with a destination manager whose Poll returns pollOutput. It returns the store of the stats it records.
+func pollImport(t *testing.T, brt *Handle, destinationID string, times int, pollOutput common.PollStatusResponse) *memstats.Store {
 	t.Helper()
 	statsStore := useMemStats(t)
 	debugger := mockdestinationdebugger.NewMockDestinationDebugger(gomock.NewController(t))
 	debugger.EXPECT().RecordEventDeliveryStatus(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
 	brt.debugger = debugger
-	brt.pollStatusLoopSleep = config.SingleValueLoader(10 * time.Millisecond)
 	brt.asyncGetImportingIterations = statsStore.NewStat("async_get_importing_iterations", stats.HistogramType)
-	brt.asyncDestinationStruct[destinationID] = &common.AsyncDestinationStruct{
-		Manager: &mockAsyncDestinationManager{pollOutput: pollOutput},
+	w := newTestAsyncWorker(t, brt, destinationID, &mockAsyncDestinationManager{pollOutput: pollOutput})
+	require.NoError(t, w.loadImports())
+	for range times {
+		if len(w.imports) == 0 {
+			break
+		}
+		w.imports[0].nextPoll = time.Time{}
+		w.pollImport(w.imports[0])
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		brt.pollAsyncStatus(ctx)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
 	return statsStore
 }
 

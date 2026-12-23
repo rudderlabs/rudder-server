@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,7 +43,7 @@ func New(conf *config.Config, log logger.Logger, stat stats.Stats, opts ...Opt) 
 	handle.log = log
 	handle.stat = stat
 	handle.client = transformerclient.NewClient("TrackingPlanValidation", transformerutils.TransformerClientConfig(conf, "TrackingPlanValidation"))
-	handle.config.destTransformationURL = handle.conf.GetStringVar("http://localhost:9090", "DEST_TRANSFORM_URL")
+	handle.config.trackingPlanValidationBaseURL = trackingPlanValidationBaseURL(conf)
 	handle.config.maxRetry = conf.GetReloadableIntVar(30, 1, "Processor.TrackingPlanValidation.maxRetry", "Processor.maxRetry")
 	handle.config.timeoutDuration = conf.GetDurationVar(600, time.Second, "HttpClient.procTransformer.timeout")
 	handle.config.failOnError = conf.GetReloadableBoolVar(false, "Processor.TrackingPlanValidation.failOnError", "Processor.Transformer.failOnError")
@@ -56,14 +57,25 @@ func New(conf *config.Config, log logger.Logger, stat stats.Stats, opts ...Opt) 
 	return handle
 }
 
+// trackingPlanValidationBaseURL returns the transformer base URL that serves tracking plan validation.
+// TRACKING_PLAN_VALIDATOR_URL points validation at dedicated pods, so that it no longer shares
+// pods with destination transformations. When it is unset or empty, validation keeps using DEST_TRANSFORM_URL.
+func trackingPlanValidationBaseURL(conf *config.Config) string {
+	baseURL := conf.GetStringVar("", "TRACKING_PLAN_VALIDATOR_URL")
+	if baseURL == "" {
+		baseURL = conf.GetStringVar("http://localhost:9090", "DEST_TRANSFORM_URL")
+	}
+	return strings.TrimSuffix(baseURL, "/")
+}
+
 type Client struct {
 	config struct {
-		destTransformationURL   string
-		maxRetry                config.ValueLoader[int]
-		failOnError             config.ValueLoader[bool]
-		maxRetryBackoffInterval config.ValueLoader[time.Duration]
-		timeoutDuration         time.Duration
-		batchSize               config.ValueLoader[int]
+		trackingPlanValidationBaseURL string
+		maxRetry                      config.ValueLoader[int]
+		failOnError                   config.ValueLoader[bool]
+		maxRetryBackoffInterval       config.ValueLoader[time.Duration]
+		timeoutDuration               time.Duration
+		batchSize                     config.ValueLoader[int]
 	}
 	conf   *config.Config
 	log    logger.Logger
@@ -325,5 +337,5 @@ func (t *Client) doPost(ctx context.Context, rawJSON []byte, url string, labels 
 }
 
 func (t *Client) trackingPlanValidationURL() string {
-	return t.config.destTransformationURL + "/v0/validate"
+	return t.config.trackingPlanValidationBaseURL + "/v0/validate"
 }

@@ -630,6 +630,96 @@ func TestTrackingPlanValidator(t *testing.T) {
 	}
 }
 
+// recordingTransformer records the path of every request it serves.
+type recordingTransformer struct {
+	endpointTransformer
+	paths []string
+}
+
+func (rt *recordingTransformer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rt.paths = append(rt.paths, r.URL.Path)
+	rt.endpointTransformer.ServeHTTP(w, r)
+}
+
+func TestTrackingPlanValidationURL(t *testing.T) {
+	const validatePath = "/v0/validate"
+	events := []types.TransformerEvent{{
+		Metadata: types.Metadata{MessageID: "messageID-0"},
+		Message:  map[string]any{"src-key-1": "messageID-0"},
+	}}
+
+	testCases := []struct {
+		name string
+		// setup configures the transformer URLs, given the base URLs of the two servers
+		setup               func(conf *config.Config, destinationURL, validatorURL string)
+		expectedDestination []string
+		expectedValidator   []string
+	}{
+		{
+			name: "validator URL not set, uses the destination transformer",
+			setup: func(conf *config.Config, destinationURL, _ string) {
+				conf.Set("DEST_TRANSFORM_URL", destinationURL)
+			},
+			expectedDestination: []string{validatePath},
+		},
+		{
+			name: "validator URL set, uses the validator",
+			setup: func(conf *config.Config, destinationURL, validatorURL string) {
+				conf.Set("DEST_TRANSFORM_URL", destinationURL)
+				conf.Set("TRACKING_PLAN_VALIDATOR_URL", validatorURL)
+			},
+			expectedValidator: []string{validatePath},
+		},
+		{
+			name: "validator URL empty, falls back to the destination transformer",
+			setup: func(conf *config.Config, destinationURL, _ string) {
+				conf.Set("DEST_TRANSFORM_URL", destinationURL)
+				conf.Set("TRACKING_PLAN_VALIDATOR_URL", "")
+			},
+			expectedDestination: []string{validatePath},
+		},
+		{
+			name: "validator URL with a trailing slash",
+			setup: func(conf *config.Config, destinationURL, validatorURL string) {
+				conf.Set("DEST_TRANSFORM_URL", destinationURL)
+				conf.Set("TRACKING_PLAN_VALIDATOR_URL", validatorURL+"/")
+			},
+			expectedValidator: []string{validatePath},
+		},
+		{
+			name: "destination transformer URL with a trailing slash",
+			setup: func(conf *config.Config, destinationURL, _ string) {
+				conf.Set("DEST_TRANSFORM_URL", destinationURL+"/")
+			},
+			expectedDestination: []string{validatePath},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			destination := &recordingTransformer{t: t, supportedPaths: []string{validatePath}}
+			destinationSrv := httptest.NewServer(destination)
+			defer destinationSrv.Close()
+
+			validator := &recordingTransformer{t: t, supportedPaths: []string{validatePath}}
+			validatorSrv := httptest.NewServer(validator)
+			defer validatorSrv.Close()
+
+			conf := config.New()
+			conf.Set("Processor.maxRetry", 1)
+			tc.setup(conf, destinationSrv.URL, validatorSrv.URL)
+
+			tr := trackingplan_validation.New(conf, logger.NOP, stats.NOP, trackingplan_validation.WithClient(http.DefaultClient))
+			rsp := tr.Validate(context.Background(), events)
+
+			require.Len(t, rsp.Events, 1)
+			require.Empty(t, rsp.FailedEvents)
+			require.Equal(t, tc.expectedDestination, destination.paths)
+			require.Equal(t, tc.expectedValidator, validator.paths)
+		})
+	}
+}
+
 func TestLongRunningTransformation(t *testing.T) {
 	fileName := t.TempDir() + "out.log"
 	f, err := os.Create(fileName)

@@ -25,13 +25,13 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/rudderlabs/compose-test/compose"
-	"github.com/rudderlabs/compose-test/testcompose"
 	"github.com/rudderlabs/rudder-go-kit/bytesize"
 	"github.com/rudderlabs/rudder-go-kit/config"
 	kithttputil "github.com/rudderlabs/rudder-go-kit/httputil"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	kithelper "github.com/rudderlabs/rudder-go-kit/testhelper"
+	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/compose"
+	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/compose/testcompose"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/postgres"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/httptest"
 
@@ -1017,13 +1017,11 @@ func runRudderServer(
 	config.Set("DB.user", postgresContainer.User)
 	config.Set("DB.name", postgresContainer.Database)
 	config.Set("DB.password", postgresContainer.Password)
-	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.asyncWorker.enabled", os.Getenv("TEST_ASYNC_WORKER") == "true")
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.pingFrequency", "1s")                    // default 30s
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.uploadFreq", "1s")                       // default 30s
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.minIdleSleep", "1s")                     // default 2s
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.maxEventsInABatch", 10000)               // default 10000
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.maxPayloadSizeInBytes", 512*bytesize.KB) // default 10kb
-	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.asyncUploadWorkerTimeout", "1s")         // default 10s
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.asyncUploadTimeout", "1s")               // default 30m
 	config.Set("BatchRouter.BQSTREAM_ALL_EVENTS.pollStatusLoopSleep", "1s")              // default 10s
 	config.Set("Processor.enableWarehouseTransformations", true)

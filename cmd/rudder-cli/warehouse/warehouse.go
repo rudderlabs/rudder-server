@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/fatih/color"
 	"github.com/olekukonko/tablewriter"
+	"github.com/olekukonko/tablewriter/renderer"
+	"github.com/olekukonko/tablewriter/tw"
 	"github.com/urfave/cli/v2"
 
 	"github.com/rudderlabs/rudder-server/cmd/rudder-cli/client"
@@ -56,20 +59,25 @@ func Query(c *cli.Context) (err error) {
 		return err
 	}
 
-	table := tablewriter.NewWriter(os.Stdout)
-	table.SetHeader(reply.Columns)
-	table.SetAutoFormatHeaders(false)
-	var headerColors []tablewriter.Colors
-	for i := 0; i < len(reply.Columns); i++ {
-		headerColors = append(headerColors, tablewriter.Colors{tablewriter.Bold, tablewriter.BgCyanColor})
-	}
-	table.SetHeaderColor(headerColors...)
+	// Only the header is coloured (bold on cyan); rows, borders and separators are reset to the terminal default.
+	plain := renderer.Tint{FG: renderer.Colors{color.Reset}}
+	table := tablewriter.NewTable(os.Stdout,
+		tablewriter.WithRenderer(renderer.NewColorized(renderer.ColorizedConfig{
+			Header:    renderer.Tint{FG: renderer.Colors{color.Bold}, BG: renderer.Colors{color.BgCyan}},
+			Column:    plain,
+			Border:    plain,
+			Separator: plain,
+		})),
+		tablewriter.WithHeaderAutoFormat(tw.Off),
+	)
+	table.Header(reply.Columns)
 
 	for _, v := range reply.Values {
-		table.Append(v)
+		if err = table.Append(v); err != nil {
+			return err
+		}
 	}
-	table.Render()
-	return err
+	return table.Render()
 }
 
 func ConfigurationTest(c *cli.Context) (err error) {

@@ -154,18 +154,18 @@ This function create at most 3 zip files from the text file created by the batch
 It takes the text file path as input and returns the zip file path
 The maximum size of the zip file is 100MB, if the size of the zip file exceeds 100MB then the job is marked as failed
 */
-func (b *BingAdsBulkUploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
-	destination := asyncDestStruct.Destination
+func (b *BingAdsBulkUploader) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
+	destination := input.Destination
 	var failedJobs []int64
 	var successJobs []int64
 	var importIds []string
 	var errors []string
-	actionFiles, err := b.createZipFile(asyncDestStruct.FileName)
+	actionFiles, err := b.createZipFile(input.FileName)
 	if err != nil {
 		return common.AsyncUploadOutput{
-			FailedJobIDs:  append(asyncDestStruct.FailedJobIDs, asyncDestStruct.ImportingJobIDs...),
+			FailedJobIDs:  input.ImportingJobIDs,
 			FailedReason:  fmt.Sprintf("got error while transforming the file. %v", err.Error()),
-			FailedCount:   len(asyncDestStruct.FailedJobIDs) + len(asyncDestStruct.ImportingJobIDs),
+			FailedCount:   len(input.ImportingJobIDs),
 			DestinationID: destination.ID,
 		}
 	}
@@ -239,11 +239,11 @@ func (b *BingAdsBulkUploader) Upload(_ context.Context, asyncDestStruct *common.
 
 	return common.AsyncUploadOutput{
 		ImportingJobIDs:     successJobs,
-		FailedJobIDs:        append(asyncDestStruct.FailedJobIDs, failedJobs...),
+		FailedJobIDs:        failedJobs,
 		FailedReason:        string(allErrors),
 		ImportingParameters: importParameters,
 		ImportingCount:      len(successJobs),
-		FailedCount:         len(asyncDestStruct.FailedJobIDs) + len(failedJobs),
+		FailedCount:         len(failedJobs),
 		DestinationID:       destination.ID,
 	}
 }

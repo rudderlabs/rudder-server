@@ -138,7 +138,6 @@ func BatchrouterDisabledDestinationScenario(t testing.TB, spec *BrtDisabledDesti
 	require.NoError(t, err)
 	config.Set("Gateway.webPort", gatewayPort)
 	config.Set("Profiler.Enabled", false)
-	config.Set("forceStaticModeProvider", true)
 	config.Set("DEPLOYMENT_TYPE", string(deployment.MultiTenantType))
 	config.Set("WORKSPACE_NAMESPACE", "brt_isolation_test")
 	config.Set("HOSTED_SERVICE_SECRET", "brt_isolation_secret")

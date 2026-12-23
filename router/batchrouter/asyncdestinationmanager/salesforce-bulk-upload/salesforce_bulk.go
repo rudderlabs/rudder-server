@@ -168,27 +168,27 @@ func (s *Uploader) readJobsFromFile(filePath string) ([]SalesforceAsyncJob, erro
 	return jobs, nil
 }
 
-func (s *Uploader) failedJobs(asyncDestStruct *common.AsyncDestinationStruct, failedReason string) common.AsyncUploadOutput {
+func (s *Uploader) failedJobs(input *common.AsyncUploadInput, failedReason string) common.AsyncUploadOutput {
 	return common.AsyncUploadOutput{
-		FailedJobIDs:  asyncDestStruct.ImportingJobIDs,
-		FailedCount:   len(asyncDestStruct.ImportingJobIDs),
+		FailedJobIDs:  input.ImportingJobIDs,
+		FailedCount:   len(input.ImportingJobIDs),
 		FailedReason:  failedReason,
-		DestinationID: asyncDestStruct.Destination.ID,
+		DestinationID: input.Destination.ID,
 	}
 }
 
-func (s *Uploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestinationStruct) common.AsyncUploadOutput {
-	destinationID := asyncDestStruct.Destination.ID
-	filePath := asyncDestStruct.FileName
+func (s *Uploader) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
+	destinationID := input.Destination.ID
+	filePath := input.FileName
 
 	jobs, err := s.readJobsFromFile(filePath)
 	if err != nil {
-		return s.failedJobs(asyncDestStruct, fmt.Sprintf("reading jobs from file: %v", err))
+		return s.failedJobs(input, fmt.Sprintf("reading jobs from file: %v", err))
 	}
 
 	objectInfo, err := extractObjectInfo(jobs)
 	if err != nil {
-		return s.failedJobs(asyncDestStruct, fmt.Sprintf("extracting object info: %v", err))
+		return s.failedJobs(input, fmt.Sprintf("extracting object info: %v", err))
 	}
 
 	// Every job reaching Upload was already validated at the Transform boundary
@@ -210,7 +210,7 @@ func (s *Uploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestin
 	}()
 	if err != nil {
 		s.logger.Errorn("Error creating CSV", obskit.Error(err))
-		return s.failedJobs(asyncDestStruct, fmt.Sprintf("creating CSV: %v", err))
+		return s.failedJobs(input, fmt.Sprintf("creating CSV: %v", err))
 	}
 
 	// Track the size of the CSV we send to Salesforce and how many events it packs.
@@ -228,7 +228,7 @@ func (s *Uploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestin
 	)
 	if apiError != nil {
 		s.logger.Errorn("Error creating Salesforce job for operation upsert.", logger.NewStringField("apiErrorMessage", apiError.Message), logger.NewStringField("category", apiError.Category), logger.NewIntField("statusCode", int64(apiError.StatusCode)))
-		return s.failedJobs(asyncDestStruct, fmt.Sprintf("creating Salesforce job: %v", apiError.Message))
+		return s.failedJobs(input, fmt.Sprintf("creating Salesforce job: %v", apiError.Message))
 	}
 
 	uploadStartTime := time.Now()
@@ -239,7 +239,7 @@ func (s *Uploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestin
 		if err := s.apiService.DeleteJob(sfJobID); err != nil {
 			s.logger.Errorn("Error deleting Salesforce job.", logger.NewStringField("apiErrorMessage", err.Message))
 		}
-		return s.failedJobs(asyncDestStruct, fmt.Sprintf("uploading data: %v", apiError.Message))
+		return s.failedJobs(input, fmt.Sprintf("uploading data: %v", apiError.Message))
 	}
 
 	apiError = s.apiService.CloseJob(sfJobID)
@@ -248,7 +248,7 @@ func (s *Uploader) Upload(_ context.Context, asyncDestStruct *common.AsyncDestin
 		if err := s.apiService.DeleteJob(sfJobID); err != nil {
 			s.logger.Errorn("Error deleting Salesforce job.", logger.NewStringField("apiErrorMessage", err.Message))
 		}
-		return s.failedJobs(asyncDestStruct, fmt.Sprintf("closing job: %v", apiError.Message))
+		return s.failedJobs(input, fmt.Sprintf("closing job: %v", apiError.Message))
 	}
 
 	s.logger.Infon("Successfully created and closed Salesforce Bulk job", logger.NewStringField("jobID", sfJobID))

@@ -1,6 +1,7 @@
 package slave
 
 import (
+	"cmp"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -318,8 +319,15 @@ func (jr *jobRun) path(stagingFileInfo stagingFileInfo) (string, error) {
 		return "", fmt.Errorf("creating tmp dir: %w", err)
 	}
 
-	dirName := "/" + misc.RudderWarehouseJsonUploadsTmp + "/" + "_" + strconv.Itoa(jr.workerIdx) + "/"
-	filePath := tmpDirPath + dirName + fmt.Sprintf(`%s_%s/`, jr.job.DestinationType, jr.job.DestinationID) + stagingFileInfo.Location
+	workerDir := filepath.Join(tmpDirPath, misc.RudderWarehouseJsonUploadsTmp, "_"+strconv.Itoa(jr.workerIdx))
+	jobDir, err := warehouseutils.SafeJoin(workerDir, fmt.Sprintf(`%s_%s`, jr.job.DestinationType, jr.job.DestinationID))
+	if err != nil {
+		return "", fmt.Errorf("staging file job directory: %w", err)
+	}
+	filePath, err := warehouseutils.SafeJoin(jobDir, stagingFileInfo.Location)
+	if err != nil {
+		return "", fmt.Errorf("staging file location: %w", err)
+	}
 	if err = os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
 		return "", fmt.Errorf("creating staging file directory: %w", err)
 	}
@@ -332,7 +340,8 @@ func (jr *jobRun) path(stagingFileInfo stagingFileInfo) (string, error) {
 
 // loadFilePath generates a unique path for a load file based on the staging file path.
 // Every call to this function will generate a new path even if the same staging file is used.
-// If Warehouse.useDeterministicLoadFileName is true, the load file path will be unique but the file name will be constant.
+// For datalake destinations the file name is constant for the same staging files.
+// Load files are the final data there, so a retry must not add a second copy.
 func (jr *jobRun) loadFilePath(stagingFileInfo stagingFileInfo, loadFileNamePrefix string) (string, error) {
 	stagingFilePath, err := jr.path(stagingFileInfo)
 	if err != nil {
@@ -341,7 +350,7 @@ func (jr *jobRun) loadFilePath(stagingFileInfo stagingFileInfo, loadFileNamePref
 
 	stagingFilePathWithoutExt := strings.TrimSuffix(stagingFilePath, ".json.gz")
 
-	if jr.conf.GetBoolVar(false, "Warehouse.useDeterministicLoadFileName") && slices.Contains(warehouseutils.TimeWindowDestinations, jr.job.DestinationType) && len(loadFileNamePrefix) > 0 {
+	if slices.Contains(warehouseutils.TimeWindowDestinations, jr.job.DestinationType) && len(loadFileNamePrefix) > 0 {
 		loadFileName := fmt.Sprintf("%s.%s.%s", loadFileNamePrefix, jr.job.SourceID, warehouseutils.GetLoadFileFormat(jr.job.LoadFileType))
 		// adding uuid to the load file path to ensure that the load file is unique
 		// Even if same batch is processed by same worker, load file path will be unique but file name is constant
@@ -361,8 +370,13 @@ func (jr *jobRun) loadFilePath(stagingFileInfo stagingFileInfo, loadFileNamePref
 	), nil
 }
 
-// uploadLoadFiles returns the upload output for each file uploaded to object storage
+// uploadLoadFiles closes the load files and returns the upload output for each file uploaded to object storage
 func (jr *jobRun) uploadLoadFiles(ctx context.Context, modifier func(result uploadResult) uploadResult) ([]uploadResult, error) {
+	// Closing writes the buffered data, so a load file that fails to close is incomplete and must not be uploaded.
+	if err := jr.closeLoadFiles(); err != nil {
+		return nil, err
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, jr.config.slaveUploadTimeout)
 	defer cancel()
 
@@ -576,14 +590,18 @@ func (jr *jobRun) cleanup() {
 	}
 }
 
-func (jr *jobRun) closeLoadFiles() {
-	for _, writer := range jr.outputFileWritersMap {
+// closeLoadFiles closes all the load files, even if some fail, and returns the first error
+func (jr *jobRun) closeLoadFiles() error {
+	var firstErr error
+	for tableName, writer := range jr.outputFileWritersMap {
 		if err := writer.Close(); err != nil {
 			jr.logger.Errorn("Error while closing load file",
 				logger.NewStringField("loadFileName", writer.GetLoadFile().Name()),
 				obskit.Error(err))
+			firstErr = cmp.Or(firstErr, fmt.Errorf("closing load file for table %s: %w", tableName, err))
 		}
 	}
+	return firstErr
 }
 
 func (jr *jobRun) handleDiscardTypes(tableName, columnName string, columnVal any, columnData types.Data, violatedConstraints *constraints.Violation, discardWriter encoding.LoadFileWriter, reason string) error {

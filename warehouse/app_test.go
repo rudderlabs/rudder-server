@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,17 +33,37 @@ import (
 	mocksBackendConfig "github.com/rudderlabs/rudder-server/mocks/backend-config"
 	proto "github.com/rudderlabs/rudder-server/proto/warehouse"
 	migrator "github.com/rudderlabs/rudder-server/services/sql-migrator"
+	"github.com/rudderlabs/rudder-server/testhelper/backendconfigtest"
 	"github.com/rudderlabs/rudder-server/testhelper/health"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/utils/pubsub"
+	"github.com/rudderlabs/rudder-server/utils/types"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/mode"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
+// reportingSpy is a reporting feature that hands out itself as the reporting instance and counts Stop calls
+type reportingSpy struct {
+	reporting.NOOP
+	stops atomic.Int32
+}
+
+func (s *reportingSpy) Setup(context.Context, *config.Config, bcConfig.BackendConfig) types.Reporting {
+	return s
+}
+
+func (s *reportingSpy) Stop() { s.stops.Add(1) }
+
+// emptyBackendConfig delivers one config without workspaces, whereas NOOP never delivers any.
+type emptyBackendConfig struct{ bcConfig.NOOP }
+
+func (*emptyBackendConfig) Subscribe(ctx context.Context, topic bcConfig.Topic) pubsub.DataChannel {
+	return backendconfigtest.NewStaticLibrary(map[string]bcConfig.ConfigT{}).Subscribe(ctx, topic)
+}
+
 func TestApp(t *testing.T) {
 	admin.Init()
 	misc.Init()
-	conf := config.New()
 
 	const (
 		workspaceID              = "test_workspace_id"
@@ -56,8 +77,7 @@ func TestApp(t *testing.T) {
 	pool, err := dockertest.NewPool("")
 	require.NoError(t, err)
 
-	report := &reporting.Factory{}
-	report.Setup(context.Background(), conf, &bcConfig.NOOP{})
+	report := &reportingSpy{}
 
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
@@ -128,10 +148,11 @@ func TestApp(t *testing.T) {
 					c.Set("Warehouse.runningMode", subTC.runningMode)
 					c.Set("Warehouse.webPort", webPort)
 
-					a := New(mockApp, c, logger.NOP, stats.NOP, &bcConfig.NOOP{}, filemanager.New)
+					a := New(mockApp, c, logger.NOP, stats.NOP, &emptyBackendConfig{}, filemanager.New)
 					err = a.Setup(ctx)
 					require.NoError(t, err)
 
+					stops := report.stops.Load()
 					g, gCtx := errgroup.WithContext(ctx)
 					g.Go(func() error {
 						return a.Run(gCtx)
@@ -142,6 +163,7 @@ func TestApp(t *testing.T) {
 						return nil
 					})
 					require.NoError(t, g.Wait())
+					require.Equal(t, stops, report.stops.Load(), "reporting is shared with rudder core, which may still report")
 				})
 			}
 		}
@@ -404,7 +426,7 @@ func TestApp(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 
-			a := New(mockApp, c, logger.NOP, stats.NOP, &bcConfig.NOOP{}, filemanager.New)
+			a := New(mockApp, c, logger.NOP, stats.NOP, &emptyBackendConfig{}, filemanager.New)
 			err = a.Setup(ctx)
 			require.NoError(t, err)
 

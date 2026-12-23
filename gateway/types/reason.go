@@ -97,6 +97,7 @@ var (
 	ReasonInvalidJSON            StatReason = newReason(response.InvalidJSON)
 	ReasonNotRudderEvent         StatReason = newReason(response.NotRudderEvent)
 	ReasonRequestBodyTooLarge    StatReason = newReason(response.RequestBodyTooLarge)
+	ReasonRequestBodyTooDeep     StatReason = newReason(response.RequestBodyTooDeep)
 	ReasonRequestBodyReadFailed  StatReason = newReason("requestBodyReadFailed")
 	ReasonStoreFailed            StatReason = newReason("storeFailed")
 

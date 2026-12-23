@@ -119,7 +119,6 @@ func ProcProcessingDelayScenario(t testing.TB, spec *ProcProcessingDelayScenario
 	mockCBE := m.newMockConfigBackend(t, configJsonPath)
 	config.Set("CONFIG_BACKEND_URL", mockCBE.URL)
 
-	config.Set("forceStaticModeProvider", true)
 	config.Set("DEPLOYMENT_TYPE", string(deployment.MultiTenantType))
 	config.Set("WORKSPACE_NAMESPACE", "proc_processing_delay_test")
 	config.Set("HOSTED_SERVICE_SECRET", "proc_processing_delay_secret")

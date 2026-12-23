@@ -638,6 +638,15 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 			status.Errorf(codes.Code(code.Code_INVALID_ARGUMENT), "invalid JSON in request body")
 	}
 
+	// The workspace comes only from workspace_id, which cp-router sets from its request path.
+	// It replaces any workspace in the body.
+	workspaceID := req.GetWorkspaceId()
+	if workspaceID == "" {
+		return &proto.WHValidationResponse{},
+			status.Error(codes.Code(code.Code_INVALID_ARGUMENT), "missing workspace id")
+	}
+	reqModel.Destination.WorkspaceID = workspaceID
+
 	if len(reqModel.Destination.Config) == 0 {
 		return &proto.WHValidationResponse{},
 			status.Errorf(codes.Code(code.Code_INVALID_ARGUMENT), "destination config is empty")
@@ -646,7 +655,7 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 	// adding ssh tunnelling info, given we have
 	// useSSH enabled from upstream
 	if g.config.enableTunnelling {
-		err = g.manageTunnellingSecrets(ctx, reqModel.Destination.Config)
+		err = g.manageTunnellingSecrets(ctx, workspaceID, reqModel.Destination.Config)
 		if err != nil {
 			return &proto.WHValidationResponse{},
 				status.Errorf(codes.Code(code.Code_INTERNAL), "unable to fetch ssh keys: %v", err)
@@ -673,17 +682,13 @@ func (g *GRPC) Validate(ctx context.Context, req *proto.WHValidationRequest) (*p
 	}, nil
 }
 
-func (g *GRPC) manageTunnellingSecrets(ctx context.Context, config map[string]any) error {
+// manageTunnellingSecrets resolves the ssh key by workspace, never by the caller-supplied sshKeyId.
+// workspaceID must be the request's workspace_id field, which Validate has already checked is set.
+func (g *GRPC) manageTunnellingSecrets(ctx context.Context, workspaceID string, config map[string]any) error {
 	if !warehouseutils.ReadAsBool("useSSH", config) {
 		return nil
 	}
-
-	sshKeyId, ok := config["sshKeyId"]
-	if !ok {
-		return fmt.Errorf("missing sshKeyId in validation payload")
-	}
-
-	keys, err := g.cpClient.GetSSHKeys(ctx, sshKeyId.(string))
+	keys, err := g.cpClient.GetWorkspaceSSHKeys(ctx, workspaceID)
 	if err != nil {
 		return fmt.Errorf("fetching destination ssh keys: %w", err)
 	}
