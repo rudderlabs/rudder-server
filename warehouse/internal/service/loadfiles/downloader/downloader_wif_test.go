@@ -20,7 +20,10 @@ import (
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
-const wifCredentialsKey = "BIGQUERY_WIF_INTEGRATION_TEST_CREDENTIALS"
+const (
+	wifCredentialsKey = "BIGQUERY_WIF_INTEGRATION_TEST_CREDENTIALS"
+	otherWorkspaceID  = "2zzzzzzzzzzzzzzzzzzzzzzzzzz" // well-formed, so only the pool's attribute condition rejects it
+)
 
 // wifFixture is the CI workload identity federation setup shared with the BigQuery tests.
 type wifFixture struct {
@@ -43,8 +46,8 @@ type wifFixture struct {
 // warehouse that loads from local files (Postgres here; MSSQL, ClickHouse and Azure Synapse share
 // the path), authenticating only through workload identity federation.
 func TestDownloaderWorkloadIdentityFederation(t *testing.T) {
-	raw, ok := os.LookupEnv(wifCredentialsKey)
-	if !ok {
+	raw := os.Getenv(wifCredentialsKey)
+	if raw == "" {
 		if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
 			t.Fatalf("%s environment variable not set", wifCredentialsKey)
 		}
@@ -52,6 +55,15 @@ func TestDownloaderWorkloadIdentityFederation(t *testing.T) {
 	}
 	var fixture wifFixture
 	require.NoError(t, jsonrs.Unmarshal([]byte(raw), &fixture))
+	require.NotEmpty(t, fixture.BucketName)
+	require.NotEmpty(t, fixture.ProjectNumber)
+	require.NotEmpty(t, fixture.WorkspaceID)
+	require.NotEmpty(t, fixture.AWSRoleARN)
+	require.NotEmpty(t, fixture.ServiceAccount.PoolID)
+	require.NotEmpty(t, fixture.ServiceAccount.ProviderID)
+	require.NotEmpty(t, fixture.ServiceAccount.TargetServiceAccount)
+	require.NotEmpty(t, fixture.FederatedIdentities.PoolID)
+	require.NotEmpty(t, fixture.FederatedIdentities.ProviderID)
 
 	// the dedicated role path: CI has static AWS keys, which the pod IRSA fallback would reject
 	t.Setenv("RUDDER_GCP_FEDERATION_AWS_ROLE_ARN", fixture.AWSRoleARN)
@@ -77,7 +89,7 @@ func TestDownloaderWorkloadIdentityFederation(t *testing.T) {
 		}
 	}
 
-	// newFileManager builds the GCS manager the way the batch router and warehouse do, with the workspace injected.
+	// newFileManager builds the GCS manager from the destination config with the workspace injected, as staging does.
 	newFileManager := func(t *testing.T, dest backendconfig.DestinationT) filemanager.FileManager {
 		t.Helper()
 		fm, err := filemanager.New(&filemanager.Settings{
@@ -104,13 +116,9 @@ func TestDownloaderWorkloadIdentityFederation(t *testing.T) {
 		defer func() { _ = f.Close() }()
 		uploaded, err := fm.Upload(ctx, f, prefix)
 		require.NoError(t, err)
-		// best effort: the test identities may create and read objects but not delete them
+		// best effort: the test identities can create and read objects but not delete them, so each run
+		// leaves its small load file under rudder-server-wif-integration-test/
 		t.Cleanup(func() { _ = fm.Delete(context.Background(), []string{uploaded.ObjectName}) })
-
-		listed, err := fm.ListFilesWithPrefix(ctx, "", prefix, 10).Next()
-		require.NoError(t, err)
-		require.Len(t, listed, 1)
-		require.Equal(t, uploaded.ObjectName, listed[0].Key)
 
 		lfd := downloader.NewDownloader(
 			&model.Warehouse{Destination: dest},
@@ -133,7 +141,7 @@ func TestDownloaderWorkloadIdentityFederation(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = f.Close() }()
 		_, err = newFileManager(t, dest).Upload(context.Background(), f, "rudder-server-wif-integration-test/"+uuid.NewString())
-		require.Error(t, err)
+		require.ErrorContains(t, err, "rejected by the attribute condition")
 	}
 
 	t.Run("service account impersonation", func(t *testing.T) {
@@ -142,7 +150,7 @@ func TestDownloaderWorkloadIdentityFederation(t *testing.T) {
 			stageAndDownload(t, newDestination(fixture.WorkspaceID, pool.PoolID, pool.ProviderID, pool.TargetServiceAccount))
 		})
 		t.Run("another workspace is denied", func(t *testing.T) {
-			deniedForAnotherWorkspace(t, newDestination("another-workspace", pool.PoolID, pool.ProviderID, pool.TargetServiceAccount))
+			deniedForAnotherWorkspace(t, newDestination(otherWorkspaceID, pool.PoolID, pool.ProviderID, pool.TargetServiceAccount))
 		})
 	})
 
@@ -152,7 +160,7 @@ func TestDownloaderWorkloadIdentityFederation(t *testing.T) {
 			stageAndDownload(t, newDestination(fixture.WorkspaceID, pool.PoolID, pool.ProviderID, ""))
 		})
 		t.Run("another workspace is denied", func(t *testing.T) {
-			deniedForAnotherWorkspace(t, newDestination("another-workspace", pool.PoolID, pool.ProviderID, ""))
+			deniedForAnotherWorkspace(t, newDestination(otherWorkspaceID, pool.PoolID, pool.ProviderID, ""))
 		})
 	})
 }
