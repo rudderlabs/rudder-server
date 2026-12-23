@@ -90,4 +90,10 @@ func TestDestConfig_Decode(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("workload identity federation reports every missing field", func(t *testing.T) {
+		var c destConfig
+		err := c.Decode(map[string]any{"authMethod": "workloadIdentityFederation"})
+		require.EqualError(t, err, "workload identity federation: missing project number, pool id, provider id")
+	})
 }

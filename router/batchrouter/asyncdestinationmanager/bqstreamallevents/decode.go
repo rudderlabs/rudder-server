@@ -2,6 +2,7 @@ package bqstreamallevents
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/mitchellh/mapstructure"
 
@@ -16,8 +17,8 @@ func (d *destConfig) Decode(m map[string]any) error {
 	if err := mapstructure.Decode(m, d); err != nil {
 		return err
 	}
-	if field := d.missingWorkloadIdentityField(); field != "" {
-		return fmt.Errorf("workload identity federation: %s is required", field)
+	if missing := d.missingWorkloadIdentityFields(); len(missing) > 0 {
+		return fmt.Errorf("workload identity federation: missing %s", strings.Join(missing, ", "))
 	}
 	d.Namespace = whutils.ToProviderCase(
 		whutils.BQStreamAllEvents,
@@ -26,17 +27,19 @@ func (d *destConfig) Decode(m map[string]any) error {
 	return nil
 }
 
-func (d *destConfig) missingWorkloadIdentityField() string {
+func (d *destConfig) missingWorkloadIdentityFields() []string {
 	if d.AuthMethod != googleutil.AuthMethodWorkloadIdentityFederation {
-		return ""
+		return nil
 	}
-	switch {
-	case d.WorkloadIdentityProjectNumber == "":
-		return "project number"
-	case d.WorkloadIdentityPoolID == "":
-		return "pool id"
-	case d.WorkloadIdentityProviderID == "":
-		return "provider id"
+	var missing []string
+	if d.WorkloadIdentityProjectNumber == "" {
+		missing = append(missing, "project number")
 	}
-	return ""
+	if d.WorkloadIdentityPoolID == "" {
+		missing = append(missing, "pool id")
+	}
+	if d.WorkloadIdentityProviderID == "" {
+		missing = append(missing, "provider id")
+	}
+	return missing
 }
