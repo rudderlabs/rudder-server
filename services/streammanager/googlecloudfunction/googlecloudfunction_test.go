@@ -90,7 +90,7 @@ func TestNewProduceWithBadServer(t *testing.T) {
 		RequireAuthentication: false,
 		FunctionUrl:           "http://rudderstack-non-existing-server:54321",
 	}
-	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: config.SingleValueLoader(10 * time.Second)}
+	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: 10 * time.Second}
 	statusCode, responseStatus, responseMessage := producer.Produce([]byte("invalid_json"), map[string]string{})
 	assert.Equal(t, http.StatusBadRequest, statusCode)
 	assert.Equal(t, "Failure", responseStatus)
@@ -108,7 +108,7 @@ func TestNewProduceWithInvalidData(t *testing.T) {
 		RequireAuthentication: false,
 		FunctionUrl:           testSrv.URL,
 	}
-	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: config.SingleValueLoader(10 * time.Second)}
+	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: 10 * time.Second}
 	statusCode, responseStatus, responseMessage := producer.Produce([]byte("invalid_json"), map[string]string{})
 	assert.Equal(t, http.StatusBadRequest, statusCode)
 	assert.Equal(t, "Failure", responseStatus)
@@ -129,7 +129,7 @@ func TestNewProduceForWithoutAuthenticationAndValidData(t *testing.T) {
 		RequireAuthentication: false,
 		FunctionUrl:           testSrv.URL,
 	}
-	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: config.SingleValueLoader(10 * time.Second)}
+	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: 10 * time.Second}
 	statusCode, responseStatus, responseMessage := producer.Produce(
 		[]byte(validData),
 		map[string]string{})
@@ -155,7 +155,7 @@ func TestNewProduceForWithAuthenticationAndGetTokenFailed(t *testing.T) {
 		RequireAuthentication: true,
 		FunctionUrl:           testSrv.URL,
 	}
-	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: config.SingleValueLoader(10 * time.Second)}
+	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: 10 * time.Second}
 	mockClient.EXPECT().
 		GetToken(gomock.Any(), testSrv.URL, gomock.Any()).
 		Return(nil, errors.New("token is failed to generate")).MaxTimes(1)
@@ -185,7 +185,7 @@ func TestNewProduceForWithAuthenticationAndValidData(t *testing.T) {
 		FunctionUrl:           testSrv.URL,
 		Credentials:           `{"type": "service_account", "project_id": "project_id", "private_key_id": "private_key_id", "private_key": "private_key", "client_email": "client_email", "client_id": "client_id", "auth_uri": "auth_uri", "token_uri": "token_uri", "auth_provider_x509_cert_url": "auth_provider_x509_cert_url", "client_x509_cert_url": "client_x509_cert_url", "universe_domain": "universe_domain"}`,
 	}
-	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: config.SingleValueLoader(10 * time.Second)}
+	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: 10 * time.Second}
 	mockClient.EXPECT().
 		GetToken(gomock.Any(), testSrv.URL, gomock.Any()).
 		Return(&oauth2.Token{AccessToken: "someAccessToken"}, nil).MaxTimes(1)
@@ -216,7 +216,7 @@ func TestNewProduceForWithAuthenticationAndTokenTimeout(t *testing.T) {
 		TokenTimeout:          1 * time.Millisecond,
 		Credentials:           `{"type": "service_account", "project_id": "project_id", "private_key_id": "private_key_id", "private_key": "private_key", "client_email": "client_email", "client_id": "client_id", "auth_uri": "auth_uri", "token_uri": "token_uri", "auth_provider_x509_cert_url": "auth_provider_x509_cert_url", "client_x509_cert_url": "client_x509_cert_url", "universe_domain": "universe_domain"}`,
 	}
-	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: config.SingleValueLoader(10 * time.Second)}
+	producer := &GoogleCloudFunctionProducer{client: mockClient, config: conf, httpClient: http.DefaultClient, tokenRequestTimeout: 10 * time.Second}
 	// Token will expire in 1 ms so it will call GetToken twice
 	mockClient.EXPECT().
 		GetToken(gomock.Any(), testSrv.URL, gomock.Any()).
@@ -260,7 +260,7 @@ func TestNewProduceWhenRequestTimedout(t *testing.T) {
 		config:     conf,
 		httpClient: &http.Client{Timeout: 1 * time.Millisecond},
 
-		tokenRequestTimeout: config.SingleValueLoader(10 * time.Second),
+		tokenRequestTimeout: 10 * time.Second,
 	}
 	mockClient.EXPECT().
 		GetToken(gomock.Any(), testSrv.URL, gomock.Any()).
@@ -364,7 +364,7 @@ func TestProduceWithWorkloadIdentity(t *testing.T) {
 			config:              conf,
 			httpClient:          http.DefaultClient,
 			impersonationClient: http.DefaultClient,
-			tokenRequestTimeout: config.SingleValueLoader(10 * time.Second),
+			tokenRequestTimeout: 10 * time.Second,
 		}, mockClient
 	}
 
@@ -413,7 +413,7 @@ func TestProduceWithWorkloadIdentity(t *testing.T) {
 
 	t.Run("token request is bounded by the timeout", func(t *testing.T) {
 		producer, mockClient := newProducer(t, "http://rudderstack-non-existing-server:54321")
-		producer.tokenRequestTimeout = config.SingleValueLoader(10 * time.Millisecond)
+		producer.tokenRequestTimeout = 10 * time.Millisecond
 		mockClient.EXPECT().
 			GetImpersonatedToken(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, _, _ string, _ ...option.ClientOption) (*oauth2.Token, error) {

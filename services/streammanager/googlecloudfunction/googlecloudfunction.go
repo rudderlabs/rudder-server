@@ -102,7 +102,7 @@ type GoogleCloudFunctionProducer struct {
 	httpClient *http.Client
 
 	impersonationClient *http.Client // workload identity federation: sends generateIdToken with the federated token
-	tokenRequestTimeout config.ValueLoader[time.Duration]
+	tokenRequestTimeout time.Duration
 	tokenMu             sync.Mutex // guards config.Token and config.TokenCreatedAt across concurrent Produce calls
 }
 
@@ -162,14 +162,14 @@ func NewProducer(destination *backendconfig.DestinationT, _ common.Opts) (*Googl
 		return nil, fmt.Errorf("[GoogleCloudFunction] creating transport: %w", err)
 	}
 
-	tokenRequestTimeout := config.GetReloadableDurationVar(10, time.Second, "google.cloudfunction.token.requestTimeout")
+	tokenRequestTimeout := config.GetDurationVar(10, time.Second, "google.cloudfunction.token.requestTimeout")
 	var impersonationClient *http.Client
 	if destConfig.usesWorkloadIdentity() {
 		if destConfig.WorkloadIdentityTargetServiceAccount == "" {
 			return nil, fmt.Errorf("[GoogleCloudFunction] workload identity federation: target service account is required")
 		}
 		// the federated token is refreshed on this background context, so bound its Google STS exchange
-		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Timeout: tokenRequestTimeout.Load()})
+		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Timeout: tokenRequestTimeout})
 		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(config.Default)
 		ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
 			ProjectNumber: destConfig.WorkloadIdentityProjectNumber,
@@ -259,7 +259,7 @@ func (producer *GoogleCloudFunctionProducer) token() (*oauth2.Token, error) {
 	}
 	// key token requests go to the token URI from the credentials, so they share the producer's transport
 	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Transport: producer.httpClient.Transport})
-	ctx, cancel := context.WithTimeout(ctx, producer.tokenRequestTimeout.Load())
+	ctx, cancel := context.WithTimeout(ctx, producer.tokenRequestTimeout)
 	defer cancel()
 	if err := producer.config.generateToken(ctx, producer.client, producer.impersonationClient); err != nil {
 		return nil, err
