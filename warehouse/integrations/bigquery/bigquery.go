@@ -806,11 +806,8 @@ func (bq *BigQuery) authOptions(ctx context.Context, credentials string) ([]opti
 		return nil, nil
 	}
 	credBytes := []byte(credentials)
-	if err := googleutil.CompatibleServiceAccountJSON(credBytes); err != nil {
+	if err := testconfig.CheckServiceAccountKey(bq.conf, stats.Default, testconfig.DestOf(&bq.warehouse.Destination), credBytes); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrIncompatibleCredentials, err)
-	}
-	if err := testconfig.CheckGoogleCredentials(bq.conf, stats.Default, testconfig.DestOf(&bq.warehouse.Destination), credentials); err != nil {
-		return nil, err
 	}
 	return []option.ClientOption{option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes)}, nil
 }

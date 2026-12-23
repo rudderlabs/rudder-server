@@ -108,7 +108,7 @@ func TestBQStreamAllEvents(t *testing.T) {
 		DestinationDefinition: backendconfig.DestinationDefinitionT{
 			Name: "BQSTREAM_ALL_EVENTS",
 		},
-		Config: make(map[string]any),
+		Config: map[string]any{"credentials": `{"type":"service_account"}`},
 	}
 	validations.Init()
 
@@ -1200,9 +1200,10 @@ func TestBQStreamAllEvents(t *testing.T) {
 		require.Equal(t, 1, calls)
 
 		conf := config.New()
-		conf.Set("FileManager.testConfigMode", "block")
+		conf.Set("Google.tokenURIMode", "block")
 		calls, err = newWriter(conf)
-		require.ErrorIs(t, err, testconfig.ErrBlocked)
+		require.ErrorIs(t, err, testconfig.ErrTokenURI)
+		require.True(t, shouldAbort(err), "jobs are aborted, not retried")
 		require.Zero(t, calls, "no client is built, so no token request is made")
 	})
 }

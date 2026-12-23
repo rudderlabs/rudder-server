@@ -12,6 +12,7 @@ import (
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	bigqueryintegration "github.com/rudderlabs/rudder-server/warehouse/integrations/bigquery"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
@@ -61,7 +62,7 @@ func shouldAbort(err error) bool {
 	default:
 		// Credential failures from the REST client and our own checks carry no gRPC
 		// status (status.Code reports Unknown), so classify them by error type.
-		if invalidGrantError(err) || errors.Is(err, bigqueryintegration.ErrIncompatibleCredentials) {
+		if invalidGrantError(err) || errors.Is(err, bigqueryintegration.ErrIncompatibleCredentials) || errors.Is(err, testconfig.ErrBlocked) {
 			return true
 		}
 		// The auth library reports an unparseable key as a plain string inside the

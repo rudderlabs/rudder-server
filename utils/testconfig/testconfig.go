@@ -3,6 +3,8 @@
 //   - Object storage checks (CheckObjectStorage, CheckDestinationStorage) use FileManager.<PROVIDER>.testConfigMode,
 //     then FileManager.testConfigMode, where PROVIDER is the object storage provider (S3, GCS, AZURE_BLOB, ...).
 //   - Destination field checks (CheckField) use Router.<destType>.testConfigMode, then Router.testConfigMode.
+//   - Google service account key checks (CheckServiceAccountKey, and the key of a GCS storage config) use
+//     Google.<destType>.tokenURIMode, then Google.tokenURIMode, then FileManager.testConfigMode.
 //
 // The modes are:
 //   - off (default): nothing is checked, logged or counted.
@@ -14,7 +16,6 @@
 package testconfig
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -45,18 +46,6 @@ const (
 // storageEndpointKey is the key of an object storage config that redirects an S3, Azure Blob or GCS client to
 // another host. It is matched case-insensitively and reported as "endpoint".
 const storageEndpointKey = "endpoint"
-
-// tokenURIField is reported for Google service account keys that redirect the token exchange to another host.
-const tokenURIField = "credentials.token_uri"
-
-// googleTokenURIs are the token endpoints found in keys issued by Google, current and legacy.
-var googleTokenURIs = map[string]struct{}{
-	"https://oauth2.googleapis.com/token":        {},
-	"https://oauth2.mtls.googleapis.com/token":   {},
-	"https://accounts.google.com/o/oauth2/token": {},
-	"https://www.googleapis.com/oauth2/v3/token": {},
-	"https://www.googleapis.com/oauth2/v4/token": {},
-}
 
 // Providers of go-kit's filemanager whose endpoint setting is test-only. The endpoint of the other providers (MinIO,
 // DigitalOcean Spaces, Alibaba OSS) is a regular product field.
@@ -125,14 +114,20 @@ func CheckField(conf *config.Config, s stats.Stats, d Dest, cfg map[string]any, 
 	return nil
 }
 
-// CheckObjectStorage reports an S3, Azure Blob or GCS config that sets an endpoint, or a GCS config whose service
-// account key doesn't use Google's token_uri (see CheckGoogleCredentials), and returns ErrBlocked for it only in
-// block mode for provider; in off mode it does nothing. Other providers are accepted. cfg must be the configuration
-// supplied by the customer.
+// CheckObjectStorage reports an S3, Azure Blob or GCS config that sets an endpoint, and returns ErrBlocked for it
+// only in block mode for provider; in off mode it does nothing. Other providers are accepted. The service account key
+// of a GCS config is checked as in CheckServiceAccountKey, with its own mode. cfg must be the configuration supplied
+// by the customer.
 func CheckObjectStorage(conf *config.Config, s stats.Stats, d Dest, provider string, cfg map[string]any) error {
 	// S3_DATALAKE stores its files in S3, so it shares the S3 mode keys and endpoint rule.
 	if provider == "S3_DATALAKE" {
 		provider = "S3"
+	}
+	if provider == "GCS" {
+		credentials, _ := cfg["credentials"].(string)
+		if err := checkTokenURI(conf, s, d, []byte(credentials)); err != nil {
+			return err
+		}
 	}
 	m := modeFor(conf, "FileManager."+provider+".testConfigMode", "FileManager.testConfigMode")
 	if m == modeOff {
@@ -144,32 +139,7 @@ func CheckObjectStorage(conf *config.Config, s stats.Stats, d Dest, provider str
 	if hasSetKey(cfg, storageEndpointKey) {
 		return report(m, s, d, storageEndpointKey)
 	}
-	if provider == "GCS" {
-		credentials, _ := cfg["credentials"].(string)
-		return CheckGoogleCredentials(conf, s, d, credentials)
-	}
 	return nil
-}
-
-// CheckGoogleCredentials reports a service account key whose token_uri isn't one of Google's: the client posts a
-// signed assertion to it, follows its redirects and returns the response in its error. It uses the GCS mode keys.
-func CheckGoogleCredentials(conf *config.Config, s stats.Stats, d Dest, credentials string) error {
-	m := modeFor(conf, "FileManager.GCS.testConfigMode", "FileManager.testConfigMode")
-	if m == modeOff {
-		return nil
-	}
-	var key struct {
-		TokenURI string `json:"token_uri"`
-	}
-	// Google's client uses encoding/json: the same parser is needed to read duplicate or differently-cased keys
-	// the way it does. The client refuses malformed keys itself.
-	if err := json.Unmarshal([]byte(credentials), &key); err != nil { // nolint: forbidigo
-		return nil // nolint: nilerr
-	}
-	if _, ok := googleTokenURIs[key.TokenURI]; ok || key.TokenURI == "" {
-		return nil
-	}
-	return report(m, s, d, tokenURIField)
 }
 
 // CheckDestinationStorage applies CheckObjectStorage to the storage config of a destination, unless the

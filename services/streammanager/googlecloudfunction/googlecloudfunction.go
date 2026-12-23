@@ -17,15 +17,16 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
-	"github.com/rudderlabs/rudder-go-kit/googleutil"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
 	"github.com/rudderlabs/rudder-server/utils/httputil"
 	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 type Config struct {
@@ -48,11 +49,8 @@ func (config *Config) shouldGenerateToken() bool {
 }
 
 func (config *Config) generateToken(ctx context.Context, client GoogleCloudFunctionClient) error {
-	confCreds := []byte(config.Credentials)
-	if err := googleutil.CompatibleServiceAccountJSON(confCreds); err != nil {
-		return fmt.Errorf("incompatible credentials: %w", err)
-	}
-	token, err := client.GetToken(ctx, config.FunctionUrl, option.WithAuthCredentialsJSON(option.ServiceAccount, confCreds))
+	// The key was checked when the producer was created, see NewProducer.
+	token, err := client.GetToken(ctx, config.FunctionUrl, option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(config.Credentials)))
 	if err != nil {
 		return err
 	}
@@ -113,6 +111,11 @@ func NewProducer(destination *backendconfig.DestinationT, _ common.Opts) (*Googl
 
 	client := &GoogleCloudFunctionClientImpl{}
 	destConfig := getFunctionConfig(fnConfig)
+	if destConfig.RequireAuthentication {
+		if err := testconfig.CheckServiceAccountKey(config.Default, stats.Default, testconfig.DestOf(destination), []byte(destConfig.Credentials)); err != nil {
+			return nil, fmt.Errorf("[GoogleCloudFunction] incompatible credentials: %w", err)
+		}
+	}
 
 	transport, err := privateip.NewTransport(config.Default, destination.DestinationDefinition.Name)
 	if err != nil {

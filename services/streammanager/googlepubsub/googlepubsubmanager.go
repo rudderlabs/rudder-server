@@ -128,7 +128,7 @@ func newProducer(conf *config.Config, stat stats.Stats, destination *backendconf
 		options = append(options, option.WithTokenSource(ts))
 	} else if !googleutil.ShouldSkipCredentialsInit(pubsubConfig.Credentials) { // Test configuration requires a custom endpoint
 		credsBytes := []byte(pubsubConfig.Credentials)
-		if err := googleutil.CompatibleServiceAccountJSON(credsBytes); err != nil {
+		if err := testconfig.CheckServiceAccountKey(conf, stats.Default, testconfig.DestOf(destination), credsBytes); err != nil {
 			return nil, fmt.Errorf("incompatible credentials: %w", err)
 		}
 		options = append(options, option.WithAuthCredentialsJSON(option.ServiceAccount, credsBytes))

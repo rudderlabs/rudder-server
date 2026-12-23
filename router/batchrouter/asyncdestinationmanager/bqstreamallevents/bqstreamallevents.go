@@ -24,6 +24,7 @@ import (
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
+	bigqueryintegration "github.com/rudderlabs/rudder-server/warehouse/integrations/bigquery"
 	warehouseintegrationsmanager "github.com/rudderlabs/rudder-server/warehouse/integrations/manager"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
@@ -585,8 +586,8 @@ func (m *Manager) writerForTable(ctx context.Context, cfg destConfig, tableName 
 		return tableStreamWriter, nil
 	}
 
-	if err := testconfig.CheckGoogleCredentials(m.appConfig, m.statsFactory, testconfig.DestOf(m.destination), cfg.Credentials); err != nil {
-		return nil, err
+	if err := testconfig.CheckServiceAccountKey(m.appConfig, m.statsFactory, testconfig.DestOf(m.destination), []byte(cfg.Credentials)); err != nil {
+		return nil, fmt.Errorf("%w: %w", bigqueryintegration.ErrIncompatibleCredentials, err)
 	}
 
 	m.logger.Infon("Creating table stream writer for table", logger.NewStringField("table", tableName))

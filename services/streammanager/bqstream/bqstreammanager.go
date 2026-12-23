@@ -22,11 +22,13 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/googleutil"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
 	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 type Config struct {
@@ -97,7 +99,7 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*BQStr
 	opts := []option.ClientOption{option.WithScopes(scopes...)}
 	if !googleutil.ShouldSkipCredentialsInit(destConf.Credentials) {
 		confCreds := []byte(destConf.Credentials)
-		if err = googleutil.CompatibleServiceAccountJSON(confCreds); err != nil {
+		if err = testconfig.CheckServiceAccountKey(config.Default, stats.Default, testconfig.DestOf(destination), confCreds); err != nil {
 			return nil, createErr(err, "incompatible credentials")
 		}
 		creds, err := newCredentials(confCreds, destType, scopes)

@@ -80,6 +80,11 @@ func newProducer(conf *kitconfig.Config, stat stats.Stats, destination *backendc
 		return nil, fmt.Errorf("[GoogleSheets] error :: creating transport :: %w", err)
 	}
 
+	if config.TestConfig.Endpoint == "" {
+		if err := testconfig.CheckServiceAccountKey(conf, stat, testconfig.DestOf(destination), []byte(config.Credentials)); err != nil {
+			return nil, fmt.Errorf("[GoogleSheets] invalid destination config :: %w", err)
+		}
+	}
 	opts, err := prepareClientOptions(&config, transport)
 	if err != nil {
 		return nil, fmt.Errorf("[GoogleSheets] error :: preparing client options :: %w", err)
