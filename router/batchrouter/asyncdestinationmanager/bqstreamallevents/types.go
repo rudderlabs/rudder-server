@@ -6,6 +6,7 @@ import (
 	"time"
 
 	managedwriter "cloud.google.com/go/bigquery/storage/managedwriter"
+	"golang.org/x/oauth2"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
@@ -92,10 +93,14 @@ type (
 	}
 
 	streamWriterFactoryImpl struct {
-		conf                *config.Config
-		workspaceID         string
+		workspaceID         string // AWS role session name for workload identity federation
+		roleARN             string
+		region              string
 		maxInflightRequests int
 		maxInflightBytes    int64
+
+		tokenSourceMu sync.Mutex
+		tokenSource   oauth2.TokenSource // workload identity federation only, shared by all table writers
 	}
 
 	StreamWriter interface {

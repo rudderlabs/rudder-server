@@ -140,7 +140,7 @@ func TestShouldAbort(t *testing.T) {
 	credentialFetchError := fmt.Errorf("appending rows: %w", status.Error(codes.Unauthenticated, "transport: per-RPC creds failed due to error: oauth2/google: status code 403: rejected by the attribute condition"))
 
 	t.Run("service account key", func(t *testing.T) {
-		for _, authMethod := range []string{"", "serviceAccountKey"} {
+		for name, authMethod := range map[string]string{"legacy": "", "serviceAccountKey": "serviceAccountKey"} {
 			for _, tt := range []struct {
 				name  string
 				err   error
@@ -159,7 +159,7 @@ func TestShouldAbort(t *testing.T) {
 				{"incompatible credentials", fmt.Errorf("setting up bigquery manager: %w", fmt.Errorf("%w: %w", bigqueryintegration.ErrIncompatibleCredentials, errors.New("unsupported credential type"))), true},
 				{"event value naming credential errors", errors.Join(fmt.Errorf(`parsing datetime string "incompatible credentials: failed to parse private key"`), status.Error(codes.Unavailable, "retryable")), false},
 			} {
-				t.Run(authMethod+"/"+tt.name, func(t *testing.T) {
+				t.Run(name+"/"+tt.name, func(t *testing.T) {
 					require.Equal(t, tt.abort, shouldAbort(authMethod, tt.err))
 				})
 			}
@@ -174,8 +174,7 @@ func TestShouldAbort(t *testing.T) {
 		}{
 			{"credential fetch failed", credentialFetchError, false},
 			{"token invalid grant", tokenError(`{"error":"invalid_grant"}`), false},
-			{"missing federation field", errors.New("workload identity federation: pool id is required"), false},
-			{"unauthenticated by BigQuery", status.Error(codes.Unauthenticated, "request had invalid authentication credentials"), false},
+			{"unauthenticated by BigQuery", status.Error(codes.Unauthenticated, "request had invalid authentication credentials"), true},
 			{"permission denied", status.Error(codes.PermissionDenied, "permission denied"), true},
 			{"failed precondition", status.Error(codes.FailedPrecondition, "failed precondition"), true},
 			{"unavailable", status.Error(codes.Unavailable, "retryable"), false},

@@ -8,21 +8,19 @@ import (
 	"cloud.google.com/go/bigquery"
 	managedwriter "cloud.google.com/go/bigquery/storage/managedwriter"
 	"cloud.google.com/go/bigquery/storage/managedwriter/adapt"
+	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
 
-	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/googleutil"
 
-	"github.com/rudderlabs/rudder-server/utils/misc"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
-// NewTableStreamWriterFactory returns a factory for the destination's table stream writers. The workspace ID
-// is the session name of the AWS role assumed for workload identity federation.
-func NewTableStreamWriterFactory(conf *config.Config, workspaceID string, maxInflightRequests int, maxInflightBytes int64) StreamWriterFactory {
+func newTableStreamWriterFactory(workspaceID, roleARN, region string, maxInflightRequests int, maxInflightBytes int64) *streamWriterFactoryImpl {
 	return &streamWriterFactoryImpl{
-		conf:                conf,
 		workspaceID:         workspaceID,
+		roleARN:             roleARN,
+		region:              region,
 		maxInflightRequests: maxInflightRequests,
 		maxInflightBytes:    maxInflightBytes,
 	}
@@ -77,27 +75,12 @@ func (s *streamWriterFactoryImpl) NewTableStreamWriter(ctx context.Context, dest
 	return &tableStreamWriter{writer: &streamWriterImpl{stream: stream, client: client}, descriptor: descriptor}, nil
 }
 
-// authOption authenticates the Storage Write API client.
-//
-// With authMethod "workloadIdentityFederation", no credentials are used: RudderStack's federation role is assumed with
-// the workspace ID as the session name and exchanged through the customer's workload identity pool. The customer's
-// target service account is impersonated when set; otherwise the federated token is used directly.
-//
-// Otherwise (authMethod "serviceAccountKey" or absent) `credentials` must be a service account key.
+// authOption authenticates the Storage Write API client with workload identity federation or the service account key.
 func (s *streamWriterFactoryImpl) authOption(ctx context.Context, destConf destConfig) (option.ClientOption, error) {
 	if destConf.AuthMethod == googleutil.AuthMethodWorkloadIdentityFederation {
-		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(s.conf)
-		ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
-			ProjectNumber:        destConf.WorkloadIdentityProjectNumber,
-			PoolID:               destConf.WorkloadIdentityPoolID,
-			ProviderID:           destConf.WorkloadIdentityProviderID,
-			TargetServiceAccount: destConf.WorkloadIdentityTargetServiceAccount,
-			WorkspaceID:          s.workspaceID,
-			RoleARN:              roleARN,
-			Region:               region,
-		}, []string{bigquery.Scope})
+		ts, err := s.federatedTokenSource(ctx, destConf)
 		if err != nil {
-			return nil, fmt.Errorf("workload identity federation: %w", err)
+			return nil, err
 		}
 		return option.WithTokenSource(ts), nil
 	}
@@ -106,6 +89,29 @@ func (s *streamWriterFactoryImpl) authOption(ctx context.Context, destConf destC
 		return nil, fmt.Errorf("incompatible credentials: %w", err)
 	}
 	return option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes), nil
+}
+
+// federatedTokenSource is built once and shared by all table writers, so they reuse its cached AWS and Google tokens.
+func (s *streamWriterFactoryImpl) federatedTokenSource(ctx context.Context, destConf destConfig) (oauth2.TokenSource, error) {
+	s.tokenSourceMu.Lock()
+	defer s.tokenSourceMu.Unlock()
+	if s.tokenSource != nil {
+		return s.tokenSource, nil
+	}
+	ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
+		ProjectNumber:        destConf.WorkloadIdentityProjectNumber,
+		PoolID:               destConf.WorkloadIdentityPoolID,
+		ProviderID:           destConf.WorkloadIdentityProviderID,
+		TargetServiceAccount: destConf.WorkloadIdentityTargetServiceAccount,
+		WorkspaceID:          s.workspaceID,
+		RoleARN:              s.roleARN,
+		Region:               s.region,
+	}, []string{bigquery.Scope})
+	if err != nil {
+		return nil, err
+	}
+	s.tokenSource = ts
+	return ts, nil
 }
 
 // AppendRows appends the given data to the stream.

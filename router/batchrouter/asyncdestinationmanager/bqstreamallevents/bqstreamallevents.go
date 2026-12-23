@@ -64,6 +64,7 @@ func newManager(
 	statsFactory stats.Stats,
 	destination *backendconfig.DestinationT,
 ) *Manager {
+	roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(conf)
 	m := &Manager{
 		appConfig: conf,
 		logger: log.Child("bqstreamallevents").Withn(
@@ -75,9 +76,10 @@ func newManager(
 		statsFactory:  statsFactory,
 		destination:   destination,
 		streamWriters: make(map[string]*tableStreamWriter),
-		streamWriterFactory: NewTableStreamWriterFactory(
-			conf,
+		streamWriterFactory: newTableStreamWriterFactory(
 			destination.WorkspaceID,
+			roleARN,
+			region,
 			conf.GetIntVar(1000, 1, "BQStreamAllEvents.maxInflightRequests"),
 			conf.GetInt64Var(100*bytesize.MB, bytesize.B, "BQStreamAllEvents.maxInflightBytes"),
 		),

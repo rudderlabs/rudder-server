@@ -50,6 +50,17 @@ func TestDestConfig_Decode(t *testing.T) {
 			wantError: false,
 		},
 		{
+			name: "Workload identity federation without a pool",
+			input: map[string]any{
+				"project":                       "test-project",
+				"namespace":                     "test-namespace",
+				"authMethod":                    "workloadIdentityFederation",
+				"workloadIdentityProjectNumber": "123456789012",
+				"workloadIdentityProviderId":    "aws-provider",
+			},
+			wantError: true,
+		},
+		{
 			name: "Invalid Input",
 			input: map[string]any{
 				"project": 123, // Invalid type

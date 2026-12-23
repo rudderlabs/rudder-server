@@ -56,41 +56,28 @@ func invalidGrantError(err error) bool {
 
 // shouldAbort classifies an error as terminal (abort the jobs) vs retryable.
 //
-// With workload identity federation, the token is obtained through AWS STS, Google STS and, optionally, service
-// account impersonation on every refresh. A failure in that chain is retried rather than aborted: it is often
-// transient, and when it comes from a customer-side misconfiguration (pool, provider, attribute condition or
-// impersonation grant) the jobs succeed once it is fixed. The service account key checks don't apply to it.
+// With workload identity federation, a client-side token fetch failure (AWS STS, Google STS, impersonation) is
+// retried: it is often transient or fixed on the customer's side. The service account key checks don't apply.
 func shouldAbort(authMethod string, err error) bool {
-	if authMethod == googleutil.AuthMethodWorkloadIdentityFederation {
-		if credentialFetchFailed(err) {
-			return false
-		}
-		return status.Code(err) == codes.PermissionDenied || abortCode(err)
-	}
-	switch {
-	case status.Code(err) == codes.PermissionDenied, status.Code(err) == codes.Unauthenticated, abortCode(err):
-		return true
-	default:
-		// Credential failures from the REST client and our own checks carry no gRPC
-		// status (status.Code reports Unknown), so classify them by error type.
-		if invalidGrantError(err) || errors.Is(err, bigqueryintegration.ErrIncompatibleCredentials) {
-			return true
-		}
-		// The auth library reports an unparseable key as a plain string inside the
-		// HTTP transport error. Match only there: other error text can carry event values.
-		e, ok := errors.AsType[*url.Error](err)
-		return ok && strings.HasPrefix(e.Err.Error(), "failed to parse private key")
-	}
-}
-
-// abortCode reports whether the gRPC status code is terminal regardless of the authentication method.
-func abortCode(err error) bool {
+	wif := authMethod == googleutil.AuthMethodWorkloadIdentityFederation
 	switch status.Code(err) {
-	case codes.FailedPrecondition, codes.Unimplemented, codes.DataLoss:
+	case codes.PermissionDenied, codes.FailedPrecondition, codes.Unimplemented, codes.DataLoss:
 		return true
-	default:
+	case codes.Unauthenticated:
+		return !wif || !credentialFetchFailed(err)
+	}
+	if wif {
 		return false
 	}
+	// Credential failures from the REST client and our own checks carry no gRPC
+	// status (status.Code reports Unknown), so classify them by error type.
+	if invalidGrantError(err) || errors.Is(err, bigqueryintegration.ErrIncompatibleCredentials) {
+		return true
+	}
+	// The auth library reports an unparseable key as a plain string inside the
+	// HTTP transport error. Match only there: other error text can carry event values.
+	e, ok := errors.AsType[*url.Error](err)
+	return ok && strings.HasPrefix(e.Err.Error(), "failed to parse private key")
 }
 
 // credentialFetchFailed reports whether gRPC could not attach credentials to the request because fetching the

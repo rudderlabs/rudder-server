@@ -14,6 +14,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/googleutil"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 
+	"github.com/rudderlabs/rudder-server/utils/misc"
 	bqhelper "github.com/rudderlabs/rudder-server/warehouse/integrations/bigquery/testhelper"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
@@ -51,7 +52,7 @@ func TestStreamWriterIntegration(t *testing.T) {
 	})
 	require.NoError(t, dataset.Table(tableName).Create(ctx, &bigquery.TableMetadata{Schema: toBigQuerySchema(tableSchema)}))
 
-	factory := NewTableStreamWriterFactory(config.New(), "test-workspace", 10, 10*1024*1024)
+	factory := newTableStreamWriterFactory("test-workspace", "", "", 10, 10*1024*1024)
 
 	t.Run("incompatible credentials", func(t *testing.T) {
 		_, err := factory.NewTableStreamWriter(ctx, destConfig{
@@ -91,7 +92,7 @@ func TestStreamWriterIntegration(t *testing.T) {
 }
 
 func TestStreamWriterAuthOption(t *testing.T) {
-	factory := &streamWriterFactoryImpl{conf: config.New(), workspaceID: "test-workspace"}
+	factory := newTableStreamWriterFactory("test-workspace", "arn:aws:iam::123456789012:role/rudder-gcp-federation", "us-east-1", 10, 10*1024*1024)
 
 	t.Run("service account key rejects incompatible credentials", func(t *testing.T) {
 		for _, authMethod := range []string{"", "serviceAccountKey"} {
@@ -100,8 +101,22 @@ func TestStreamWriterAuthOption(t *testing.T) {
 		}
 	})
 
+	t.Run("workload identity federation shares one token source across writers", func(t *testing.T) {
+		cfg := destConfig{
+			AuthMethod:                    googleutil.AuthMethodWorkloadIdentityFederation,
+			WorkloadIdentityProjectNumber: "123456789012",
+			WorkloadIdentityPoolID:        "aws-pool",
+			WorkloadIdentityProviderID:    "aws-provider",
+		}
+		first, err := factory.federatedTokenSource(context.Background(), cfg)
+		require.NoError(t, err)
+		second, err := factory.federatedTokenSource(context.Background(), cfg)
+		require.NoError(t, err)
+		require.Same(t, first, second)
+	})
+
 	t.Run("workload identity federation ignores credentials", func(t *testing.T) {
-		_, err := factory.authOption(context.Background(), destConfig{
+		_, err := newTableStreamWriterFactory("test-workspace", "", "us-east-1", 10, 10*1024*1024).authOption(context.Background(), destConfig{
 			AuthMethod:                    googleutil.AuthMethodWorkloadIdentityFederation,
 			Credentials:                   "{}",
 			WorkloadIdentityProjectNumber: "123456789012",
@@ -145,11 +160,16 @@ func TestStreamWriterWorkloadIdentityFederation(t *testing.T) {
 	require.NotEmpty(t, fixture.ProjectNumber)
 	require.NotEmpty(t, fixture.WorkspaceID)
 	require.NotEmpty(t, fixture.AWSRoleARN)
+	require.NotEmpty(t, fixture.ServiceAccount.PoolID)
+	require.NotEmpty(t, fixture.ServiceAccount.ProviderID)
+	require.NotEmpty(t, fixture.ServiceAccount.TargetServiceAccount)
+	require.NotEmpty(t, fixture.FederatedIdentities.PoolID)
+	require.NotEmpty(t, fixture.FederatedIdentities.ProviderID)
 
 	// the dedicated role path: CI has static AWS keys, which the pod IRSA fallback would reject
 	t.Setenv("RUDDER_GCP_FEDERATION_AWS_ROLE_ARN", fixture.AWSRoleARN)
 	t.Setenv("AWS_CA_BUNDLE", "")
-	conf := config.New()
+	roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(config.New())
 
 	ctx := context.Background()
 	tableName := "pages"
@@ -174,7 +194,7 @@ func TestStreamWriterWorkloadIdentityFederation(t *testing.T) {
 		namespace := "bqstreamallevents_wiftest_" + whutils.RandHex()
 		cfg := destConfigFor(namespace, poolID, providerID, targetServiceAccount)
 
-		factory := NewTableStreamWriterFactory(conf, fixture.WorkspaceID, 10, 10*1024*1024).(*streamWriterFactoryImpl)
+		factory := newTableStreamWriterFactory(fixture.WorkspaceID, roleARN, region, 10, 10*1024*1024)
 		authOption, err := factory.authOption(ctx, cfg)
 		require.NoError(t, err)
 		bqClient, err := bigquery.NewClient(ctx, fixture.ProjectID, authOption)
@@ -210,23 +230,14 @@ func TestStreamWriterWorkloadIdentityFederation(t *testing.T) {
 	}
 
 	// rejectedForAnotherWorkspace checks that the pool rejects a workspace it was not granted to, and that the
-	// failure is retried rather than aborted. Credentials are exchanged lazily, so the rejection surfaces on the
-	// first Storage Write API call.
+	// failure is retried rather than aborted. Creating the managed stream is the first authenticated call.
 	rejectedForAnotherWorkspace := func(t *testing.T, poolID, providerID, targetServiceAccount string) {
 		t.Helper()
 		cfg := destConfigFor("bqstreamallevents_wiftest_"+whutils.RandHex(), poolID, providerID, targetServiceAccount)
-		factory := NewTableStreamWriterFactory(conf, "2zzzzzzzzzzzzzzzzzzzzzzzzzz", 10, 10*1024*1024)
+		factory := newTableStreamWriterFactory("2zzzzzzzzzzzzzzzzzzzzzzzzzz", roleARN, region, 10, 10*1024*1024)
 
-		tableStreamWriter, err := factory.NewTableStreamWriter(ctx, cfg, tableName, tableSchema)
-		if err == nil {
-			t.Cleanup(func() { _ = tableStreamWriter.Close() })
-			md, mdErr := descriptorForSchema(tableSchema)
-			require.NoError(t, mdErr)
-			encoded, encodeErr := encodeRows([]Row{{"id": "1", "received_at": "2025-01-02T03:04:05.000Z", "val": 10}}, md, tableSchema)
-			require.NoError(t, encodeErr)
-			err = tableStreamWriter.AppendRows(ctx, encoded)
-		}
-		require.Error(t, err)
+		_, err := factory.NewTableStreamWriter(ctx, cfg, tableName, tableSchema)
+		require.ErrorContains(t, err, "rejected by the attribute condition")
 		require.True(t, credentialFetchFailed(err), err.Error())
 		require.False(t, shouldAbort(cfg.AuthMethod, err), err.Error())
 	}
