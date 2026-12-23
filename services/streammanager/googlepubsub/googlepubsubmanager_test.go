@@ -8,11 +8,15 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/pubsub/v2"
 	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
+	"cloud.google.com/go/pubsub/v2/pstest"
 	"github.com/ory/dockertest/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -488,9 +492,9 @@ func TestGetError_DefaultCase(t *testing.T) {
 		expectedStatus int
 	}{
 		{
-			name:           "regular error should return 0 (codes.OK)",
+			name:           "regular error should return 500 (codes.Unknown)",
 			err:            fmt.Errorf("mock error"),
-			expectedStatus: 0,
+			expectedStatus: http.StatusInternalServerError,
 		},
 	}
 
@@ -523,6 +527,13 @@ func TestGetError(t *testing.T) {
 		{name: "resource exhausted", err: status.Error(codes.ResourceExhausted, "test"), want: http.StatusTooManyRequests},
 		{name: "internal", err: status.Error(codes.Internal, "test"), want: http.StatusInternalServerError},
 		{name: "unavailable", err: status.Error(codes.Unavailable, "test"), want: http.StatusServiceUnavailable},
+		{name: "unknown", err: status.Error(codes.Unknown, "test"), want: http.StatusInternalServerError},
+		{name: "invalid argument", err: status.Error(codes.InvalidArgument, "test"), want: http.StatusInternalServerError},
+		{name: "failed precondition", err: status.Error(codes.FailedPrecondition, "test"), want: http.StatusInternalServerError},
+		{name: "aborted", err: status.Error(codes.Aborted, "test"), want: http.StatusInternalServerError},
+		{name: "out of range", err: status.Error(codes.OutOfRange, "test"), want: http.StatusInternalServerError},
+		{name: "unimplemented", err: status.Error(codes.Unimplemented, "test"), want: http.StatusInternalServerError},
+		{name: "oversized message", err: fmt.Errorf("publishing: %w", pubsub.ErrOversizedMessage), want: http.StatusBadRequest},
 		{name: "data loss", err: status.Error(codes.DataLoss, "test"), want: http.StatusBadRequest},
 	}
 
@@ -532,6 +543,121 @@ func TestGetError(t *testing.T) {
 			require.Equal(t, tt.want, getError(tt.err))
 		})
 	}
+}
+
+func TestProduce_AttributeLimits(t *testing.T) {
+	producer := newFakeServerProducer(t, func(*pubsubpb.PublishRequest) error { return nil })
+
+	attributes := func(n int) map[string]string {
+		m := make(map[string]string, n)
+		for i := range n {
+			m[fmt.Sprintf("key-%d", i)] = "value"
+		}
+		return m
+	}
+
+	tests := []struct {
+		name        string
+		attributes  map[string]string
+		wantStatus  int
+		wantMessage string
+	}{
+		{name: "value at limit", attributes: map[string]string{"event": strings.Repeat("a", 1024)}, wantStatus: http.StatusOK},
+		{name: "value over limit", attributes: map[string]string{"event": strings.Repeat("a", 1025)}, wantStatus: http.StatusBadRequest, wantMessage: `attribute "event" value size is 1025 bytes, limit is 1024`},
+		{name: "multi-byte value over limit", attributes: map[string]string{"event": strings.Repeat("é", 513)}, wantStatus: http.StatusBadRequest, wantMessage: `attribute "event" value size is 1026 bytes, limit is 1024`},
+		{name: "key at limit", attributes: map[string]string{strings.Repeat("k", 256): "value"}, wantStatus: http.StatusOK},
+		{name: "key over limit", attributes: map[string]string{strings.Repeat("k", 257): "value"}, wantStatus: http.StatusBadRequest, wantMessage: "attribute key size is 257 bytes, limit is 256"},
+		{name: "reserved key prefix", attributes: map[string]string{"google_click_id": "value"}, wantStatus: http.StatusBadRequest, wantMessage: `attribute key "google_click_id" starts with the reserved prefix "goog"`},
+		{name: "reserved key prefix in different case", attributes: map[string]string{"Google_click_id": "value"}, wantStatus: http.StatusBadRequest, wantMessage: `attribute key "Google_click_id" starts with the reserved prefix "goog"`},
+		{name: "key shorter than reserved prefix", attributes: map[string]string{"goo": "value"}, wantStatus: http.StatusOK},
+		{name: "empty key", attributes: map[string]string{"": "value"}, wantStatus: http.StatusBadRequest, wantMessage: "attribute key is empty"},
+		{name: "reserved prefix inside key", attributes: map[string]string{"my_google_id": "value"}, wantStatus: http.StatusOK},
+		{name: "count at limit", attributes: attributes(100), wantStatus: http.StatusOK},
+		{name: "count over limit", attributes: attributes(101), wantStatus: http.StatusBadRequest, wantMessage: "message has 101 attributes, limit is 100"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload, err := jsonrs.Marshal(map[string]any{"topicId": topic, "message": "{}", "attributes": tt.attributes})
+			require.NoError(t, err)
+			statusCode, respStatus, responseMessage := producer.Produce(payload, nil)
+			require.Equal(t, tt.wantStatus, statusCode, responseMessage)
+			require.Equal(t, tt.wantStatus == http.StatusOK, respStatus == "Success", respStatus)
+			require.Contains(t, responseMessage, tt.wantMessage)
+		})
+	}
+}
+
+func TestProduce_InvalidMessageInBatch(t *testing.T) {
+	const batchSize = 2
+	produceBatch := func(t *testing.T, invalidAttribute string) (invalidStatus, validStatus int) {
+		t.Helper()
+		var requests atomic.Int64
+		producer := newFakeServerProducer(t, func(req *pubsubpb.PublishRequest) error {
+			requests.Add(1)
+			for _, m := range req.Messages {
+				if m.Attributes["event"] == "rejected" {
+					return status.Error(codes.InvalidArgument, "invalid message")
+				}
+			}
+			return nil
+		})
+		settings := &producer.client.topicMap[topic].PublishSettings
+		settings.CountThreshold = batchSize
+		settings.DelayThreshold = 2 * time.Second
+
+		var wg sync.WaitGroup
+		produce := func(event string, statusCode *int) {
+			wg.Go(func() {
+				payload := fmt.Sprintf(`{"topicId": %q, "message": {}, "attributes": {"event": %q}}`, topic, event)
+				*statusCode, _, _ = producer.Produce([]byte(payload), nil)
+			})
+		}
+		produce(invalidAttribute, &invalidStatus)
+		produce("valid", &validStatus)
+		wg.Wait()
+		require.EqualValues(t, 1, requests.Load(), "messages should be published in a single request")
+		return invalidStatus, validStatus
+	}
+
+	t.Run("message over the limits is aborted without affecting the valid one", func(t *testing.T) {
+		invalidStatus, validStatus := produceBatch(t, strings.Repeat("a", maxAttributeValueSize+1))
+		require.Equal(t, http.StatusBadRequest, invalidStatus)
+		require.Equal(t, http.StatusOK, validStatus)
+	})
+
+	t.Run("batch rejected by the server is retryable for all its messages", func(t *testing.T) {
+		invalidStatus, validStatus := produceBatch(t, "rejected")
+		require.Equal(t, http.StatusInternalServerError, invalidStatus)
+		require.Equal(t, http.StatusInternalServerError, validStatus)
+	})
+}
+
+// newFakeServerProducer creates a producer for an in-process Pub/Sub server, which fails the publish requests that
+// onPublish returns an error for.
+func newFakeServerProducer(t *testing.T, onPublish publishReactor) *GooglePubSubProducer {
+	t.Helper()
+	srv := pstest.NewServer(pstest.ServerReactorOption{FuncName: "Publish", Reactor: onPublish})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	producer, err := NewProducer(&backendconfig.DestinationT{Config: map[string]any{
+		"ProjectId":       projectId,
+		"EventToTopicMap": []map[string]string{{"to": topic}},
+		"TestConfig":      TestConfig{Endpoint: srv.Addr},
+	}}, common.Opts{Timeout: 30 * time.Second})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, producer.Close()) })
+	_, err = producer.client.pbs.TopicAdminClient.CreateTopic(t.Context(), &pubsubpb.Topic{
+		Name: fmt.Sprintf("projects/%s/topics/%s", projectId, topic),
+	})
+	require.NoError(t, err)
+	return producer
+}
+
+type publishReactor func(*pubsubpb.PublishRequest) error
+
+func (f publishReactor) React(req any) (handled bool, ret any, err error) {
+	err = f(req.(*pubsubpb.PublishRequest))
+	return err != nil, nil, err
 }
 
 // TestProducerNilClient_ErrorHandling tests behavior when client is nil

@@ -1,12 +1,18 @@
 package googlepubsub
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/pubsub/v2"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/rudderlabs/rudder-go-kit/googleutil"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -29,43 +35,7 @@ const (
 // account impersonation and federated identities, and checks that another workspace's
 // credentials are rejected with a retryable status.
 func TestIntegrationWorkloadIdentityFederation(t *testing.T) {
-	if os.Getenv(wifCredentialsKey) == "" {
-		if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
-			t.Fatalf("%s environment variable not set", wifCredentialsKey)
-		}
-		t.Skipf("%s environment variable not set", wifCredentialsKey)
-	}
-
-	var fixture struct {
-		ProjectID      string `json:"projectID"`
-		ProjectNumber  string `json:"projectNumber"`
-		WorkspaceID    string `json:"workspaceID"`
-		AWSRoleARN     string `json:"awsRoleARN"`
-		ServiceAccount struct {
-			PoolID               string `json:"poolID"`
-			ProviderID           string `json:"providerID"`
-			TargetServiceAccount string `json:"targetServiceAccount"`
-		} `json:"serviceAccount"`
-		FederatedIdentities struct {
-			PoolID     string `json:"poolID"`
-			ProviderID string `json:"providerID"`
-		} `json:"federatedIdentities"`
-	}
-	require.NoError(t, jsonrs.Unmarshal([]byte(os.Getenv(wifCredentialsKey)), &fixture))
-	require.NotEmpty(t, fixture.ProjectID)
-	require.NotEmpty(t, fixture.ProjectNumber)
-	require.NotEmpty(t, fixture.WorkspaceID)
-	require.NotEmpty(t, fixture.AWSRoleARN)
-	require.NotEmpty(t, fixture.ServiceAccount.PoolID)
-	require.NotEmpty(t, fixture.ServiceAccount.ProviderID)
-	require.NotEmpty(t, fixture.ServiceAccount.TargetServiceAccount)
-	require.NotEmpty(t, fixture.FederatedIdentities.PoolID)
-	require.NotEmpty(t, fixture.FederatedIdentities.ProviderID)
-
-	// CI assumes this role with static AWS keys from the default credential chain, as the
-	// BigQuery integration test does.
-	t.Setenv("RUDDER_GCP_FEDERATION_AWS_ROLE_ARN", fixture.AWSRoleARN)
-	t.Setenv("AWS_CA_BUNDLE", "")
+	fixture := loadWIFFixture(t)
 
 	tests := []struct {
 		name                 string
@@ -138,4 +108,103 @@ func TestIntegrationWorkloadIdentityFederation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIntegrationInvalidAttributes checks the Pub/Sub behaviour that our error handling relies on: it rejects messages
+// with invalid attributes, along with the valid messages of the same request. It publishes with the client directly,
+// since the producer refuses such messages. No message gets published to the topic.
+func TestIntegrationInvalidAttributes(t *testing.T) {
+	fixture := loadWIFFixture(t)
+	producer, err := NewProducer(&backendconfig.DestinationT{
+		WorkspaceID: fixture.WorkspaceID,
+		Config: map[string]any{
+			"projectId":                            fixture.ProjectID,
+			"authMethod":                           googleutil.AuthMethodWorkloadIdentityFederation,
+			"workloadIdentityProjectNumber":        fixture.ProjectNumber,
+			"workloadIdentityPoolId":               fixture.ServiceAccount.PoolID,
+			"workloadIdentityProviderId":           fixture.ServiceAccount.ProviderID,
+			"workloadIdentityTargetServiceAccount": fixture.ServiceAccount.TargetServiceAccount,
+			"eventToTopicMap":                      []map[string]string{{"to": wifTestTopic}},
+		},
+	}, common.Opts{Timeout: time.Minute})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, producer.Close()) })
+	publisher := producer.client.topicMap[wifTestTopic]
+	publisher.PublishSettings.CountThreshold = 2 // each case publishes an invalid and a valid message in one request
+	publisher.PublishSettings.DelayThreshold = 10 * time.Second
+
+	tooManyAttributes := make(map[string]string, maxAttributes+1)
+	for i := range maxAttributes + 1 {
+		tooManyAttributes[fmt.Sprintf("key-%d", i)] = "value"
+	}
+	tests := []struct {
+		name       string
+		attributes map[string]string
+	}{
+		{name: "value over limit", attributes: map[string]string{"event": strings.Repeat("a", maxAttributeValueSize+1)}},
+		{name: "key over limit", attributes: map[string]string{strings.Repeat("k", maxAttributeKeySize+1): "value"}},
+		{name: "count over limit", attributes: tooManyAttributes},
+		{name: "reserved key prefix", attributes: map[string]string{"google_click_id": "value"}},
+		{name: "empty key", attributes: map[string]string{"": "value"}},
+		{name: "reserved key prefix capitalized", attributes: map[string]string{"Google_click_id": "value"}},
+		{name: "reserved key prefix in mixed case", attributes: map[string]string{"gOOgle_click_id": "value"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			invalid := publisher.Publish(ctx, &pubsub.Message{Data: []byte("{}"), Attributes: tc.attributes})
+			valid := publisher.Publish(ctx, &pubsub.Message{Data: []byte("{}"), Attributes: map[string]string{"event": "valid"}})
+
+			_, invalidErr := invalid.Get(ctx)
+			_, validErr := valid.Get(ctx)
+			require.Equal(t, codes.InvalidArgument, status.Code(invalidErr), "invalid message: %v", invalidErr)
+			require.Equal(t, codes.InvalidArgument, status.Code(validErr), "valid message: %v", validErr)
+			require.Equal(t, http.StatusInternalServerError, getError(validErr))
+		})
+	}
+}
+
+type wifFixture struct {
+	ProjectID      string `json:"projectID"`
+	ProjectNumber  string `json:"projectNumber"`
+	WorkspaceID    string `json:"workspaceID"`
+	AWSRoleARN     string `json:"awsRoleARN"`
+	ServiceAccount struct {
+		PoolID               string `json:"poolID"`
+		ProviderID           string `json:"providerID"`
+		TargetServiceAccount string `json:"targetServiceAccount"`
+	} `json:"serviceAccount"`
+	FederatedIdentities struct {
+		PoolID     string `json:"poolID"`
+		ProviderID string `json:"providerID"`
+	} `json:"federatedIdentities"`
+}
+
+func loadWIFFixture(t *testing.T) wifFixture {
+	t.Helper()
+	if os.Getenv(wifCredentialsKey) == "" {
+		if os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
+			t.Fatalf("%s environment variable not set", wifCredentialsKey)
+		}
+		t.Skipf("%s environment variable not set", wifCredentialsKey)
+	}
+
+	var fixture wifFixture
+	require.NoError(t, jsonrs.Unmarshal([]byte(os.Getenv(wifCredentialsKey)), &fixture))
+	require.NotEmpty(t, fixture.ProjectID)
+	require.NotEmpty(t, fixture.ProjectNumber)
+	require.NotEmpty(t, fixture.WorkspaceID)
+	require.NotEmpty(t, fixture.AWSRoleARN)
+	require.NotEmpty(t, fixture.ServiceAccount.PoolID)
+	require.NotEmpty(t, fixture.ServiceAccount.ProviderID)
+	require.NotEmpty(t, fixture.ServiceAccount.TargetServiceAccount)
+	require.NotEmpty(t, fixture.FederatedIdentities.PoolID)
+	require.NotEmpty(t, fixture.FederatedIdentities.ProviderID)
+
+	// CI assumes this role with static AWS keys from the default credential chain, as the
+	// BigQuery integration test does.
+	t.Setenv("RUDDER_GCP_FEDERATION_AWS_ROLE_ARN", fixture.AWSRoleARN)
+	t.Setenv("AWS_CA_BUNDLE", "")
+	return fixture
 }
