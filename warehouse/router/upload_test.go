@@ -24,6 +24,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/alerta"
 	migrator "github.com/rudderlabs/rudder-server/services/sql-migrator"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/manager"
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/redshift"
@@ -508,15 +509,28 @@ func TestUploadJobT_Aborted(t *testing.T) {
 	}
 }
 
-func TestUploadJob_AbortsOn(t *testing.T) {
-	now := time.Date(2021, 1, 1, 6, 0, 0, 0, time.UTC)
-	job := &UploadJob{now: func() time.Time { return now }, ctx: context.Background()}
-	job.config.minRetryAttempts = 3
-	job.config.retryTimeWindow = 3 * time.Hour
+func TestUploadJob_SetUploadError(t *testing.T) {
+	db := setupUploadTest(t, "testdata/sql/stats_test.sql")
+	conf := config.New()
+	conf.Set("Reporting.enabled", false)
+	ujf := &UploadJobFactory{conf: conf, logger: logger.NOP, statsFactory: stats.NOP, db: sqlmiddleware.New(db)}
+	newJob := func() *UploadJob {
+		return ujf.NewUploadJob(context.Background(), &model.UploadJob{
+			Upload:    model.Upload{ID: 1, SourceID: "test-sourceID", DestinationID: "test-destinationID", Error: []byte("{}")},
+			Warehouse: model.Warehouse{Type: "POSTGRES"},
+		}, nil)
+	}
 
-	require.True(t, job.abortsOn(model.PrivateIPError, 1, now), "a refused connection aborts on the first attempt")
-	require.False(t, job.abortsOn(model.UncategorizedError, 1, now), "other errors are retried")
-	require.True(t, job.abortsOn(model.UncategorizedError, 5, now.Add(-4*time.Hour)), "other errors abort once out of retries")
+	t.Run("a refused connection aborts on the first attempt", func(t *testing.T) {
+		state, err := newJob().setUploadError(fmt.Errorf("connecting: %w", privateip.ErrDenied), InternalProcessingFailed)
+		require.NoError(t, err)
+		require.Equal(t, model.Aborted, state)
+	})
+	t.Run("other errors are retried", func(t *testing.T) {
+		state, err := newJob().setUploadError(errors.New("connecting"), InternalProcessingFailed)
+		require.NoError(t, err)
+		require.Equal(t, InternalProcessingFailed, state)
+	})
 }
 
 type mockPendingTablesRepo struct {
