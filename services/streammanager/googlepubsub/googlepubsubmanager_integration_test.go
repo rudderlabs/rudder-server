@@ -146,7 +146,8 @@ func TestIntegrationInvalidAttributes(t *testing.T) {
 		{name: "count over limit", attributes: tooManyAttributes},
 		{name: "reserved key prefix", attributes: map[string]string{"google_click_id": "value"}},
 		{name: "empty key", attributes: map[string]string{"": "value"}},
-		{name: "reserved key prefix in different case", attributes: map[string]string{"Google_click_id": "value"}},
+		{name: "reserved key prefix capitalized", attributes: map[string]string{"Google_click_id": "value"}},
+		{name: "reserved key prefix in mixed case", attributes: map[string]string{"gOOgle_click_id": "value"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

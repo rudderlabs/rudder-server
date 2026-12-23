@@ -40,7 +40,7 @@ const (
 	maxAttributes              = 100
 	maxAttributeKeySize        = 256
 	maxAttributeValueSize      = 1024
-	reservedAttributeKeyPrefix = "goog"
+	reservedAttributeKeyPrefix = "goog" // case-insensitive
 )
 
 type PubSubConfig struct {
@@ -320,10 +320,13 @@ func validateAttributes(attributes map[string]string) error {
 		return fmt.Errorf("message has %d attributes, limit is %d", len(attributes), maxAttributes)
 	}
 	for k, v := range attributes {
+		if k == "" {
+			return errors.New("attribute key is empty")
+		}
 		if len(k) > maxAttributeKeySize {
 			return fmt.Errorf("attribute key size is %d bytes, limit is %d", len(k), maxAttributeKeySize)
 		}
-		if strings.HasPrefix(k, reservedAttributeKeyPrefix) {
+		if len(k) >= len(reservedAttributeKeyPrefix) && strings.EqualFold(k[:len(reservedAttributeKeyPrefix)], reservedAttributeKeyPrefix) {
 			return fmt.Errorf("attribute key %q starts with the reserved prefix %q", k, reservedAttributeKeyPrefix)
 		}
 		if len(v) > maxAttributeValueSize {
