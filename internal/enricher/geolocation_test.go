@@ -525,3 +525,32 @@ func equalFiles(t *testing.T, filepath1, filepath2 string) {
 
 	require.True(t, bytes.Equal(byt1, byt2))
 }
+
+func TestGeolocationEnrichment_ProviderSelection(t *testing.T) {
+	var (
+		defaultLog   = logger.NewLogger()
+		defaultStats = stats.Default
+	)
+
+	t.Run("unsupported provider returns error", func(t *testing.T) {
+		t.Parallel()
+
+		c := config.New()
+		c.Set("Geolocation.provider", "unknown-provider")
+
+		_, err := NewGeoEnricher(c, defaultLog, defaultStats)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "unsupported geolocation provider")
+	})
+
+	t.Run("ip2location provider with missing local dbPath returns ErrInvalidDatabase", func(t *testing.T) {
+		t.Parallel()
+
+		c := config.New()
+		c.Set("Geolocation.provider", ProviderIP2Location)
+		c.Set("Geolocation.ip2location.dbPath", "/nonexistent/IP2LOCATION-LITE-DB11.BIN")
+
+		_, err := NewGeoEnricher(c, defaultLog, defaultStats)
+		require.ErrorIs(t, err, geolocation.ErrInvalidDatabase)
+	})
+}

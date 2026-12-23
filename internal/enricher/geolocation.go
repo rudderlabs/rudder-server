@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/samber/lo"
 
@@ -24,6 +25,9 @@ const (
 	ERR_INVALID_IP    = "invalid_ip"
 	ERR_EMPTY_IP      = "empty_ip"
 	ERR_LOCATE_FAILED = "locate_failed"
+
+	ProviderMaxMind     = "maxmind"
+	ProviderIP2Location = "ip2location"
 )
 
 type Geolocation struct {
@@ -45,14 +49,35 @@ type geoEnricher struct {
 func NewGeoEnricher(conf *config.Config, log logger.Logger, statClient stats.Stats) (PipelineEnricher, error) {
 	log.Infon("Setting up new event geo enricher")
 
-	dbPath, err := downloadMaxmindDB(context.Background(), conf, log)
-	if err != nil {
-		return nil, fmt.Errorf("downloading instance of maxmind db: %w", err)
-	}
+	provider := strings.ToLower(strings.TrimSpace(conf.GetStringVar(ProviderMaxMind, "Geolocation.provider")))
 
-	fetcher, err := geolocation.NewMaxmindDBReader(dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("creating new instance of maxmind's geolocation db reader: %w", err)
+	var fetcher geolocation.GeoFetcher
+	switch provider {
+	case "", ProviderMaxMind:
+		dbPath, err := downloadGeoDB(context.Background(), conf, log, "geolite2City.mmdb")
+		if err != nil {
+			return nil, fmt.Errorf("downloading instance of maxmind db: %w", err)
+		}
+		fetcher, err = geolocation.NewMaxmindDBReader(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("creating new instance of maxmind's geolocation db reader: %w", err)
+		}
+	case ProviderIP2Location:
+		dbPath := conf.GetStringVar("", "Geolocation.ip2location.dbPath")
+		if dbPath == "" {
+			var err error
+			dbPath, err = downloadGeoDB(context.Background(), conf, log, "IP2LOCATION-LITE-DB11.BIN")
+			if err != nil {
+				return nil, fmt.Errorf("downloading instance of ip2location db: %w", err)
+			}
+		}
+		var err error
+		fetcher, err = geolocation.NewIP2LocationDBReader(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("creating new instance of ip2location geolocation db reader: %w", err)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported geolocation provider: %q", provider)
 	}
 
 	return &geoEnricher{
@@ -149,11 +174,16 @@ func (e *geoEnricher) Close() error {
 	return nil
 }
 
-// downloadMaxmindDB downloads database file from upstream s3 and stores it in
-// a specified location. Download is skipped if the file already exists in the expected path.
+// downloadMaxmindDB downloads the MaxMind database file from upstream s3.
 func downloadMaxmindDB(ctx context.Context, conf *config.Config, log logger.Logger) (string, error) {
+	return downloadGeoDB(ctx, conf, log, "geolite2City.mmdb")
+}
+
+// downloadGeoDB downloads database file from upstream s3 and stores it in
+// a specified location. Download is skipped if the file already exists in the expected path.
+func downloadGeoDB(ctx context.Context, conf *config.Config, log logger.Logger, defaultDBKey string) (string, error) {
 	var (
-		dbKey            = conf.GetStringVar("geolite2City.mmdb", "Geolocation.db.key")
+		dbKey            = conf.GetStringVar(defaultDBKey, "Geolocation.db.key")
 		bucket           = conf.GetStringVar("rudderstack-geolocation", "Geolocation.db.storage.bucket")
 		region           = conf.GetStringVar("us-east-1", "Geolocation.db.storage.region")
 		endpoint         = conf.GetStringVar("", "Geolocation.db.storage.endpoint")
