@@ -419,3 +419,21 @@ func testTimeoutWithConfig(t *testing.T, testConfig *TestConfig) {
 	require.Equal(t, "Failure", respStatus)
 	require.Contains(t, responseMessage, "context deadline exceeded")
 }
+
+func TestNewProducer_TokenURI(t *testing.T) {
+	dest := &backendconfig.DestinationT{
+		DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "GOOGLESHEETS"},
+		Config:                map[string]any{"credentials": `{"type":"service_account","token_uri":"https://attacker.example/token"}`},
+	}
+	newConf := func(mode string) *config.Config {
+		conf := config.New()
+		conf.Set("Google.tokenURIMode", mode)
+		return conf
+	}
+
+	_, err := newProducer(config.New(), stats.NOP, dest, common.Opts{})
+	require.NotErrorIs(t, err, testconfig.ErrTokenURI, "off by default")
+
+	_, err = newProducer(newConf("block"), stats.NOP, dest, common.Opts{})
+	require.ErrorIs(t, err, testconfig.ErrTokenURI)
+}

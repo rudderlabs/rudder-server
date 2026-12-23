@@ -57,8 +57,7 @@ func TestCheckServiceAccountKey(t *testing.T) {
 			blocked bool
 		}{
 			"off by default":                       {config.New(), false},
-			"falls back to FileManager":            {newConf("FileManager.testConfigMode", "block"), true},
-			"own key overrides FileManager":        {newConf("FileManager.testConfigMode", "block", "Google.tokenURIMode", "off"), false},
+			"FileManager mode doesn't apply":       {newConf("FileManager.testConfigMode", "block"), false},
 			"destination type overrides own key":   {newConf("Google.tokenURIMode", "block", "Google.BQ.tokenURIMode", "off"), false},
 			"destination type alone":               {newConf("Google.BQ.tokenURIMode", "block"), true},
 			"other destination type doesn't apply": {newConf("Google.GOOGLESHEETS.tokenURIMode", "block"), false},

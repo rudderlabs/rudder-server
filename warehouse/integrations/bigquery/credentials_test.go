@@ -73,7 +73,7 @@ func TestCredentialsTokenURI(t *testing.T) {
 
 	conf := config.New()
 	require.NotErrorIs(t, connect(conf), testconfig.ErrBlocked)
-	conf.Set("FileManager.testConfigMode", "block")
+	conf.Set("Google.tokenURIMode", "block")
 	require.ErrorIs(t, connect(conf), testconfig.ErrBlocked)
 }
 

@@ -33,8 +33,8 @@ var googleTokenURIs = map[string]struct{}{
 // CheckServiceAccountKey checks a Google service account key before a client uses it: it must be a service account
 // key (see googleutil.CompatibleServiceAccountJSON), and its token_uri must be one of Google's, because the client
 // posts a signed assertion there, follows its redirects and returns the response in its error. The token_uri is
-// checked in the mode read from Google.<d.Type>.tokenURIMode, Google.tokenURIMode, then FileManager.testConfigMode;
-// in block mode it returns ErrTokenURI.
+// checked in the mode read from Google.<d.Type>.tokenURIMode, then Google.tokenURIMode; in block mode it returns
+// ErrTokenURI.
 func CheckServiceAccountKey(conf *config.Config, s stats.Stats, d Dest, key []byte) error {
 	if err := googleutil.CompatibleServiceAccountJSON(key); err != nil {
 		return err
@@ -43,7 +43,7 @@ func CheckServiceAccountKey(conf *config.Config, s stats.Stats, d Dest, key []by
 }
 
 func checkTokenURI(conf *config.Config, s stats.Stats, d Dest, key []byte) error {
-	m := modeFor(conf, "Google."+d.Type+".tokenURIMode", "Google.tokenURIMode", "FileManager.testConfigMode")
+	m := modeFor(conf, "Google."+d.Type+".tokenURIMode", "Google.tokenURIMode")
 	if m == modeOff {
 		return nil
 	}

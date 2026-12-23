@@ -102,6 +102,11 @@ func TestCheckObjectStorage(t *testing.T) {
 	})
 
 	t.Run("GCS token_uri", func(t *testing.T) {
+		tokenConf := func(mode string) *config.Config {
+			conf := config.New()
+			conf.Set("Google.tokenURIMode", mode)
+			return conf
+		}
 		for name, tc := range map[string]struct {
 			credentials any
 			blocked     bool
@@ -122,9 +127,10 @@ func TestCheckObjectStorage(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				cfg := map[string]any{"bucketName": "b", "credentials": tc.credentials}
 				require.NoError(t, testconfig.CheckObjectStorage(config.New(), stats.NOP, dest, "GCS", cfg), "off by default")
-				require.NoError(t, testconfig.CheckObjectStorage(newConf("report"), stats.NOP, dest, "GCS", cfg))
+				require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), stats.NOP, dest, "GCS", cfg), "FileManager mode doesn't apply")
+				require.NoError(t, testconfig.CheckObjectStorage(tokenConf("report"), stats.NOP, dest, "GCS", cfg))
 
-				err := testconfig.CheckObjectStorage(newConf("block"), stats.NOP, dest, "GCS", cfg)
+				err := testconfig.CheckObjectStorage(tokenConf("block"), stats.NOP, dest, "GCS", cfg)
 				if tc.blocked {
 					require.ErrorIs(t, err, testconfig.ErrBlocked)
 					require.NotContains(t, err.Error(), "attacker")
@@ -135,7 +141,7 @@ func TestCheckObjectStorage(t *testing.T) {
 		}
 
 		cfg := map[string]any{"bucketName": "b", "credentials": `{"token_uri":"https://attacker.example/token"}`}
-		require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), stats.NOP, dest, "S3", cfg), "only GCS uses the key")
+		require.NoError(t, testconfig.CheckObjectStorage(tokenConf("block"), stats.NOP, dest, "S3", cfg), "only GCS uses the key")
 	})
 
 	t.Run("provider setting overrides the global one", func(t *testing.T) {

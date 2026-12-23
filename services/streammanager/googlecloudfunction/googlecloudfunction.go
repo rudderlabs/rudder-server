@@ -98,7 +98,11 @@ func getFunctionConfig(fnConfig Config) *Config {
 }
 
 // NewProducer creates a producer based on destination config
-func NewProducer(destination *backendconfig.DestinationT, _ common.Opts) (*GoogleCloudFunctionProducer, error) {
+func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*GoogleCloudFunctionProducer, error) {
+	return newProducer(config.Default, stats.Default, destination, o)
+}
+
+func newProducer(conf *config.Config, stat stats.Stats, destination *backendconfig.DestinationT, _ common.Opts) (*GoogleCloudFunctionProducer, error) {
 	var fnConfig Config
 	jsonConfig, err := jsonrs.Marshal(destination.Config)
 	if err != nil {
@@ -112,12 +116,12 @@ func NewProducer(destination *backendconfig.DestinationT, _ common.Opts) (*Googl
 	client := &GoogleCloudFunctionClientImpl{}
 	destConfig := getFunctionConfig(fnConfig)
 	if destConfig.RequireAuthentication {
-		if err := testconfig.CheckServiceAccountKey(config.Default, stats.Default, testconfig.DestOf(destination), []byte(destConfig.Credentials)); err != nil {
+		if err := testconfig.CheckServiceAccountKey(conf, stat, testconfig.DestOf(destination), []byte(destConfig.Credentials)); err != nil {
 			return nil, fmt.Errorf("[GoogleCloudFunction] incompatible credentials: %w", err)
 		}
 	}
 
-	transport, err := privateip.NewTransport(config.Default, destination.DestinationDefinition.Name)
+	transport, err := privateip.NewTransport(conf, destination.DestinationDefinition.Name)
 	if err != nil {
 		return nil, fmt.Errorf("[GoogleCloudFunction] creating transport: %w", err)
 	}

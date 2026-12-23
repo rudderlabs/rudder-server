@@ -84,6 +84,10 @@ func init() {
 }
 
 func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*BQStreamProducer, error) {
+	return newProducer(config.Default, stats.Default, destination, o)
+}
+
+func newProducer(conf *config.Config, stat stats.Stats, destination *backendconfig.DestinationT, o common.Opts) (*BQStreamProducer, error) {
 	var destConf Config
 	jsonConfig, err := jsonrs.Marshal(destination.Config)
 	if err != nil {
@@ -99,10 +103,10 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*BQStr
 	opts := []option.ClientOption{option.WithScopes(scopes...)}
 	if !googleutil.ShouldSkipCredentialsInit(destConf.Credentials) {
 		confCreds := []byte(destConf.Credentials)
-		if err = testconfig.CheckServiceAccountKey(config.Default, stats.Default, testconfig.DestOf(destination), confCreds); err != nil {
+		if err = testconfig.CheckServiceAccountKey(conf, stat, testconfig.DestOf(destination), confCreds); err != nil {
 			return nil, createErr(err, "incompatible credentials")
 		}
-		creds, err := newCredentials(confCreds, destType, scopes)
+		creds, err := newCredentials(conf, confCreds, destType, scopes)
 		if err != nil {
 			return nil, createErr(err, "error while creating credentials")
 		}
@@ -113,8 +117,8 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*BQStr
 	// compresses the streaming insert request bodies over the wire; the BigQuery
 	// insertAll endpoint accepts gzipped bodies via Content-Encoding: gzip
 	// (see https://github.com/googleapis/google-cloud-go/issues/1919).
-	compress := config.GetBoolVar(false, "Router.BQSTREAM.enableCompression")
-	dialer := privateip.NewDialer(config.Default, destType)
+	compress := conf.GetBoolVar(false, "Router.BQSTREAM.enableCompression")
+	dialer := privateip.NewDialer(conf, destType)
 	httpClient, err := newHTTPClient(ctx, dialer, compress, opts...)
 	if err != nil {
 		return nil, createErr(err, "error while creating http client")
@@ -130,8 +134,8 @@ func NewProducer(destination *backendconfig.DestinationT, o common.Opts) (*BQStr
 // newCredentials builds service account credentials whose token requests dial through the private IP guard.
 // Tokens are fetched from the key's token_uri, which comes from the destination config like any other
 // destination URL.
-func newCredentials(confCreds []byte, destType string, scopes []string) (*auth.Credentials, error) {
-	tokenTransport, err := privateip.NewTransport(config.Default, destType)
+func newCredentials(conf *config.Config, confCreds []byte, destType string, scopes []string) (*auth.Credentials, error) {
+	tokenTransport, err := privateip.NewTransport(conf, destType)
 	if err != nil {
 		return nil, err
 	}

@@ -4,7 +4,7 @@
 //     then FileManager.testConfigMode, where PROVIDER is the object storage provider (S3, GCS, AZURE_BLOB, ...).
 //   - Destination field checks (CheckField) use Router.<destType>.testConfigMode, then Router.testConfigMode.
 //   - Google service account key checks (CheckServiceAccountKey, and the key of a GCS storage config) use
-//     Google.<destType>.tokenURIMode, then Google.tokenURIMode, then FileManager.testConfigMode.
+//     Google.<destType>.tokenURIMode, then Google.tokenURIMode.
 //
 // The modes are:
 //   - off (default): nothing is checked, logged or counted.
