@@ -29,6 +29,7 @@ import (
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/filemanager"
+	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	kithelper "github.com/rudderlabs/rudder-go-kit/testhelper"
@@ -49,6 +50,8 @@ import (
 	"github.com/rudderlabs/rudder-server/warehouse/validations"
 )
 
+const testS3Key = "TEST_S3_DATALAKE_CREDENTIALS"
+
 func TestIntegration(t *testing.T) {
 	if os.Getenv("SLOW") != "1" {
 		t.Skip("Skipping tests. Add 'SLOW=1' env var to run test.")
@@ -57,6 +60,17 @@ func TestIntegration(t *testing.T) {
 	misc.Init()
 	validations.Init()
 	whutils.Init()
+
+	// rudder storage is always AWS S3, so MinIO cannot stand in for it: only its case needs the secret
+	s3Secret := os.Getenv(testS3Key)
+	s3SecretSet := s3Secret != ""
+	if !s3SecretSet && os.Getenv("FORCE_RUN_INTEGRATION_TESTS") == "true" {
+		t.Fatalf("%s environment variable not set", testS3Key)
+	}
+	var s3Credentials struct{ Bucket, AccessKeyID, AccessKey string }
+	if s3SecretSet {
+		require.NoError(t, jsonrs.Unmarshal([]byte(s3Secret), &s3Credentials))
+	}
 
 	// The single node server needs 25.3+ for native JSON. The cluster runs on
 	// the go-kit ClickHouse resource instead of a compose file.
@@ -100,23 +114,25 @@ func TestIntegration(t *testing.T) {
 	uuidTSSQL := "formatDateTime(uuid_ts, '%Y-%m-%d')"
 
 	t.Run("Events flow (single mode)", func(t *testing.T) {
+		verifyDefaultPartition := func(t *testing.T, db *sql.DB) {
+			t.Helper()
+			rows := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(
+				`SELECT partition_key FROM system.tables WHERE database = '%s' AND name = 'identifies';`, database,
+			))
+			require.Len(t, rows, 1)
+			require.Len(t, rows[0], 1)
+			require.Equal(t, "toDate(received_at)", rows[0][0])
+		}
+
 		testCases := []struct {
 			name            string
 			configOverride  map[string]any
 			verifyPartition func(t *testing.T, db *sql.DB)
 		}{
 			{
-				name:           "No Partition Type specified",
-				configOverride: map[string]any{},
-				verifyPartition: func(t *testing.T, db *sql.DB) {
-					t.Helper()
-					rows := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(
-						`SELECT partition_key FROM system.tables WHERE database = '%s' AND name = 'identifies';`, database,
-					))
-					require.Len(t, rows, 1)
-					require.Len(t, rows[0], 1)
-					require.Equal(t, "toDate(received_at)", rows[0][0])
-				},
+				name:            "No Partition Type specified",
+				configOverride:  map[string]any{},
+				verifyPartition: verifyDefaultPartition,
 			},
 			{
 				name: "Partition Type: day",
@@ -178,10 +194,21 @@ func TestIntegration(t *testing.T) {
 					require.Equal(t, "toStartOfQuarter(received_at)", rows[0][0])
 				},
 			},
+			{
+				name: "Rudder storage with limited credentials",
+				configOverride: map[string]any{
+					"useRudderStorage": true,
+					"bucketProvider":   whutils.S3,
+				},
+				verifyPartition: verifyDefaultPartition,
+			},
 		}
 
 		for _, tc := range testCases {
 			t.Run(tc.name, func(t *testing.T) {
+				if tc.configOverride["useRudderStorage"] == true && !s3SecretSet {
+					t.Skipf("Skipping %s as %s is not set", t.Name(), testS3Key)
+				}
 				c := testcompose.New(t, compose.FilePaths([]string{clickhouseCompose, "../testdata/docker-compose.jobsdb.yml", "../testdata/docker-compose.minio.yml", "../testdata/docker-compose.transformer.yml"}))
 				c.Start(context.Background())
 				httpPort, err := kithelper.GetFreePort()
@@ -269,6 +296,11 @@ func TestIntegration(t *testing.T) {
 
 				t.Setenv("RSERVER_WAREHOUSE_CLICKHOUSE_MAX_PARALLEL_LOADS", "8")
 				t.Setenv("RSERVER_WAREHOUSE_CLICKHOUSE_SLOW_QUERY_THRESHOLD", "0s")
+				if tc.configOverride["useRudderStorage"] == true {
+					// only the S3 engine hands credentials to ClickHouse
+					t.Setenv("RSERVER_WAREHOUSE_CLICKHOUSE_S3_ENGINE_ENABLED_WORKSPACE_IDS", workspaceID)
+					whth.LimitRudderStorageCredentials(t, s3Credentials.Bucket, s3Credentials.AccessKeyID, s3Credentials.AccessKey)
+				}
 
 				whth.BootstrapSvc(t, workspaceConfig, httpPort, jobsDBPort)
 
@@ -290,6 +322,7 @@ func TestIntegration(t *testing.T) {
 					"endPoint":         minioEndpoint,
 					"useRudderStorage": false,
 				}
+				maps.Copy(conf, tc.configOverride)
 
 				t.Log("verifying test case 1")
 				ts1 := whth.TestConfig{
@@ -1093,7 +1126,7 @@ func TestIntegration(t *testing.T) {
 					// of the same shape for its own users and validates the
 					// token on the way back in, so the fourth argument of the s3
 					// table function is covered without leaving the compose.
-					chv2.TemporaryS3Cred = func(*backendconfig.DestinationT) (string, string, string, error) {
+					chv2.TemporaryS3Cred = func(*backendconfig.DestinationT, string, ...string) (string, string, string, error) {
 						return minioTemporaryCredentials()
 					}
 				}

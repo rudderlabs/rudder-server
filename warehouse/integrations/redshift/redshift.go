@@ -617,20 +617,14 @@ func (rs *Redshift) copyIntoLoadTable(
 	stagingTableName string,
 	strKeys []string,
 ) error {
-	var tempAccessKeyId, tempSecretAccessKey, token string
-	var err error
-	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination)
+	// all load files of a table in an upload share one folder, so one of them is enough for the credentials
+	objectLocation, err := rs.Uploader.GetSampleLoadFileLocation(ctx, tableName)
 	if err != nil {
-		return fmt.Errorf("getting temporary s3 credentials: %w", err)
+		return fmt.Errorf("getting sample load file location: %w", err)
 	}
-
 	var manifestSQL, s3Location, region string
+	var manifestLocations []string
 	if rs.config.loadByFolderPath {
-		objectLocation, err := rs.Uploader.GetSampleLoadFileLocation(ctx, tableName)
-		if err != nil {
-			return fmt.Errorf("getting sample load file location: %w", err)
-		}
-
 		s3Location, region = warehouseutils.GetS3Location(objectLocation)
 		if region == "" {
 			region = "us-east-1"
@@ -643,10 +637,16 @@ func (rs *Redshift) copyIntoLoadTable(
 		if err != nil {
 			return fmt.Errorf("generating manifest: %w", err)
 		}
+		manifestLocations = []string{manifestLocation}
 		s3Location, region = warehouseutils.GetS3Location(manifestLocation)
 		if region == "" {
 			region = "us-east-1"
 		}
+	}
+
+	tempAccessKeyId, tempSecretAccessKey, token, err := warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination, objectLocation, manifestLocations...)
+	if err != nil {
+		return fmt.Errorf("getting temporary s3 credentials: %w", err)
 	}
 
 	sortedColumnNames := warehouseutils.JoinWithFormatting(strKeys, func(_ int, name string) string {
@@ -1437,7 +1437,7 @@ func (rs *Redshift) Connect(ctx context.Context, warehouse model.Warehouse) (cli
 
 func (rs *Redshift) TestLoadTable(ctx context.Context, location, tableName string, _ map[string]any, format string) (err error) {
 	var tempAccessKeyId, tempSecretAccessKey, token string
-	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination)
+	tempAccessKeyId, tempSecretAccessKey, token, err = warehouseutils.GetTemporaryS3Cred(&rs.Warehouse.Destination, location)
 	if err != nil {
 		rs.logger.Errorn("RS: Failed to create temp credentials before copying",
 			logger.NewStringField(logfield.TableName, tableName),

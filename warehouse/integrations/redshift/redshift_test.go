@@ -157,6 +157,30 @@ func TestIntegration(t *testing.T) {
 		userIDFormat := "userId_rs"
 		userIDSQL := "SUBSTRING(user_id from 1 for 9)"
 		uuidTSSQL := "TO_CHAR(uuid_ts, 'YYYY-MM-DD')"
+		rudderStorageVerifySchema := func(t *testing.T, db *sql.DB, namespace string) {
+			t.Helper()
+			schema := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT table_name, column_name, data_type FROM INFORMATION_SCHEMA.COLUMNS WHERE table_schema = '%s';`, namespace))
+			require.Equal(t, expectedUploadJobSchema, whth.ConvertRecordsToSchema(schema))
+		}
+		rudderStorageVerifyRecords := func(t *testing.T, db *sql.DB, sourceID, destinationID, namespace, jobRunID, taskRunID string) {
+			t.Helper()
+			identifiesRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT %s, %s, context_traits_logins, _as, name, logins, email, original_timestamp, context_ip, context_traits_as, "timestamp", received_at, context_destination_type, sent_at, context_source_type, context_traits_between, context_source_id, context_traits_name, context_request_ip, _between, context_traits_email, context_destination_id, id FROM %q.%q ORDER BY id;`, userIDSQL, uuidTSSQL, namespace, "identifies"))
+			require.ElementsMatch(t, identifiesRecords, whth.UploadJobIdentifiesRecords(userIDFormat, sourceID, destinationID, destType))
+			usersRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT context_source_id, context_destination_type, context_request_ip, context_traits_name, context_traits_between, _as, logins, sent_at, context_traits_logins, context_ip, _between, context_traits_email, "timestamp", context_destination_id, email, context_traits_as, context_source_type, substring(id from 1 for 9), %s, received_at, name, original_timestamp FROM %q.%q ORDER BY id;`, uuidTSSQL, namespace, "users"))
+			require.ElementsMatch(t, usersRecords, whth.UploadJobUsersRecords(userIDFormat, sourceID, destinationID, destType))
+			tracksRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT original_timestamp, context_destination_id, context_destination_type, %s, context_source_type, "timestamp", id, event, sent_at, context_ip, event_text, context_source_id, context_request_ip, received_at, %s FROM %q.%q ORDER BY id;`, uuidTSSQL, userIDSQL, namespace, "tracks"))
+			require.ElementsMatch(t, tracksRecords, whth.UploadJobTracksRecords(userIDFormat, sourceID, destinationID, destType))
+			productTrackRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT "timestamp", %s, product_id, received_at, context_source_id, sent_at, context_source_type, context_ip, context_destination_type, original_timestamp, context_request_ip, context_destination_id, %s, _as, review_body, _between, review_id, event_text, id, event, rating FROM %q.%q ORDER BY id;`, userIDSQL, uuidTSSQL, namespace, "product_track"))
+			require.ElementsMatch(t, productTrackRecords, whth.UploadJobProductTrackRecords(userIDFormat, sourceID, destinationID, destType))
+			pagesRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT %s, context_source_id, id, title, "timestamp", context_source_type, _as, received_at, context_destination_id, context_ip, context_destination_type, name, original_timestamp, _between, context_request_ip, sent_at, url, %s FROM %q.%q ORDER BY id;`, userIDSQL, uuidTSSQL, namespace, "pages"))
+			require.ElementsMatch(t, pagesRecords, whth.UploadJobPagesRecords(userIDFormat, sourceID, destinationID, destType))
+			screensRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT context_destination_type, url, context_source_type, title, original_timestamp, %s, _between, context_ip, name, context_request_ip, %s, context_source_id, id, received_at, context_destination_id, "timestamp", sent_at, _as FROM %q.%q ORDER BY id;`, userIDSQL, uuidTSSQL, namespace, "screens"))
+			require.ElementsMatch(t, screensRecords, whth.UploadJobScreensRecords(userIDFormat, sourceID, destinationID, destType))
+			aliasesRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT context_source_id, context_destination_id, context_ip, sent_at, id, %s, %s, previous_id, original_timestamp, context_source_type, received_at, context_destination_type, context_request_ip, "timestamp" FROM %q.%q ORDER BY id;`, userIDSQL, uuidTSSQL, namespace, "aliases"))
+			require.ElementsMatch(t, aliasesRecords, whth.UploadJobAliasesRecords(userIDFormat, sourceID, destinationID, destType))
+			groupsRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT context_destination_type, id, _between, plan, original_timestamp, %s, context_source_id, sent_at, %s, group_id, industry, context_request_ip, context_source_type, "timestamp", employees, _as, context_destination_id, received_at, name, context_ip FROM %q.%q ORDER BY id;`, uuidTSSQL, userIDSQL, namespace, "groups"))
+			require.ElementsMatch(t, groupsRecords, whth.UploadJobGroupsRecords(userIDFormat, sourceID, destinationID, destType))
+		}
 
 		testcase := []struct {
 			name                           string
@@ -168,7 +192,7 @@ func TestIntegration(t *testing.T) {
 			jobRunID1, taskRunID1          string
 			jobRunID2, taskRunID2          string
 			useSameUserID                  bool
-			additionalEnvs                 func(destinationID string) map[string]string
+			additionalEnvs                 func(t *testing.T, destinationID string) map[string]string
 			configOverride                 map[string]any
 			verifySchema                   func(t *testing.T, db *sql.DB, namespace string)
 			verifyRecords                  func(t *testing.T, db *sql.DB, sourceID, destinationID, namespace, jobRunID, taskRunID string)
@@ -222,41 +246,36 @@ func TestIntegration(t *testing.T) {
 					"user":             credentials.UserName,
 					"password":         credentials.Password,
 					"useRudderStorage": true,
-					"bucketName":       "",
-					"accessKeyID":      "",
-					"accessKey":        "",
 				},
-				additionalEnvs: func(destinationID string) map[string]string {
+				additionalEnvs: func(_ *testing.T, destinationID string) map[string]string {
 					return map[string]string{
 						"AWS_ACCESS_KEY_ID":       credentials.AccessKeyID,
 						"AWS_SECRET_ACCESS_KEY":   credentials.AccessKey,
 						"RUDDER_WAREHOUSE_BUCKET": credentials.BucketName,
 					}
 				},
-				verifySchema: func(t *testing.T, db *sql.DB, namespace string) {
-					t.Helper()
-					schema := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT table_name, column_name, data_type FROM INFORMATION_SCHEMA.COLUMNS WHERE table_schema = '%s';`, namespace))
-					require.Equal(t, expectedUploadJobSchema, whth.ConvertRecordsToSchema(schema))
+				verifySchema:  rudderStorageVerifySchema,
+				verifyRecords: rudderStorageVerifyRecords,
+			},
+			{
+				name:           "Upload Job with use rudder storage and limited credentials",
+				credentials:    credentials,
+				tables:         []string{"identifies", "users", "tracks", "product_track", "pages", "screens", "aliases", "groups"},
+				eventFilePath1: "../testdata/upload-job.events-1.json",
+				eventFilePath2: "../testdata/upload-job.events-2.json",
+				configOverride: map[string]any{
+					"host":             credentials.Host,
+					"port":             credentials.Port,
+					"user":             credentials.UserName,
+					"password":         credentials.Password,
+					"useRudderStorage": true,
 				},
-				verifyRecords: func(t *testing.T, db *sql.DB, sourceID, destinationID, namespace, jobRunID, taskRunID string) {
-					t.Helper()
-					identifiesRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT %s, %s, context_traits_logins, _as, name, logins, email, original_timestamp, context_ip, context_traits_as, "timestamp", received_at, context_destination_type, sent_at, context_source_type, context_traits_between, context_source_id, context_traits_name, context_request_ip, _between, context_traits_email, context_destination_id, id FROM %q.%q ORDER BY id;`, userIDSQL, uuidTSSQL, namespace, "identifies"))
-					require.ElementsMatch(t, identifiesRecords, whth.UploadJobIdentifiesRecords(userIDFormat, sourceID, destinationID, destType))
-					usersRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT context_source_id, context_destination_type, context_request_ip, context_traits_name, context_traits_between, _as, logins, sent_at, context_traits_logins, context_ip, _between, context_traits_email, "timestamp", context_destination_id, email, context_traits_as, context_source_type, substring(id from 1 for 9), %s, received_at, name, original_timestamp FROM %q.%q ORDER BY id;`, uuidTSSQL, namespace, "users"))
-					require.ElementsMatch(t, usersRecords, whth.UploadJobUsersRecords(userIDFormat, sourceID, destinationID, destType))
-					tracksRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT original_timestamp, context_destination_id, context_destination_type, %s, context_source_type, "timestamp", id, event, sent_at, context_ip, event_text, context_source_id, context_request_ip, received_at, %s FROM %q.%q ORDER BY id;`, uuidTSSQL, userIDSQL, namespace, "tracks"))
-					require.ElementsMatch(t, tracksRecords, whth.UploadJobTracksRecords(userIDFormat, sourceID, destinationID, destType))
-					productTrackRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT "timestamp", %s, product_id, received_at, context_source_id, sent_at, context_source_type, context_ip, context_destination_type, original_timestamp, context_request_ip, context_destination_id, %s, _as, review_body, _between, review_id, event_text, id, event, rating FROM %q.%q ORDER BY id;`, userIDSQL, uuidTSSQL, namespace, "product_track"))
-					require.ElementsMatch(t, productTrackRecords, whth.UploadJobProductTrackRecords(userIDFormat, sourceID, destinationID, destType))
-					pagesRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT %s, context_source_id, id, title, "timestamp", context_source_type, _as, received_at, context_destination_id, context_ip, context_destination_type, name, original_timestamp, _between, context_request_ip, sent_at, url, %s FROM %q.%q ORDER BY id;`, userIDSQL, uuidTSSQL, namespace, "pages"))
-					require.ElementsMatch(t, pagesRecords, whth.UploadJobPagesRecords(userIDFormat, sourceID, destinationID, destType))
-					screensRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT context_destination_type, url, context_source_type, title, original_timestamp, %s, _between, context_ip, name, context_request_ip, %s, context_source_id, id, received_at, context_destination_id, "timestamp", sent_at, _as FROM %q.%q ORDER BY id;`, userIDSQL, uuidTSSQL, namespace, "screens"))
-					require.ElementsMatch(t, screensRecords, whth.UploadJobScreensRecords(userIDFormat, sourceID, destinationID, destType))
-					aliasesRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT context_source_id, context_destination_id, context_ip, sent_at, id, %s, %s, previous_id, original_timestamp, context_source_type, received_at, context_destination_type, context_request_ip, "timestamp" FROM %q.%q ORDER BY id;`, userIDSQL, uuidTSSQL, namespace, "aliases"))
-					require.ElementsMatch(t, aliasesRecords, whth.UploadJobAliasesRecords(userIDFormat, sourceID, destinationID, destType))
-					groupsRecords := whth.RetrieveRecordsFromWarehouse(t, db, fmt.Sprintf(`SELECT context_destination_type, id, _between, plan, original_timestamp, %s, context_source_id, sent_at, %s, group_id, industry, context_request_ip, context_source_type, "timestamp", employees, _as, context_destination_id, received_at, name, context_ip FROM %q.%q ORDER BY id;`, uuidTSSQL, userIDSQL, namespace, "groups"))
-					require.ElementsMatch(t, groupsRecords, whth.UploadJobGroupsRecords(userIDFormat, sourceID, destinationID, destType))
+				additionalEnvs: func(t *testing.T, _ string) map[string]string {
+					whth.LimitRudderStorageCredentials(t, credentials.BucketName, credentials.AccessKeyID, credentials.AccessKey)
+					return nil
 				},
+				verifySchema:  rudderStorageVerifySchema,
+				verifyRecords: rudderStorageVerifyRecords,
 			},
 			{
 				name:           "IAM Upload Job",
@@ -520,7 +539,7 @@ func TestIntegration(t *testing.T) {
 				eventFilePath1: "../testdata/upload-job.events-1.json",
 				eventFilePath2: "../testdata/upload-job.events-1.json",
 				useSameUserID:  true,
-				additionalEnvs: func(destinationID string) map[string]string {
+				additionalEnvs: func(_ *testing.T, destinationID string) map[string]string {
 					return map[string]string{
 						"RSERVER_WAREHOUSE_REDSHIFT_SKIP_DEDUP_DESTINATION_IDS":        destinationID,
 						"RSERVER_WAREHOUSE_REDSHIFT_SKIP_COMPUTING_USER_LATEST_TRAITS": "true",
@@ -634,7 +653,7 @@ func TestIntegration(t *testing.T) {
 				t.Setenv("RSERVER_WAREHOUSE_REDSHIFT_ENABLE_DELETE_BY_JOBS", "true")
 				t.Setenv("RSERVER_WAREHOUSE_REDSHIFT_SLOW_QUERY_THRESHOLD", "0s")
 				if tc.additionalEnvs != nil {
-					for envKey, envValue := range tc.additionalEnvs(destinationID) {
+					for envKey, envValue := range tc.additionalEnvs(t, destinationID) {
 						t.Setenv(envKey, envValue)
 					}
 				}
@@ -840,6 +859,21 @@ func TestIntegration(t *testing.T) {
 				whth.VerifyConfigurationTest(t, tc.destination)
 			})
 		}
+
+		t.Run("rudder storage with limited credentials", func(t *testing.T) {
+			dest := testCases[0].destination
+			dest.Config = maps.Clone(dest.Config) // the other cases share it
+			t.Cleanup(func() {
+				dropSchemaAsDestination(t, dest)
+			})
+
+			whth.LimitRudderStorageCredentials(t, credentials.BucketName, credentials.AccessKeyID, credentials.AccessKey)
+
+			maps.Copy(dest.Config, map[string]any{
+				"useRudderStorage": true,
+			})
+			whth.VerifyConfigurationTest(t, dest)
+		})
 	})
 
 	t.Run("Load Table", func(t *testing.T) {
@@ -1406,9 +1440,11 @@ func TestIntegration(t *testing.T) {
 			testCases := []struct {
 				name             string
 				loadByFolderPath bool
+				useRudderStorage bool
 			}{
 				{name: "loadByFolderPath = false", loadByFolderPath: false},
 				{name: "loadByFolderPath = true", loadByFolderPath: true},
+				{name: "loadByFolderPath = true with use rudder storage and limited credentials", loadByFolderPath: true, useRudderStorage: true},
 			}
 
 			for i, tc := range testCases {
@@ -1426,14 +1462,16 @@ func TestIntegration(t *testing.T) {
 						return whutils.LoadFile{Location: uploadOutput.Location}
 					})
 					mockUploader := newMockUploader(t, loadFiles, tableName, schemaInUpload, schemaInWarehouse, whutils.LoadFileTypeCsv)
-					if tc.loadByFolderPath {
-						mockUploader.EXPECT().GetSampleLoadFileLocation(gomock.Any(), tableName).Return(loadFiles[0].Location, nil).Times(1)
-					} else {
-						mockUploader.EXPECT().GetSampleLoadFileLocation(gomock.Any(), tableName).Times(0)
-					}
 
 					c := config.New()
 					c.Set("Warehouse.redshift.loadByFolderPath", tc.loadByFolderPath)
+
+					warehouse := warehouse
+					if tc.useRudderStorage {
+						whth.LimitRudderStorageCredentials(t, credentials.BucketName, credentials.AccessKeyID, credentials.AccessKey)
+						warehouse.Destination.Config = maps.Clone(warehouse.Destination.Config)
+						warehouse.Destination.Config["useRudderStorage"] = true
+					}
 
 					rs := redshift.New(c, logger.NOP, stats.NOP)
 					require.NoError(t, rs.Setup(ctx, warehouse, mockUploader))
@@ -1890,6 +1928,14 @@ func newMockUploader(
 	mockUploader.EXPECT().GetLoadFilesMetadata(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, options whutils.GetLoadFilesOptions) ([]whutils.LoadFile, error) {
 			return slices.Clone(loadFiles), nil
+		},
+	).AnyTimes()
+	mockUploader.EXPECT().GetSampleLoadFileLocation(gomock.Any(), tableName).DoAndReturn(
+		func(context.Context, string) (string, error) {
+			if len(loadFiles) == 0 {
+				return "", fmt.Errorf("no load file found for table:%s", tableName)
+			}
+			return loadFiles[0].Location, nil
 		},
 	).AnyTimes()
 	mockUploader.EXPECT().GetTableSchemaInUpload(tableName).Return(schemaInUpload).AnyTimes()
