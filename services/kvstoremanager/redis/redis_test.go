@@ -14,10 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/dockertest/v3"
 	"github.com/stretchr/testify/require"
-
-	dockerredis "github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/redis"
 
 	"github.com/rudderlabs/rudder-server/utils/privateip"
 )
@@ -142,66 +139,63 @@ func TestBlockPrivateIPsTLS(t *testing.T) {
 }
 
 func TestBlockPrivateIPsDialRetries(t *testing.T) {
-	// The guard always refuses loopback, so the client reaches Redis through a proxy on another address of this
-	// host, and the blocked ranges are narrowed to TEST-NET-1 so that address is allowed.
+	// The guard always refuses loopback, so the listener uses another address of this host, and the blocked ranges
+	// are narrowed to TEST-NET-1 so that address is allowed.
 	ip := hostIP(t)
 	t.Setenv("RSERVER_ROUTER_REDIS_BLOCK_PRIVATE_IPS", "true")
 	t.Setenv("RSERVER_ROUTER_REDIS_PRIVATE_IPRANGES", "192.0.2.0/24")
 
-	pool, err := dockertest.NewPool("")
-	require.NoError(t, err)
-	redisResource, err := dockerredis.Setup(context.Background(), pool, t)
-	require.NoError(t, err)
+	for _, tc := range []struct {
+		name        string
+		clusterMode bool
+	}{
+		{name: "single node", clusterMode: false},
+		{name: "cluster", clusterMode: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// the port is left closed for 250ms, so the first dials are refused
+			listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+			require.NoError(t, err)
+			addr := listener.Addr().String()
+			require.NoError(t, listener.Close())
 
-	// the proxy's port is left closed for 250ms, so the first dials are refused
-	listener, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
-	require.NoError(t, err)
-	proxyAddr := listener.Addr().String()
-	require.NoError(t, listener.Close())
+			m := NewRedisManager(map[string]any{"address": addr, "clusterMode": tc.clusterMode})
+			t.Cleanup(func() { _ = m.Close() })
 
-	m := NewRedisManager(map[string]any{"address": proxyAddr, "clusterMode": false})
-	t.Cleanup(func() { _ = m.Close() })
+			// then the port accepts connections, counts them and closes them
+			accepted := &atomic.Int64{}
+			listening := make(chan net.Listener, 1)
+			go func() {
+				time.Sleep(250 * time.Millisecond)
+				listener, err := net.Listen("tcp", addr)
+				if err != nil {
+					close(listening)
+					return
+				}
+				listening <- listener
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					accepted.Add(1)
+					_ = conn.Close()
+				}
+			}()
 
-	proxyListening := make(chan net.Listener, 1)
-	go func() {
-		time.Sleep(250 * time.Millisecond)
-		proxy, err := net.Listen("tcp", proxyAddr)
-		if err != nil {
-			close(proxyListening)
-			return
-		}
-		proxyListening <- proxy
-		for {
-			conn, err := proxy.Accept()
-			if err != nil {
-				return
-			}
-			go forward(conn, redisResource.Addr)
-		}
-	}()
+			err = m.HSet("hash", "key", "value")
+			connections := accepted.Load()
 
-	err = m.HSet("hash", "key", "value")
-
-	proxy, ok := <-proxyListening
-	require.True(t, ok, "the proxy could not listen on %s", proxyAddr)
-	t.Cleanup(func() { _ = proxy.Close() })
-	// go-redis' default dialer makes 5 dials 100ms apart, so the command must wait out the refusal
-	require.NoError(t, err, "a Redis that refuses connections for 250ms must still get the command")
-}
-
-// forward copies bytes both ways between conn and a new connection to addr, until either side closes.
-func forward(conn net.Conn, addr string) {
-	defer func() { _ = conn.Close() }()
-	upstream, err := net.Dial("tcp", addr)
-	if err != nil {
-		return
+			listener, ok := <-listening
+			require.True(t, ok, "could not listen again on %s", addr)
+			t.Cleanup(func() { _ = listener.Close() })
+			// go-redis' default dialer makes 5 dials 100ms apart, so the command must wait out the refusal. The
+			// listener is not a Redis server, so the command still fails, but it is not aborted as refused.
+			require.Error(t, err)
+			require.Positive(t, connections, "the command must reach the address once it accepts connections")
+			require.NotEqual(t, http.StatusBadRequest, m.StatusCode(err), "got %v", err)
+		})
 	}
-	defer func() { _ = upstream.Close() }()
-	go func() {
-		_, _ = io.Copy(upstream, conn)
-		_ = upstream.Close()
-	}()
-	_, _ = io.Copy(conn, upstream)
 }
 
 // hostIP returns an IPv4 address of this host that is neither loopback nor link-local, or skips the test.
