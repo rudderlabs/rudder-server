@@ -1028,6 +1028,7 @@ func (rs *Redshift) connect(ctx context.Context) (*sqlmiddleware.DB, error) {
 
 	_, err = db.ExecContext(ctx, `SET query_group to 'RudderStack'`)
 	if err != nil {
+		_ = db.Close() // also closes the ssh tunnel
 		return nil, fmt.Errorf("redshift set query_group error : %w", err)
 	}
 	middleware := sqlmiddleware.New(
