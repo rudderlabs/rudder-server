@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -69,7 +70,9 @@ func TestIntegrationWorkloadIdentityFederation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var functionURL string
+			var requests atomic.Int64
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
 				token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 				if !ok {
 					http.Error(w, "missing bearer token", http.StatusUnauthorized)
@@ -106,6 +109,9 @@ func TestIntegrationWorkloadIdentityFederation(t *testing.T) {
 
 			statusCode, _, responseMessage := producer.Produce([]byte(validData), nil)
 			require.Equal(t, tc.wantStatusCode, statusCode, responseMessage)
+			if tc.wantStatusCode != http.StatusOK {
+				require.Zero(t, requests.Load(), "the function must not be called without a token")
+			}
 		})
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -48,9 +49,6 @@ type Config struct {
 	WorkloadIdentityPoolID               string `json:"workloadIdentityPoolId"`
 	WorkloadIdentityProviderID           string `json:"workloadIdentityProviderId"`
 	WorkloadIdentityTargetServiceAccount string `json:"workloadIdentityTargetServiceAccount"`
-
-	// impersonationClient sends the generateIdToken requests, authenticated with the federated token.
-	impersonationClient *http.Client
 }
 
 func (config *Config) usesWorkloadIdentity() bool {
@@ -67,11 +65,12 @@ func (config *Config) shouldGenerateToken() bool {
 	return time.Since(config.TokenCreatedAt) > config.TokenTimeout
 }
 
-func (config *Config) generateToken(ctx context.Context, client GoogleCloudFunctionClient) error {
+// generateToken mints a new ID token. impersonationClient is only used with workload identity federation.
+func (config *Config) generateToken(ctx context.Context, client GoogleCloudFunctionClient, impersonationClient *http.Client) error {
 	var token *oauth2.Token
 	var err error
 	if config.usesWorkloadIdentity() {
-		token, err = client.GetImpersonatedToken(ctx, config.FunctionUrl, config.WorkloadIdentityTargetServiceAccount, option.WithHTTPClient(config.impersonationClient))
+		token, err = client.GetImpersonatedToken(ctx, config.FunctionUrl, config.WorkloadIdentityTargetServiceAccount, option.WithHTTPClient(impersonationClient))
 	} else {
 		confCreds := []byte(config.Credentials)
 		if err := googleutil.CompatibleServiceAccountJSON(confCreds); err != nil {
@@ -101,6 +100,10 @@ type GoogleCloudFunctionProducer struct {
 	client     GoogleCloudFunctionClient
 	config     *Config
 	httpClient *http.Client
+
+	impersonationClient *http.Client // workload identity federation: sends generateIdToken with the federated token
+	tokenRequestTimeout config.ValueLoader[time.Duration]
+	tokenMu             sync.Mutex // guards config.Token and config.TokenCreatedAt across concurrent Produce calls
 }
 
 type GoogleCloudFunctionClient interface {
@@ -159,12 +162,14 @@ func NewProducer(destination *backendconfig.DestinationT, _ common.Opts) (*Googl
 		return nil, fmt.Errorf("[GoogleCloudFunction] creating transport: %w", err)
 	}
 
+	tokenRequestTimeout := config.GetReloadableDurationVar(10, time.Second, "google.cloudfunction.token.requestTimeout")
+	var impersonationClient *http.Client
 	if destConfig.usesWorkloadIdentity() {
 		if destConfig.WorkloadIdentityTargetServiceAccount == "" {
 			return nil, fmt.Errorf("[GoogleCloudFunction] workload identity federation: target service account is required")
 		}
-		// STS and generateIdToken requests share the producer's transport, so private IP blocking applies to them.
-		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Transport: transport})
+		// the federated token is refreshed on this background context, so bound its Google STS exchange
+		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Timeout: tokenRequestTimeout.Load()})
 		roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(config.Default)
 		ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
 			ProjectNumber: destConfig.WorkloadIdentityProjectNumber,
@@ -177,13 +182,15 @@ func NewProducer(destination *backendconfig.DestinationT, _ common.Opts) (*Googl
 		if err != nil {
 			return nil, fmt.Errorf("[GoogleCloudFunction] creating workload identity credentials: %w", err)
 		}
-		destConfig.impersonationClient = &http.Client{Transport: &oauth2.Transport{Source: ts, Base: transport}}
+		impersonationClient = &http.Client{Transport: &oauth2.Transport{Source: ts}}
 	}
 
 	return &GoogleCloudFunctionProducer{
-		httpClient: &http.Client{Transport: transport, Timeout: 1 * time.Second},
-		client:     client,
-		config:     destConfig,
+		httpClient:          &http.Client{Transport: transport, Timeout: 1 * time.Second},
+		client:              client,
+		config:              destConfig,
+		impersonationClient: impersonationClient,
+		tokenRequestTimeout: tokenRequestTimeout,
 	}, err
 }
 
@@ -197,10 +204,8 @@ func (producer *GoogleCloudFunctionProducer) Produce(jsonData json.RawMessage, _
 
 	// Set the appropriate headers
 	req.Header.Set("Content-Type", "application/json")
-	if producer.config.shouldGenerateToken() {
-		// Token requests go to the token URI from the credentials, so they share the producer's transport.
-		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Transport: producer.httpClient.Transport})
-		err := producer.config.generateToken(ctx, producer.client)
+	if producer.config.RequireAuthentication {
+		token, err := producer.token()
 		if err != nil {
 			pkgLogger.Errorn("failed to receive token", obskit.Error(err))
 			if producer.config.usesWorkloadIdentity() {
@@ -210,9 +215,7 @@ func (producer *GoogleCloudFunctionProducer) Produce(jsonData json.RawMessage, _
 			}
 			return http.StatusUnauthorized, "Failure", fmt.Sprintf("[GoogleCloudFunction] Failed to receive token: %s", err.Error())
 		}
-	}
-	if producer.config.RequireAuthentication && producer.config.Token != nil {
-		req.Header.Set("Authorization", "Bearer "+producer.config.Token.AccessToken)
+		req.Header.Set("Authorization", "Bearer "+token.AccessToken)
 	}
 
 	// Make the request using the client
@@ -244,6 +247,24 @@ func (producer *GoogleCloudFunctionProducer) Produce(jsonData json.RawMessage, _
 		pkgLogger.Errorn(responseMessage)
 	}
 	return resp.StatusCode, respStatus, responseMessage
+}
+
+// token returns the cached ID token, minting a new one once it expires. Holding the lock while minting lets
+// concurrent Produce calls wait for one token instead of each fetching their own.
+func (producer *GoogleCloudFunctionProducer) token() (*oauth2.Token, error) {
+	producer.tokenMu.Lock()
+	defer producer.tokenMu.Unlock()
+	if !producer.config.shouldGenerateToken() {
+		return producer.config.Token, nil
+	}
+	// key token requests go to the token URI from the credentials, so they share the producer's transport
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Transport: producer.httpClient.Transport})
+	ctx, cancel := context.WithTimeout(ctx, producer.tokenRequestTimeout.Load())
+	defer cancel()
+	if err := producer.config.generateToken(ctx, producer.client, producer.impersonationClient); err != nil {
+		return nil, err
+	}
+	return producer.config.Token, nil
 }
 
 func (producer *GoogleCloudFunctionProducer) Close() error {
