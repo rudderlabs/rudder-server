@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 
+	"cloud.google.com/go/bigquery"
 	managedwriter "cloud.google.com/go/bigquery/storage/managedwriter"
 	"cloud.google.com/go/bigquery/storage/managedwriter/adapt"
+	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
 
 	"github.com/rudderlabs/rudder-go-kit/googleutil"
@@ -14,8 +16,14 @@ import (
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
-func NewTableStreamWriterFactory(maxInflightRequests int, maxInflightBytes int64) StreamWriterFactory {
-	return &streamWriterFactoryImpl{maxInflightRequests: maxInflightRequests, maxInflightBytes: maxInflightBytes}
+func newTableStreamWriterFactory(workspaceID, roleARN, region string, maxInflightRequests int, maxInflightBytes int64) *streamWriterFactoryImpl {
+	return &streamWriterFactoryImpl{
+		workspaceID:         workspaceID,
+		roleARN:             roleARN,
+		region:              region,
+		maxInflightRequests: maxInflightRequests,
+		maxInflightBytes:    maxInflightBytes,
+	}
 }
 
 // NewTableStreamWriter creates a managed stream for the table, with bounded
@@ -28,12 +36,12 @@ func NewTableStreamWriterFactory(maxInflightRequests int, maxInflightBytes int64
 // with NotFound long after the table exists again. A fresh connection
 // resolves the new table generation immediately.
 func (s *streamWriterFactoryImpl) NewTableStreamWriter(ctx context.Context, destConf destConfig, tableName string, tableSchema whutils.ModelTableSchema) (*tableStreamWriter, error) {
-	credBytes := []byte(destConf.Credentials)
-	if err := googleutil.CompatibleServiceAccountJSON(credBytes); err != nil {
-		return nil, fmt.Errorf("incompatible credentials: %w", err)
+	authOption, err := s.authOption(ctx, destConf)
+	if err != nil {
+		return nil, err
 	}
 
-	client, err := managedwriter.NewClient(ctx, destConf.ProjectID, option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes))
+	client, err := managedwriter.NewClient(ctx, destConf.ProjectID, authOption)
 	if err != nil {
 		return nil, fmt.Errorf("creating managedwriter client: %w", err)
 	}
@@ -65,6 +73,45 @@ func (s *streamWriterFactoryImpl) NewTableStreamWriter(ctx context.Context, dest
 		return nil, fmt.Errorf("creating managed stream: %w", err)
 	}
 	return &tableStreamWriter{writer: &streamWriterImpl{stream: stream, client: client}, descriptor: descriptor}, nil
+}
+
+// authOption authenticates the Storage Write API client with workload identity federation or the service account key.
+func (s *streamWriterFactoryImpl) authOption(ctx context.Context, destConf destConfig) (option.ClientOption, error) {
+	if destConf.AuthMethod == googleutil.AuthMethodWorkloadIdentityFederation {
+		ts, err := s.federatedTokenSource(ctx, destConf)
+		if err != nil {
+			return nil, err
+		}
+		return option.WithTokenSource(ts), nil
+	}
+	credBytes := []byte(destConf.Credentials)
+	if err := googleutil.CompatibleServiceAccountJSON(credBytes); err != nil {
+		return nil, fmt.Errorf("incompatible credentials: %w", err)
+	}
+	return option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes), nil
+}
+
+// federatedTokenSource is built once and shared by all table writers, so they reuse its cached AWS and Google tokens.
+func (s *streamWriterFactoryImpl) federatedTokenSource(ctx context.Context, destConf destConfig) (oauth2.TokenSource, error) {
+	s.tokenSourceMu.Lock()
+	defer s.tokenSourceMu.Unlock()
+	if s.tokenSource != nil {
+		return s.tokenSource, nil
+	}
+	ts, err := googleutil.AWSFederatedTokenSource(ctx, googleutil.AWSFederationConfig{
+		ProjectNumber:        destConf.WorkloadIdentityProjectNumber,
+		PoolID:               destConf.WorkloadIdentityPoolID,
+		ProviderID:           destConf.WorkloadIdentityProviderID,
+		TargetServiceAccount: destConf.WorkloadIdentityTargetServiceAccount,
+		WorkspaceID:          s.workspaceID,
+		RoleARN:              s.roleARN,
+		Region:               s.region,
+	}, []string{bigquery.Scope})
+	if err != nil {
+		return nil, err
+	}
+	s.tokenSource = ts
+	return ts, nil
 }
 
 // AppendRows appends the given data to the stream.

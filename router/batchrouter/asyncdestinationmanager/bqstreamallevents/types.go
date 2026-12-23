@@ -6,6 +6,7 @@ import (
 	"time"
 
 	managedwriter "cloud.google.com/go/bigquery/storage/managedwriter"
+	"golang.org/x/oauth2"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
@@ -68,6 +69,14 @@ type (
 		ProjectID   string `mapstructure:"project"`
 		Namespace   string `mapstructure:"namespace"`
 		Credentials string `mapstructure:"credentials"`
+
+		// AuthMethod is "serviceAccountKey" (or empty, for destinations saved before workload identity
+		// federation) or "workloadIdentityFederation", which uses the WorkloadIdentity* fields instead of Credentials.
+		AuthMethod                           string `mapstructure:"authMethod"`
+		WorkloadIdentityProjectNumber        string `mapstructure:"workloadIdentityProjectNumber"`
+		WorkloadIdentityPoolID               string `mapstructure:"workloadIdentityPoolId"`
+		WorkloadIdentityProviderID           string `mapstructure:"workloadIdentityProviderId"`
+		WorkloadIdentityTargetServiceAccount string `mapstructure:"workloadIdentityTargetServiceAccount"`
 	}
 
 	IntegrationManager interface {
@@ -84,8 +93,14 @@ type (
 	}
 
 	streamWriterFactoryImpl struct {
+		workspaceID         string // AWS role session name for workload identity federation
+		roleARN             string
+		region              string
 		maxInflightRequests int
 		maxInflightBytes    int64
+
+		tokenSourceMu sync.Mutex
+		tokenSource   oauth2.TokenSource // workload identity federation only, shared by all table writers
 	}
 
 	StreamWriter interface {

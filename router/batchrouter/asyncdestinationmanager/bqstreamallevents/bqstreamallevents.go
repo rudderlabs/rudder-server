@@ -64,6 +64,7 @@ func newManager(
 	statsFactory stats.Stats,
 	destination *backendconfig.DestinationT,
 ) *Manager {
+	roleARN, region := misc.GetRudderGCPFederationAWSRoleAndRegion(conf)
 	m := &Manager{
 		appConfig: conf,
 		logger: log.Child("bqstreamallevents").Withn(
@@ -75,10 +76,13 @@ func newManager(
 		statsFactory:  statsFactory,
 		destination:   destination,
 		streamWriters: make(map[string]*tableStreamWriter),
-		streamWriterFactory: &streamWriterFactoryImpl{
-			maxInflightRequests: conf.GetIntVar(1000, 1, "BQStreamAllEvents.maxInflightRequests"),
-			maxInflightBytes:    conf.GetInt64Var(100*bytesize.MB, bytesize.B, "BQStreamAllEvents.maxInflightBytes"),
-		},
+		streamWriterFactory: newTableStreamWriterFactory(
+			destination.WorkspaceID,
+			roleARN,
+			region,
+			conf.GetIntVar(1000, 1, "BQStreamAllEvents.maxInflightRequests"),
+			conf.GetInt64Var(100*bytesize.MB, bytesize.B, "BQStreamAllEvents.maxInflightBytes"),
+		),
 		now: timeutil.Now,
 	}
 
@@ -200,7 +204,7 @@ func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) comm
 	if err := m.refreshSchemaCacheIfNeeded(ctx, cfg, integrationManagerCreator, groupedAndChunkedEvents); err != nil {
 		m.logger.Warnn("Failed to refresh schema cache", obskit.Error(err))
 
-		return m.failOrAbortJobs(input, err)
+		return m.failOrAbortJobs(input, cfg, err)
 	}
 
 	// The discards table is shared by all table workers, so it is
@@ -209,7 +213,7 @@ func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) comm
 	if err := m.createTableAndAddColumnsIfNeeded(ctx, cfg, integrationManagerCreator, discardsTableName, discardsTableSchema); err != nil {
 		m.logger.Warnn("Failed to create discards table and add columns", obskit.Error(err))
 
-		return m.failOrAbortJobs(input, fmt.Errorf("creating discards table and adding columns: %w", err))
+		return m.failOrAbortJobs(input, cfg, fmt.Errorf("creating discards table and adding columns: %w", err))
 	}
 
 	tableWorkers := max(1, m.config.tableWorkers.Load())
@@ -244,7 +248,7 @@ func (m *Manager) Upload(_ context.Context, input *common.AsyncUploadInput) comm
 					obskit.Error(failedJobError),
 				)
 
-				if shouldAbort(failedJobError) {
+				if shouldAbort(cfg.AuthMethod, failedJobError) {
 					aborted = append(aborted, failedJobIDs...)
 					abortReason = failedJobError.Error()
 				} else {
@@ -312,8 +316,8 @@ func (m *Manager) refreshSchemaCacheIfNeeded(ctx context.Context, cfg destConfig
 
 // failOrAbortJobs classifies the error as terminal vs retryable and marks all
 // of the upload's jobs accordingly.
-func (m *Manager) failOrAbortJobs(input *common.AsyncUploadInput, err error) common.AsyncUploadOutput {
-	if shouldAbort(err) {
+func (m *Manager) failOrAbortJobs(input *common.AsyncUploadInput, cfg destConfig, err error) common.AsyncUploadOutput {
+	if shouldAbort(cfg.AuthMethod, err) {
 		return m.abortJobs(input, err.Error())
 	}
 	return m.failedJobs(input, err.Error())
