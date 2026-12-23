@@ -136,7 +136,7 @@ func validateDestination(ctx context.Context, dest *backendconfig.DestinationT, 
 	for _, step := range stepsToValidate {
 		creatingValidator := false
 		if validator, err = NewValidator(ctx, step.Name, dest); err != nil {
-			err = fmt.Errorf("creating validator: %v", err)
+			err = fmt.Errorf("creating validator: %w", err)
 			creatingValidator = true
 		} else {
 			err = validator.Validate(ctx)
@@ -145,6 +145,8 @@ func validateDestination(ctx context.Context, dest *backendconfig.DestinationT, 
 			if maxCompute {
 				err = maxcompute.ValidationError(step.Name, dest.Config, err)
 			}
+			cause := err
+			err = publicError(dest, err)
 			step.Error = err.Error()
 			message := "not able to validate destination configuration"
 			if creatingValidator {
@@ -156,7 +158,7 @@ func validateDestination(ctx context.Context, dest *backendconfig.DestinationT, 
 				logger.NewStringField(logfield.DestinationRevisionID, dest.RevisionID),
 				logger.NewStringField(logfield.WorkspaceID, dest.WorkspaceID),
 				logger.NewStringField(logfield.DestinationValidationsStep, step.Name),
-				logger.NewStringField(logfield.Error, step.Error),
+				logger.NewStringField(logfield.Error, cause.Error()),
 			)
 			break
 		}
@@ -264,13 +266,19 @@ func (c *connections) Validate(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 
-	return c.manager.TestConnection(ctx, createDummyWarehouse(c.destination))
+	if err := c.manager.TestConnection(ctx, createDummyWarehouse(c.destination)); err != nil {
+		return &warehouseError{err: err, connecting: true}
+	}
+	return nil
 }
 
 func (cs *createSchema) Validate(ctx context.Context) error {
 	defer cs.manager.Cleanup(ctx)
 
-	return cs.manager.CreateSchema(ctx)
+	if err := cs.manager.CreateSchema(ctx); err != nil {
+		return &warehouseError{err: err}
+	}
+	return nil
 }
 
 func maxComputeValidationPayload() map[string]any {
@@ -283,7 +291,7 @@ func (cat *createAlterTable) Validate(ctx context.Context) error {
 	defer cat.manager.Cleanup(ctx)
 
 	if err := cat.manager.CreateTable(ctx, cat.table, tableSchemaMap); err != nil {
-		return fmt.Errorf("create table: %w", err)
+		return fmt.Errorf("create table: %w", &warehouseError{err: err})
 	}
 
 	defer func() { _ = cat.manager.DropTable(ctx, cat.table) }()
@@ -301,7 +309,7 @@ func (fs *fetchSchema) Validate(ctx context.Context) error {
 	defer fs.manager.Cleanup(ctx)
 
 	if err := fs.manager.TestFetchSchema(ctx); err != nil {
-		return fmt.Errorf("fetch schema: %w", err)
+		return fmt.Errorf("fetch schema: %w", &warehouseError{err: err})
 	}
 	return nil
 }
@@ -327,7 +335,7 @@ func (lt *loadTable) Validate(ctx context.Context) error {
 	}
 
 	if err = lt.manager.CreateTable(ctx, lt.table, tableSchemaMap); err != nil {
-		return fmt.Errorf("create table: %w", err)
+		return fmt.Errorf("create table: %w", &warehouseError{err: err})
 	}
 
 	defer func() { _ = lt.manager.DropTable(ctx, lt.table) }()
@@ -532,7 +540,7 @@ func createManager(ctx context.Context, dest *backendconfig.DestinationT) (manag
 	if err = operations.Setup(ctx, warehouse, &dummyUploader{
 		dest: dest,
 	}); err != nil {
-		return nil, fmt.Errorf("setting up manager: %w", err)
+		return nil, fmt.Errorf("setting up manager: %w", &warehouseError{err: err, connecting: true})
 	}
 
 	return operations, nil

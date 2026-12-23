@@ -101,6 +101,49 @@ func TestCheckObjectStorage(t *testing.T) {
 		}
 	})
 
+	t.Run("GCS token_uri", func(t *testing.T) {
+		tokenConf := func(mode string) *config.Config {
+			conf := config.New()
+			conf.Set("Google.tokenURIMode", mode)
+			return conf
+		}
+		for name, tc := range map[string]struct {
+			credentials any
+			blocked     bool
+		}{
+			"current Google endpoint":      {`{"token_uri":"https://oauth2.googleapis.com/token"}`, false},
+			"legacy Google endpoint":       {`{"token_uri":"https://accounts.google.com/o/oauth2/token"}`, false},
+			"not set":                      {`{"type":"service_account"}`, false},
+			"no credentials":               {nil, false},
+			"malformed, refused by client": {`{`, false},
+			"other host":                   {`{"token_uri":"https://attacker.example/token"}`, true},
+			"plain http":                   {`{"token_uri":"http://oauth2.googleapis.com/token"}`, true},
+			"Google host as a prefix":      {`{"token_uri":"https://oauth2.googleapis.com.attacker.example/token"}`, true},
+			"Google host as userinfo":      {`{"token_uri":"https://oauth2.googleapis.com@attacker.example/token"}`, true},
+			"other path on a Google host":  {`{"token_uri":"https://accounts.google.com/redirect"}`, true},
+			"differently-cased key":        {`{"TOKEN_URI":"https://attacker.example/token"}`, true},
+			"duplicate key, last one wins": {`{"token_uri":"https://oauth2.googleapis.com/token","token_uri":"https://attacker.example/token"}`, true},
+		} {
+			t.Run(name, func(t *testing.T) {
+				cfg := map[string]any{"bucketName": "b", "credentials": tc.credentials}
+				require.NoError(t, testconfig.CheckObjectStorage(config.New(), stats.NOP, dest, "GCS", cfg), "off by default")
+				require.NoError(t, testconfig.CheckObjectStorage(newConf("block"), stats.NOP, dest, "GCS", cfg), "FileManager mode doesn't apply")
+				require.NoError(t, testconfig.CheckObjectStorage(tokenConf("report"), stats.NOP, dest, "GCS", cfg))
+
+				err := testconfig.CheckObjectStorage(tokenConf("block"), stats.NOP, dest, "GCS", cfg)
+				if tc.blocked {
+					require.ErrorIs(t, err, testconfig.ErrBlocked)
+					require.NotContains(t, err.Error(), "attacker")
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+
+		cfg := map[string]any{"bucketName": "b", "credentials": `{"token_uri":"https://attacker.example/token"}`}
+		require.NoError(t, testconfig.CheckObjectStorage(tokenConf("block"), stats.NOP, dest, "S3", cfg), "only GCS uses the key")
+	})
+
 	t.Run("provider setting overrides the global one", func(t *testing.T) {
 		cfg := map[string]any{"endpoint": "http://localhost:9000"}
 

@@ -10,6 +10,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/rudderlabs/rudder-go-kit/config"
+	"github.com/rudderlabs/rudder-go-kit/stats"
+
+	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
+	"github.com/rudderlabs/rudder-server/services/streammanager/common"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 // TestGzipTransport covers the gzipTransport RoundTripper. It is self-contained
@@ -83,4 +90,24 @@ func TestGzipTransport(t *testing.T) {
 		require.Equal(t, "custom", got.contentEncoding)
 		require.Equal(t, payload, string(got.body))
 	})
+}
+
+func TestNewProducer_TokenURI(t *testing.T) {
+	dest := &backendconfig.DestinationT{
+		DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "BQSTREAM"},
+		Config:                map[string]any{"credentials": `{"type":"service_account","token_uri":"https://attacker.example/token"}`, "projectId": "p"},
+	}
+	newConf := func(mode string) *config.Config {
+		conf := config.New()
+		conf.Set("Google.tokenURIMode", mode)
+		return conf
+	}
+
+	_, err := newProducer(config.New(), stats.NOP, dest, common.Opts{})
+	if err != nil {
+		require.NotContains(t, err.Error(), testconfig.ErrTokenURI.Error(), "off by default")
+	}
+
+	_, err = newProducer(newConf("block"), stats.NOP, dest, common.Opts{})
+	require.ErrorContains(t, err, testconfig.ErrTokenURI.Error())
 }

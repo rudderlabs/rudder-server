@@ -11,6 +11,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/logger"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	mockuploader "github.com/rudderlabs/rudder-server/warehouse/internal/mocks/utils"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 )
@@ -53,6 +54,27 @@ func TestUnsupportedCredentialType(t *testing.T) {
 	_, err := bq.connect(t.Context())
 	require.NotNil(t, err)
 	require.Contains(t, err.Error(), `unsupported credential type "authorized_user"`)
+}
+
+func TestCredentialsTokenURI(t *testing.T) {
+	connect := func(conf *config.Config) error {
+		bq := New(conf, logger.NOP)
+		bq.warehouse = model.Warehouse{
+			Destination: backendconfig.DestinationT{
+				Config: map[string]any{
+					"credentials": `{"type": "service_account", "token_uri": "https://attacker.example/token"}`,
+				},
+			},
+		}
+		bq.projectID = "projectId"
+		_, err := bq.connect(t.Context())
+		return err
+	}
+
+	conf := config.New()
+	require.NotErrorIs(t, connect(conf), testconfig.ErrBlocked)
+	conf.Set("Google.tokenURIMode", "block")
+	require.ErrorIs(t, connect(conf), testconfig.ErrBlocked)
 }
 
 func TestWorkloadIdentityFederation(t *testing.T) {

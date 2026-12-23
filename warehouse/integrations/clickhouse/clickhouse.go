@@ -29,7 +29,7 @@ import (
 
 var (
 	errNotImplemented         = errors.New(warehouseutils.NotImplementedErrorCode)
-	errInvalidPartitionType   = errors.New("invalid partition type")
+	ErrInvalidPartitionType   = errors.New("invalid partition type")
 	errAppendingCACertificate = errors.New("appending ca certificate to pool")
 )
 
@@ -406,7 +406,7 @@ func (ch *Clickhouse) partitionExpr() (string, error) {
 			logger.NewStringField("partitionType", partitionType),
 			logger.NewStringField(logfield.DestinationID, ch.Warehouse.Destination.ID),
 		)
-		return "", fmt.Errorf("%w: %s", errInvalidPartitionType, partitionType)
+		return "", fmt.Errorf("%w: %s", ErrInvalidPartitionType, partitionType)
 	}
 }
 

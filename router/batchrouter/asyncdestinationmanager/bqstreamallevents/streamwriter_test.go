@@ -49,15 +49,6 @@ func TestStreamWriterIntegration(t *testing.T) {
 
 	factory := NewTableStreamWriterFactory(10, 10*1024*1024)
 
-	t.Run("incompatible credentials", func(t *testing.T) {
-		_, err := factory.NewTableStreamWriter(ctx, destConfig{
-			ProjectID:   credentials.ProjectID,
-			Namespace:   namespace,
-			Credentials: "{}",
-		}, tableName, tableSchema)
-		require.Error(t, err)
-	})
-
 	t.Run("append rows end-to-end", func(t *testing.T) {
 		tableStreamWriter, err := factory.NewTableStreamWriter(ctx, destConfig{
 			ProjectID:   credentials.ProjectID,

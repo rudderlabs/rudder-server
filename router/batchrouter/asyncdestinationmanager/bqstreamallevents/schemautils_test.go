@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	bigqueryintegration "github.com/rudderlabs/rudder-server/warehouse/integrations/bigquery"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
@@ -148,6 +149,8 @@ func TestShouldAbort(t *testing.T) {
 		{"token non-JSON body", tokenError(`<html>503</html>`), false},
 		{"malformed private key", fmt.Errorf("fetching schema: %w", &url.Error{Op: "Post", Err: malformedKeyError(t)}), true},
 		{"incompatible credentials", fmt.Errorf("setting up bigquery manager: %w", fmt.Errorf("%w: %w", bigqueryintegration.ErrIncompatibleCredentials, errors.New("unsupported credential type"))), true},
+		{"blocked test-only setting", fmt.Errorf("creating writer: %w", fmt.Errorf("%w: %w", bigqueryintegration.ErrIncompatibleCredentials, testconfig.ErrTokenURI)), true},
+		{"blocked endpoint", fmt.Errorf("%w: endpoint", testconfig.ErrBlocked), true},
 		{"event value naming credential errors", errors.Join(fmt.Errorf(`parsing datetime string "incompatible credentials: failed to parse private key"`), status.Error(codes.Unavailable, "retryable")), false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

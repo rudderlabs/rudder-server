@@ -25,6 +25,7 @@ import (
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	"github.com/rudderlabs/rudder-server/utils/misc"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 	"github.com/rudderlabs/rudder-server/utils/timeutil"
 	"github.com/rudderlabs/rudder-server/warehouse/client"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/bigquery/middleware"
@@ -805,7 +806,7 @@ func (bq *BigQuery) authOptions(ctx context.Context, credentials string) ([]opti
 		return nil, nil
 	}
 	credBytes := []byte(credentials)
-	if err := googleutil.CompatibleServiceAccountJSON(credBytes); err != nil {
+	if err := testconfig.CheckServiceAccountKey(bq.conf, stats.Default, testconfig.DestOf(&bq.warehouse.Destination), credBytes); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrIncompatibleCredentials, err)
 	}
 	return []option.ClientOption{option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes)}, nil

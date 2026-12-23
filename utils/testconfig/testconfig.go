@@ -3,6 +3,8 @@
 //   - Object storage checks (CheckObjectStorage, CheckDestinationStorage) use FileManager.<PROVIDER>.testConfigMode,
 //     then FileManager.testConfigMode, where PROVIDER is the object storage provider (S3, GCS, AZURE_BLOB, ...).
 //   - Destination field checks (CheckField) use Router.<destType>.testConfigMode, then Router.testConfigMode.
+//   - Google service account key checks (CheckServiceAccountKey, and the key of a GCS storage config) use
+//     Google.<destType>.tokenURIMode, then Google.tokenURIMode.
 //
 // The modes are:
 //   - off (default): nothing is checked, logged or counted.
@@ -112,13 +114,20 @@ func CheckField(conf *config.Config, s stats.Stats, d Dest, cfg map[string]any, 
 	return nil
 }
 
-// CheckObjectStorage reports an S3, Azure Blob or GCS config that sets an endpoint, and returns ErrBlocked
-// for it only in block mode for provider; in off mode it does nothing. Other providers are accepted. cfg
-// must be the configuration supplied by the customer.
+// CheckObjectStorage reports an S3, Azure Blob or GCS config that sets an endpoint, and returns ErrBlocked for it
+// only in block mode for provider; in off mode it does nothing. Other providers are accepted. The service account key
+// of a GCS config is checked as in CheckServiceAccountKey, with its own mode. cfg must be the configuration supplied
+// by the customer.
 func CheckObjectStorage(conf *config.Config, s stats.Stats, d Dest, provider string, cfg map[string]any) error {
 	// S3_DATALAKE stores its files in S3, so it shares the S3 mode keys and endpoint rule.
 	if provider == "S3_DATALAKE" {
 		provider = "S3"
+	}
+	if provider == "GCS" {
+		credentials, _ := cfg["credentials"].(string)
+		if err := checkTokenURI(conf, s, d, []byte(credentials)); err != nil {
+			return err
+		}
 	}
 	m := modeFor(conf, "FileManager."+provider+".testConfigMode", "FileManager.testConfigMode")
 	if m == modeOff {

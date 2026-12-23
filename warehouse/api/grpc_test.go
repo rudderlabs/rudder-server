@@ -1244,7 +1244,7 @@ func TestGRPC(t *testing.T) {
 					})
 					require.NoError(t, err)
 					require.NotContains(t, res.GetData(), "private_key")
-					require.Contains(t, res.GetData(), "opening ssh tunnel connection")
+					require.Contains(t, res.GetData(), "unable to open the SSH tunnel")
 				})
 			})
 			t.Run("object storage", func(t *testing.T) {

@@ -9,8 +9,6 @@ import (
 	"cloud.google.com/go/bigquery/storage/managedwriter/adapt"
 	"google.golang.org/api/option"
 
-	"github.com/rudderlabs/rudder-go-kit/googleutil"
-
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -28,12 +26,8 @@ func NewTableStreamWriterFactory(maxInflightRequests int, maxInflightBytes int64
 // with NotFound long after the table exists again. A fresh connection
 // resolves the new table generation immediately.
 func (s *streamWriterFactoryImpl) NewTableStreamWriter(ctx context.Context, destConf destConfig, tableName string, tableSchema whutils.ModelTableSchema) (*tableStreamWriter, error) {
-	credBytes := []byte(destConf.Credentials)
-	if err := googleutil.CompatibleServiceAccountJSON(credBytes); err != nil {
-		return nil, fmt.Errorf("incompatible credentials: %w", err)
-	}
-
-	client, err := managedwriter.NewClient(ctx, destConf.ProjectID, option.WithAuthCredentialsJSON(option.ServiceAccount, credBytes))
+	// The key was checked by the caller, see Manager.writerForTable.
+	client, err := managedwriter.NewClient(ctx, destConf.ProjectID, option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(destConf.Credentials)))
 	if err != nil {
 		return nil, fmt.Errorf("creating managedwriter client: %w", err)
 	}

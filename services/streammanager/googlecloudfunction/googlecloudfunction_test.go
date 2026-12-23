@@ -14,11 +14,13 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	mock_googlecloudfunction "github.com/rudderlabs/rudder-server/mocks/services/streammanager/googlecloudfunction"
 	"github.com/rudderlabs/rudder-server/services/streammanager/common"
 	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
 var validData = "{\"type\": \"track\", \"event\": \"checkout started\"}"
@@ -298,4 +300,22 @@ func TestProduceBlocksPrivateIPs(t *testing.T) {
 		require.Equal(t, http.StatusOK, statusCode)
 		require.Equal(t, "Success", responseStatus)
 	})
+}
+
+func TestNewProducer_TokenURI(t *testing.T) {
+	dest := &backendconfig.DestinationT{
+		DestinationDefinition: backendconfig.DestinationDefinitionT{Name: "GOOGLE_CLOUD_FUNCTION"},
+		Config:                map[string]any{"credentials": `{"type":"service_account","token_uri":"https://attacker.example/token"}`, "requireAuthentication": true, "googleCloudFunctionUrl": "https://function.example"},
+	}
+	newConf := func(mode string) *config.Config {
+		conf := config.New()
+		conf.Set("Google.tokenURIMode", mode)
+		return conf
+	}
+
+	_, err := newProducer(config.New(), stats.NOP, dest, common.Opts{})
+	require.NotErrorIs(t, err, testconfig.ErrTokenURI, "off by default")
+
+	_, err = newProducer(newConf("block"), stats.NOP, dest, common.Opts{})
+	require.ErrorIs(t, err, testconfig.ErrTokenURI)
 }

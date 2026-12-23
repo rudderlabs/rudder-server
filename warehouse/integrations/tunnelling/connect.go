@@ -68,7 +68,7 @@ func Connect(dsn string, config Config, dialer *egress.Dialer) (*sql.DB, error) 
 
 	db, err := open(encodedDSN, dialer)
 	if errors.Is(err, privateip.ErrDenied) {
-		return nil, fmt.Errorf("checking ssh host: %w", privateip.ErrDenied)
+		return nil, fmt.Errorf("%w: checking ssh host: %w", ErrOpeningTunnel, privateip.ErrDenied)
 	}
 	if err != nil {
 		return nil, classifyTunnelError(err)
