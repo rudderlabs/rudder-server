@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,8 +17,10 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
+	kitconfig "github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/utils/types"
 )
 
@@ -74,6 +77,8 @@ func (m *RedisManager) CreateClient() {
 		}
 	}
 
+	netDialer := privateip.NewClientDialer(kitconfig.Default, "REDIS")
+
 	if m.clusterMode {
 		addrs := strings.Split(addr, ",")
 		for i := range addrs {
@@ -87,6 +92,10 @@ func (m *RedisManager) CreateClient() {
 			opts.TLSConfig = &tlsConfig
 		}
 		m.clusterClient = redis.NewClusterClient(&opts)
+		if dial := guardedDialer(netDialer, opts.TLSConfig); dial != nil {
+			// a ClusterClient dials through one client per node, created when the node is first needed
+			m.clusterClient.OnNewNode(func(node *redis.Client) { node.AddHook(dialHook{dial: dial}) })
+		}
 	} else {
 		var db int
 		if dbStr, ok := m.config["database"].(string); ok {
@@ -101,6 +110,47 @@ func (m *RedisManager) CreateClient() {
 			opts.TLSConfig = &tlsConfig
 		}
 		m.client = redis.NewClient(&opts)
+		if dial := guardedDialer(netDialer, opts.TLSConfig); dial != nil {
+			m.client.AddHook(dialHook{dial: dial})
+		}
+	}
+}
+
+// dialHook is a go-redis hook that opens every connection with dial instead of go-redis' default dialer.
+//
+// It is a hook and not Options.Dialer because go-redis keeps its own dial retries only when Options.Dialer is nil.
+// With a custom Dialer, each attempt of a command dials go-redis' DialerRetries times again, so a Redis that never
+// answers takes about four times as long to fail.
+type dialHook struct {
+	dial redis.DialHook
+}
+
+var _ redis.Hook = dialHook{}
+
+func (h dialHook) DialHook(redis.DialHook) redis.DialHook { return h.dial }
+
+func (dialHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook { return next }
+
+func (dialHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// guardedDialer returns a dial function that dials with netDialer, or nil, which keeps go-redis' default dialer,
+// when netDialer is nil.
+//
+// go-redis applies Options.TLSConfig only in its default dialer: without the tls.Dialer below, the dial function
+// would send plaintext to a TLS server. go-redis passes it a context that expires after its DialTimeout, so
+// netDialer needs no Timeout of its own.
+func guardedDialer(
+	netDialer *net.Dialer, tlsConfig *tls.Config,
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	switch {
+	case netDialer == nil:
+		return nil
+	case tlsConfig == nil:
+		return netDialer.DialContext
+	default:
+		return (&tls.Dialer{NetDialer: netDialer, Config: tlsConfig}).DialContext
 	}
 }
 
@@ -124,6 +174,9 @@ func (m *RedisManager) HMSet(key string, fields map[string]any) (err error) {
 func (*RedisManager) StatusCode(err error) int {
 	if err == nil {
 		return http.StatusOK
+	}
+	if errors.Is(err, privateip.ErrDenied) {
+		return http.StatusBadRequest
 	}
 	statusCode := http.StatusInternalServerError
 	errorString := err.Error()
