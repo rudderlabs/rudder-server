@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.97.2](https://github.com/rudderlabs/rudder-server/compare/v1.97.1...v1.97.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **batchrouter:** upload file descriptor leak ([#7728](https://github.com/rudderlabs/rudder-server/issues/7728)) ([72eaf5c](https://github.com/rudderlabs/rudder-server/commit/72eaf5c7a7e1984b645d2e214d5bd63bdb956972))
+* gateway enforces no suppressions for the first poll interval after start ([#7795](https://github.com/rudderlabs/rudder-server/issues/7795)) ([7e0eeca](https://github.com/rudderlabs/rudder-server/commit/7e0eecaaad70b0cb905745141a468167f5e27c4f))
+* gateway fails to start when the suppression backup service is unavailable ([#7796](https://github.com/rudderlabs/rudder-server/issues/7796)) ([1a07211](https://github.com/rudderlabs/rudder-server/commit/1a07211110c82fc7ba41121cf0aeae45a760ec3b))
+* gateway suppression logs name the wrong startup path and carry no durations ([#7797](https://github.com/rudderlabs/rudder-server/issues/7797)) ([98cf054](https://github.com/rudderlabs/rudder-server/commit/98cf0543c243f3ba3ce4697e902b5cabde177f3a))
+* **gateway:** request_ip leaks across events in a batch ([#7642](https://github.com/rudderlabs/rudder-server/issues/7642)) ([7bec31b](https://github.com/rudderlabs/rudder-server/commit/7bec31b765d19169f7883d08216e566aa3a02e90))
+* marketo bulk upload accepts any munchkin id ([#7782](https://github.com/rudderlabs/rudder-server/issues/7782)) ([e902354](https://github.com/rudderlabs/rudder-server/commit/e90235431959f19f71c0fe1237ab5ddc8016f603))
+* pubsub events with invalid attributes are retried endlessly ([#7805](https://github.com/rudderlabs/rudder-server/issues/7805)) ([325cacd](https://github.com/rudderlabs/rudder-server/commit/325cacdbf62d62dd4b7570302ce4c541c4770934))
+* redis destinations ignore blockPrivateIPs ([#7794](https://github.com/rudderlabs/rudder-server/issues/7794)) ([db5ea82](https://github.com/rudderlabs/rudder-server/commit/db5ea82a32080325d7952f9d381c9d7a6f7b67d1))
+* **router:** data race on saveDestinationResponse ([#7726](https://github.com/rudderlabs/rudder-server/issues/7726)) ([5240ceb](https://github.com/rudderlabs/rudder-server/commit/5240ceb6e6bcf74dd394268ad4981c3f70ed0cad))
+* **warehouse:** limit object storage credentials used in copy commands ([#7773](https://github.com/rudderlabs/rudder-server/issues/7773)) ([fd38ae2](https://github.com/rudderlabs/rudder-server/commit/fd38ae2e50f80df16184d59a3d2a8b503651b3dd))
+* **warehouse:** validation returns raw connection errors and token_uri is not checked ([#7786](https://github.com/rudderlabs/rudder-server/issues/7786)) ([0ca8493](https://github.com/rudderlabs/rudder-server/commit/0ca84937a84346af23d0330ff87cf958da533105))
+* **warehouse:** warehouse connections can reach private IPs ([#7780](https://github.com/rudderlabs/rudder-server/issues/7780)) ([4014ff6](https://github.com/rudderlabs/rudder-server/commit/4014ff6dfc066f6ac50a7a3e1d76c526ca95679d))
+
+
+### Miscellaneous
+
+* **deps:** bump the actions group across 1 directory with 2 updates ([#7784](https://github.com/rudderlabs/rudder-server/issues/7784)) ([1c40d43](https://github.com/rudderlabs/rudder-server/commit/1c40d43f633c3c5cf79e1b18a3656b513579c4c1))
+* **deps:** bump the frequent group across 1 directory with 3 updates ([#7783](https://github.com/rudderlabs/rudder-server/issues/7783)) ([4940e42](https://github.com/rudderlabs/rudder-server/commit/4940e425c526592a8bdf813a5c5c23d7df83ffc0))
+* **deps:** bump the go-deps group across 1 directory with 18 updates ([#7800](https://github.com/rudderlabs/rudder-server/issues/7800)) ([ce51660](https://github.com/rudderlabs/rudder-server/commit/ce516601a88cb0df1df1f4a1972401e7b1c94261))
+* **gateway:** remove stale blank-body TODO in webhook batcher ([#7791](https://github.com/rudderlabs/rudder-server/issues/7791)) ([12728ad](https://github.com/rudderlabs/rudder-server/commit/12728ad5c05436faa470359d9e914f786a1d7243))
+* remove server mode switching ([#7792](https://github.com/rudderlabs/rudder-server/issues/7792)) ([5894670](https://github.com/rudderlabs/rudder-server/commit/5894670517191716449eddea23626710ae84aebe))
+* **router:** cache per-job stats measurements ([#7583](https://github.com/rudderlabs/rudder-server/issues/7583)) ([c8dc21b](https://github.com/rudderlabs/rudder-server/commit/c8dc21bdb6b87bf622c459d444eeaf3b9c0d826c))
+
+
+### Documentation
+
+* refresh readme branding and visuals ([#7616](https://github.com/rudderlabs/rudder-server/issues/7616)) ([a2ea9fe](https://github.com/rudderlabs/rudder-server/commit/a2ea9fe60cefeadff6b13713ff9965670b91fb00))
+
 ## [1.97.1](https://github.com/rudderlabs/rudder-server/compare/v1.97.0...v1.97.1) (2026-12-18)
 
 
