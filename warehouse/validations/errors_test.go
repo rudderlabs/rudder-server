@@ -27,6 +27,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/oauth2"
 
+	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
@@ -71,6 +72,8 @@ func TestPublicError(t *testing.T) {
 		"untyped handshake in later step":     {warehouseutils.MSSQL, querying(errors.New("login error: x")), errConnection},
 		"token response":                      {warehouseutils.BQ, &url.Error{Op: "Post", Err: &oauth2.RetrieveError{Body: []byte("internal"), Response: &http.Response{}}}, errAuthentication},
 		"permission denied in later step":     {warehouseutils.POSTGRES, querying(permissionErr), nil},
+		"postgres no connect permission":      {warehouseutils.POSTGRES, connecting(permissionErr), errPermission},
+		"timeout of an API warehouse":         {warehouseutils.SNOWFLAKE, querying(context.DeadlineExceeded), nil},
 		"local file":                          {warehouseutils.POSTGRES, fileErr, nil},
 		"blocked setting":                     {warehouseutils.GCS, testconfig.ErrBlocked, nil},
 		"tunnel":                              {warehouseutils.POSTGRES, connecting(tunnelling.ErrSSHAuthFailed), errTunnel},
@@ -92,13 +95,14 @@ func TestPublicError(t *testing.T) {
 		})
 	}
 
-	t.Run("redshift IAM keeps its error", func(t *testing.T) {
-		err := connecting(errors.New("AssumeRole: AccessDenied"))
+	t.Run("redshift IAM keeps its errors", func(t *testing.T) {
 		dest := &backendconfig.DestinationT{
 			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: warehouseutils.RS},
 			Config:                map[string]any{"useIAMForAuth": true},
 		}
-		require.Equal(t, err, publicError(dest, err))
+		for _, err := range []error{connecting(errors.New("AssumeRole: AccessDenied")), querying(context.DeadlineExceeded)} {
+			require.Equal(t, err, publicError(dest, err))
+		}
 	})
 }
 
@@ -221,7 +225,7 @@ func TestValidate_GCSTokenURI(t *testing.T) {
 	cfg := map[string]any{"bucketProvider": "GCS", "bucketName": "b", "credentials": string(credentials)}
 
 	t.Run("block: no request is made", func(t *testing.T) {
-		t.Setenv("RSERVER_FILE_MANAGER_TEST_CONFIG_MODE", "block")
+		t.Setenv(config.ConfigKeyToEnv(config.DefaultEnvPrefix, "Google.tokenURIMode"), "block")
 		res := validateStep(t, warehouseutils.POSTGRES, "1", cfg)
 		require.False(t, res.Success)
 		require.Contains(t, res.Error, testconfig.ErrTokenURI.Error())

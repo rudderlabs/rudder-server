@@ -26,7 +26,8 @@ import (
 // Fixed messages returned in place of connection errors; the original error is logged.
 var (
 	errConnection     = errors.New("unable to connect: check the host, port, network access and SSL settings")
-	errAuthentication = errors.New("authentication failed: check the credentials")
+	errAuthentication = errors.New("authentication failed: check the credentials, the SSL settings and that RudderStack's IPs are allowed")
+	errPermission     = errors.New("permission denied: check that the user can connect to the database")
 	errDatabase       = errors.New("database does not exist or is not accessible")
 	errTunnel         = errors.New("unable to open the SSH tunnel: check the SSH host, port, user and key")
 )
@@ -70,29 +71,40 @@ func (e *warehouseError) Unwrap() error { return e.err }
 // publicError returns the error to show for a failed step. Connection errors are replaced by fixed messages; errors
 // of a warehouse or bucket that was reached, such as missing permissions, are kept.
 func publicError(dest *backendconfig.DestinationT, err error) error {
+	host := connectsToHost(dest)
 	if known := connectionError(err); known != nil {
 		return known
 	}
+	// Timeouts of API warehouses are slow queries, not unreachable hosts.
+	if host && errors.Is(err, context.DeadlineExceeded) {
+		return errConnection
+	}
 	whErr, ok := errors.AsType[*warehouseError](err)
-	if !ok {
-		return err
-	}
-	destType := dest.DestinationDefinition.Name
-	if _, ok := hostDestTypes[destType]; !ok {
-		return err
-	}
-	// Redshift with IAM auth goes through the Data API of a region, not to a host: keep its AssumeRole errors.
-	if useIAM, _ := dest.Config[model.UseIAMForAuthSetting.String()].(bool); destType == warehouseutils.RS && useIAM {
+	if !ok || !host {
 		return err
 	}
 	if slices.ContainsFunc(settingErrors, func(target error) bool { return errors.Is(err, target) }) {
 		return err
+	}
+	if pqErr, ok := errors.AsType[*pq.Error](err); ok && whErr.connecting && pqErr.Code == "42501" { // insufficient_privilege
+		return errPermission
 	}
 	// The drivers report many handshake failures as plain strings, so anything that isn't a server error is one.
 	if whErr.connecting || !isServerError(err) {
 		return errConnection
 	}
 	return err
+}
+
+// connectsToHost reports whether the destination connects to a host and port of the customer's choice.
+func connectsToHost(dest *backendconfig.DestinationT) bool {
+	destType := dest.DestinationDefinition.Name
+	if _, ok := hostDestTypes[destType]; !ok {
+		return false
+	}
+	// Redshift with IAM auth goes through the Data API of a region, not to a host: keep its AssumeRole errors.
+	useIAM, _ := dest.Config[model.UseIAMForAuthSetting.String()].(bool)
+	return destType != warehouseutils.RS || !useIAM
 }
 
 func isServerError(err error) bool {
@@ -143,7 +155,6 @@ func isNetworkError(err error) bool {
 		return true
 	}
 	return errors.Is(err, pq.ErrSSLNotSupported) ||
-		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, privateip.ErrDenied) ||
 		errors.Is(err, driver.ErrBadConn) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
