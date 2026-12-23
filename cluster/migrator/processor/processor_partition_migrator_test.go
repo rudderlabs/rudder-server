@@ -16,6 +16,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/etcd"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/rand"
+	"github.com/rudderlabs/rudder-go-kit/zstdjson"
 	etcdtypes "github.com/rudderlabs/rudder-schemas/go/cluster"
 
 	"github.com/rudderlabs/rudder-server/cluster/migrator/etcdkeys"
@@ -116,6 +117,58 @@ func TestProcessorPartitionMigrator(t *testing.T) {
 		require.Equal(t, 1, sourceMigrator.handleCalls, "source migrator NewSourceMigration should be called once")
 		require.Equal(t, 1, targetMigrator.runCalls, "target migrator Run should be called once")
 		require.Equal(t, 1, targetMigrator.handleCalls, "target migrator NewTargetMigration should be called once")
+	})
+
+	t.Run("handle new compressed migration", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 1*time.Minute)
+		defer cancel()
+
+		namespace := rand.String(10)
+		conf := config.New()
+		conf.Set("RELEASE_NAME", namespace)
+
+		received := make(chan *etcdtypes.PartitionMigration, 1)
+		migrator, err := NewProcessorPartitionMigratorBuilder(0, "test-node-0").
+			WithConfig(conf).
+			WithEtcdClient(etcdResource.Client).
+			WithSourceMigrator(&mockSourceMigrator{
+				handleFn: func(_ context.Context, migration *etcdtypes.PartitionMigration) error {
+					received <- migration
+					return nil
+				},
+			}).
+			WithTargetMigrator(&mockTargetMigrator{}).
+			Build()
+		require.NoError(t, err)
+		require.NoError(t, migrator.Start())
+		defer migrator.Stop()
+
+		migrationID := rand.String(10)
+		migration := &etcdtypes.PartitionMigration{
+			ID:     migrationID,
+			Status: etcdtypes.PartitionMigrationStatusNew,
+			Jobs: []*etcdtypes.PartitionMigrationJobHeader{
+				{JobID: "job-1", SourceNode: 0, TargetNode: 1, Partitions: []string{"partition-1", "partition-2"}},
+			},
+			AckKeyPrefix: "/" + namespace + "/migration/ack/" + migrationID,
+		}
+		value, err := jsonrs.Marshal(migration)
+		require.NoError(t, err)
+		value, err = zstdjson.Compress(value)
+		require.NoError(t, err)
+		_, err = etcdResource.Client.Put(ctx, etcdkeys.MigrationRequestKeyPrefix(conf)+migrationID, string(value))
+		require.NoError(t, err)
+
+		select {
+		case got := <-received:
+			require.Equal(t, migration, got)
+		case <-ctx.Done():
+			t.Fatal("compressed migration not received")
+		}
+		require.Eventually(t, func() bool {
+			resp, err := etcdResource.Client.Get(ctx, migration.AckKey("test-node-0"))
+			return err == nil && len(resp.Kvs) == 1
+		}, 30*time.Second, 100*time.Millisecond, "ack event not received")
 	})
 
 	t.Run("start with error", func(t *testing.T) {
