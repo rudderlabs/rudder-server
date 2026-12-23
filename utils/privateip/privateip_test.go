@@ -240,7 +240,7 @@ func TestNewWarehouseDialer(t *testing.T) {
 		{"unknown mode", map[string]any{"Warehouse.privateIPMode": "on"}, "off", "off", "off"},
 		{"one type", map[string]any{"Warehouse.postgres.privateIPMode": "block"}, "block", "off", "block"},
 		{"all except one type", map[string]any{"Warehouse.privateIPMode": "block", "Warehouse.postgres.privateIPMode": "off"}, "off", "block", "off"},
-		{"one destination", map[string]any{"Warehouse.privateIPMode": "block", "Warehouse.dest.privateIPMode": "report"}, "block", "block", "report"},
+		{"one destination", map[string]any{"Warehouse.privateIPMode": "block", "Warehouse.postgres.dest.privateIPMode": "report"}, "block", "block", "report"},
 		{"invalid ranges", map[string]any{"Warehouse.privateIPMode": "block", "privateIPRanges": "not-a-cidr"}, "off", "off", "off"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

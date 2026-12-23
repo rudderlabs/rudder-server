@@ -292,3 +292,16 @@ func TestConnectChecksSSHHost(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectRefusesInvalidSSHUserAndHost(t *testing.T) {
+	for _, c := range []string{"/", "?", "#"} {
+		for _, config := range []Config{
+			{sshUser: "user" + c + "x", sshHost: "bastion", sshPort: "22", sshPrivateKey: "key"},
+			{sshUser: "user", sshHost: "bastion" + c + "x", sshPort: "22", sshPrivateKey: "key"},
+		} {
+			db, err := Connect("postgres://user:password@db:5432/x?sslmode=disable", config, nil)
+			require.Nil(t, db)
+			require.ErrorIs(t, err, ErrInvalidSSHHost, "user %q, host %q", config[sshUser], config[sshHost])
+		}
+	}
+}

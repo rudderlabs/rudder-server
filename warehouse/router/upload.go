@@ -742,6 +742,11 @@ func (job *UploadJob) Aborted(attempts int, startTime time.Time) bool {
 	return attempts > job.config.minRetryAttempts && job.now().Sub(startTime) > job.config.retryTimeWindow
 }
 
+// abortsOn reports whether an upload failing with errorType stops retrying.
+func (job *UploadJob) abortsOn(errorType model.JobErrorType, attempts int, firstAttemptTime time.Time) bool {
+	return errorType == model.PrivateIPError || job.Aborted(attempts, firstAttemptTime) // retrying a refused connection cannot succeed
+}
+
 func (job *UploadJob) setUploadError(statusError error, state string) (string, error) {
 	var (
 		jobErrorType               = job.errorHandler.MatchUploadJobErrorType(statusError)
@@ -781,8 +786,7 @@ func (job *UploadJob) setUploadError(statusError error, state string) (string, e
 	// exceeded.
 	uploadErrorAttempts := uploadErrors[state]["attempt"].(int)
 
-	// retrying a refused connection cannot succeed
-	if job.Aborted(uploadErrorAttempts, job.getUploadFirstAttemptTime()) || jobErrorType == model.PrivateIPError {
+	if job.abortsOn(jobErrorType, uploadErrorAttempts, job.getUploadFirstAttemptTime()) {
 		state = model.Aborted
 	}
 

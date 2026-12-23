@@ -30,8 +30,8 @@ import (
 
 const defaultTimeout = 30 * time.Second
 
-// Dialer finds connections to private IPs, and refuses them in block mode. A nil Dialer blocks nothing: its Open methods and Resolve behave
-// as if there were no dialer.
+// Dialer finds connections to private IPs, and refuses them in block mode. A nil Dialer blocks nothing: its Open
+// methods and CheckHost behave as if there were no dialer.
 type Dialer struct {
 	*net.Dialer
 }
@@ -126,22 +126,21 @@ func (d *Dialer) DBOptions() []sqlconnect.DBOption {
 	return []sqlconnect.DBOption{sqlconnect.WithDialControl(d.Control)}
 }
 
-// Resolve is for clients that take no dialer. It returns an IP of host, or privateip.ErrDenied if any of its IPs
-// is private. Connecting to the returned IP rather than to host keeps a second lookup from yielding another one.
-func (d *Dialer) Resolve(ctx context.Context, host string) (string, error) {
+// CheckHost runs the dialer's check on every IP of host before connecting, for clients that retry a refused dial.
+func (d *Dialer) CheckHost(ctx context.Context, host string) error {
 	if d == nil {
-		return host, nil
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
 	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
-		return "", err
+		return err
 	}
 	for _, addr := range addrs {
 		if err := d.Control("tcp", net.JoinHostPort(addr.String(), "0"), nil); err != nil {
-			return "", err
+			return err
 		}
 	}
-	return addrs[0].Unmap().String(), nil
+	return nil
 }

@@ -127,8 +127,7 @@ func (f *MicrosoftFabric) connectionConfig() sqlconnectconfig.Fabric {
 }
 
 func (f *MicrosoftFabric) connect() (*sqlmw.DB, error) {
-	connConfig := f.connectionConfig()
-	credentialsJSON, err := jsonrs.Marshal(connConfig)
+	credentialsJSON, err := jsonrs.Marshal(f.connectionConfig())
 	if err != nil {
 		return nil, fmt.Errorf("marshalling credentials: %w", err)
 	}

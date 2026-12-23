@@ -169,7 +169,7 @@ func TestTestConnectionBlocksPrivateIPs(t *testing.T) {
 
 			conf = config.New()
 			conf.Set("Warehouse.privateIPMode", "block")
-			conf.Set("Warehouse.destination.privateIPMode", "off")
+			conf.Set("Warehouse."+whutils.WHDestNameMap[tc.destType]+".destination.privateIPMode", "off")
 			allowed(t, conf)
 
 			conf = config.New()
@@ -233,15 +233,13 @@ func TestAllowedConnections(t *testing.T) {
 	})
 }
 
-func TestResolve(t *testing.T) {
+func TestCheckHost(t *testing.T) {
 	warehouse := newWarehouse(whutils.POSTGRES, nil)
 
 	t.Run("disabled", func(t *testing.T) {
 		dialer := egress.NewDialer(config.New(), stats.NOP, logger.NOP, &warehouse)
 		require.Nil(t, dialer)
-		host, err := dialer.Resolve(t.Context(), "localhost")
-		require.NoError(t, err)
-		require.Equal(t, "localhost", host)
+		require.NoError(t, dialer.CheckHost(t.Context(), "localhost"))
 	})
 
 	conf := config.New()
@@ -249,16 +247,12 @@ func TestResolve(t *testing.T) {
 	dialer := egress.NewDialer(conf, stats.NOP, logger.NOP, &warehouse)
 
 	for _, host := range []string{"localhost", "10.0.0.1", "172.20.0.1", "169.254.169.254", "::1", "::ffff:10.0.0.1", "0.0.0.0"} {
-		_, err := dialer.Resolve(t.Context(), host)
-		require.ErrorIs(t, err, privateip.ErrDenied, host)
+		require.ErrorIs(t, dialer.CheckHost(t.Context(), host), privateip.ErrDenied, host)
 	}
 	for _, host := range []string{"8.8.8.8", "2001:4860:4860::8888"} {
-		ip, err := dialer.Resolve(t.Context(), host)
-		require.NoError(t, err)
-		require.Equal(t, host, ip)
+		require.NoError(t, dialer.CheckHost(t.Context(), host), host)
 	}
-	_, err := dialer.Resolve(t.Context(), "")
-	require.Error(t, err, "an empty host would be dialled as localhost")
+	require.Error(t, dialer.CheckHost(t.Context(), ""), "an empty host would be dialled as localhost")
 }
 
 func TestRefused(t *testing.T) {

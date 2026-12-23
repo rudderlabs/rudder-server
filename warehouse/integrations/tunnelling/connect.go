@@ -24,6 +24,7 @@ var (
 	ErrSSHUnreachable  = errors.New("ssh host unreachable")
 	ErrSSHAuthFailed   = errors.New("ssh authentication failed")
 	ErrSSHInvalidKey   = errors.New("invalid ssh private key")
+	ErrInvalidSSHHost  = errors.New("invalid ssh user or host")
 )
 
 const (
@@ -75,6 +76,7 @@ func Connect(dsn string, config Config, dialer *egress.Dialer) (*sql.DB, error) 
 
 	err = db.Ping()
 	if err != nil {
+		_ = db.Close() // also closes the tunnel
 		return nil, fmt.Errorf("pinging warehouse connection: %w", err)
 	}
 
@@ -126,6 +128,10 @@ func extractTunnelConfig(config Config) (*stunnel.Config, error) {
 	}
 	if privateKey, err = readString(sshPrivateKey, config); err != nil {
 		return nil, err
+	}
+	// both end up in the tunnel's dsn, where these would change its meaning
+	if strings.ContainsAny(*user, "/?#") || strings.ContainsAny(*host, "/?#") {
+		return nil, ErrInvalidSSHHost
 	}
 
 	portInt, err := strconv.Atoi(*port)

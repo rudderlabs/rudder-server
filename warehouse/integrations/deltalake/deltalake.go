@@ -231,7 +231,7 @@ func (d *Deltalake) connect() (*sqlmiddleware.DB, error) {
 
 	dialer := egress.NewDialer(d.conf, d.stats, d.logger, &d.Warehouse)
 	// the driver retries a refused dial for minutes, so the host is checked first
-	if _, err := dialer.Resolve(context.Background(), host); err != nil {
+	if err := dialer.CheckHost(context.Background(), host); err != nil {
 		return nil, fmt.Errorf("checking databricks host: %w", err)
 	}
 

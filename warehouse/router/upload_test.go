@@ -508,6 +508,17 @@ func TestUploadJobT_Aborted(t *testing.T) {
 	}
 }
 
+func TestUploadJob_AbortsOn(t *testing.T) {
+	now := time.Date(2021, 1, 1, 6, 0, 0, 0, time.UTC)
+	job := &UploadJob{now: func() time.Time { return now }, ctx: context.Background()}
+	job.config.minRetryAttempts = 3
+	job.config.retryTimeWindow = 3 * time.Hour
+
+	require.True(t, job.abortsOn(model.PrivateIPError, 1, now), "a refused connection aborts on the first attempt")
+	require.False(t, job.abortsOn(model.UncategorizedError, 1, now), "other errors are retried")
+	require.True(t, job.abortsOn(model.UncategorizedError, 5, now.Add(-4*time.Hour)), "other errors abort once out of retries")
+}
+
 type mockPendingTablesRepo struct {
 	pendingTables []model.PendingTableUpload
 	err           error
