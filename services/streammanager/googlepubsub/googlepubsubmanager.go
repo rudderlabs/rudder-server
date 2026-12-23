@@ -35,6 +35,14 @@ import (
 	"github.com/rudderlabs/rudder-server/utils/testconfig"
 )
 
+// Pub/Sub rules for message attributes, see https://cloud.google.com/pubsub/docs/publisher#using-attributes
+const (
+	maxAttributes              = 100
+	maxAttributeKeySize        = 256
+	maxAttributeValueSize      = 1024
+	reservedAttributeKeyPrefix = "goog"
+)
+
 type PubSubConfig struct {
 	Credentials                          string              `json:"credentials"`
 	ProjectId                            string              `json:"projectId"`
@@ -269,6 +277,9 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 		for k, v := range attributes {
 			attributesMap[k] = v.Str
 		}
+		if err := validateAttributes(attributesMap); err != nil {
+			return http.StatusBadRequest, "Failure", "[GooglePubSub] error :: " + err.Error()
+		}
 		message = &pubsub.Message{
 			Data:       value,
 			Attributes: attributesMap,
@@ -302,6 +313,26 @@ func (producer *GooglePubSubProducer) Produce(jsonData json.RawMessage, _ any) (
 	return http.StatusOK, respStatus, responseMessage
 }
 
+// validateAttributes checks the attributes against the Pub/Sub rules. The client publishes messages in batches and
+// Pub/Sub rejects a whole batch if one of its messages is invalid, so an invalid message must not reach the client.
+func validateAttributes(attributes map[string]string) error {
+	if len(attributes) > maxAttributes {
+		return fmt.Errorf("message has %d attributes, limit is %d", len(attributes), maxAttributes)
+	}
+	for k, v := range attributes {
+		if len(k) > maxAttributeKeySize {
+			return fmt.Errorf("attribute key size is %d bytes, limit is %d", len(k), maxAttributeKeySize)
+		}
+		if strings.HasPrefix(k, reservedAttributeKeyPrefix) {
+			return fmt.Errorf("attribute key %q starts with the reserved prefix %q", k, reservedAttributeKeyPrefix)
+		}
+		if len(v) > maxAttributeValueSize {
+			return fmt.Errorf("attribute %q value size is %d bytes, limit is %d", k, len(v), maxAttributeValueSize)
+		}
+	}
+	return nil
+}
+
 // Close closes a given producer
 func (producer *GooglePubSubProducer) Close() error {
 	var err error
@@ -325,15 +356,16 @@ func getError(err error) (statusCode int) {
 	if status.Code(err) == codes.Unauthenticated && strings.Contains(status.Convert(err).Message(), "per-RPC creds failed") {
 		return http.StatusServiceUnavailable
 	}
+	if errors.Is(err, pubsub.ErrOversizedMessage) {
+		return http.StatusBadRequest
+	}
 	switch status.Code(err) {
 	case codes.Canceled:
 		statusCode = statusClientClosedRequest
-	case codes.Unknown:
-	case codes.InvalidArgument:
-	case codes.FailedPrecondition:
-	case codes.Aborted:
-	case codes.OutOfRange:
-	case codes.Unimplemented:
+	case codes.Unknown, codes.InvalidArgument, codes.FailedPrecondition, codes.Aborted, codes.OutOfRange, codes.Unimplemented:
+		// The error is shared by all messages of a batch, so a 4xx would abort valid messages along with the invalid one.
+		// With a 5xx the router retries them, up to its retry limits.
+		statusCode = http.StatusInternalServerError
 	case codes.DataLoss:
 		statusCode = http.StatusBadRequest
 	case codes.DeadlineExceeded:
