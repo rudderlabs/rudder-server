@@ -25,6 +25,7 @@ import (
 	warehouseclient "github.com/rudderlabs/rudder-server/warehouse/client"
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/types"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/egress"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/logfield"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
@@ -228,12 +229,18 @@ func (d *Deltalake) connect() (*sqlmiddleware.DB, error) {
 		MaxRetryWaitTime: d.config.retryMaxWait,
 	}
 
+	dialer := egress.NewDialer(d.conf, d.stats, d.logger, &d.Warehouse)
+	// the driver retries a refused dial for minutes, so the host is checked first
+	if err := dialer.CheckHost(context.Background(), host); err != nil {
+		return nil, fmt.Errorf("checking databricks host: %w", err)
+	}
+
 	credentialsJSON, err := jsonrs.Marshal(data)
 	if err != nil {
 		return nil, fmt.Errorf("marshalling credentials: %w", err)
 	}
 
-	sqlConnectDB, err := sqlconnect.NewDB("databricks", credentialsJSON)
+	sqlConnectDB, err := sqlconnect.NewDB("databricks", credentialsJSON, dialer.DBOptions()...)
 	if err != nil {
 		return nil, fmt.Errorf("creating sqlconnect db: %w", err)
 	}

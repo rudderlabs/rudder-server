@@ -613,7 +613,7 @@ func TestIntegration(t *testing.T) {
 					},
 				}
 
-				db, err := tunnelling.Connect(dsn, tunnelInfo.Config)
+				db, err := tunnelling.Connect(dsn, tunnelInfo.Config, nil)
 				require.NoError(t, err)
 				require.NoError(t, db.Ping())
 				t.Cleanup(func() {

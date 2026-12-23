@@ -24,6 +24,7 @@ import (
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/services/alerta"
 	migrator "github.com/rudderlabs/rudder-server/services/sql-migrator"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/manager"
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/redshift"
@@ -506,6 +507,30 @@ func TestUploadJobT_Aborted(t *testing.T) {
 			require.Equal(t, tc.expected, job.Aborted(tc.attempts, tc.startTime))
 		})
 	}
+}
+
+func TestUploadJob_SetUploadError(t *testing.T) {
+	db := setupUploadTest(t, "testdata/sql/stats_test.sql")
+	conf := config.New()
+	conf.Set("Reporting.enabled", false)
+	ujf := &UploadJobFactory{conf: conf, logger: logger.NOP, statsFactory: stats.NOP, db: sqlmiddleware.New(db)}
+	newJob := func() *UploadJob {
+		return ujf.NewUploadJob(context.Background(), &model.UploadJob{
+			Upload:    model.Upload{ID: 1, SourceID: "test-sourceID", DestinationID: "test-destinationID", Error: []byte("{}")},
+			Warehouse: model.Warehouse{Type: "POSTGRES"},
+		}, nil)
+	}
+
+	t.Run("a refused connection aborts on the first attempt", func(t *testing.T) {
+		state, err := newJob().setUploadError(fmt.Errorf("connecting: %w", privateip.ErrDenied), InternalProcessingFailed)
+		require.NoError(t, err)
+		require.Equal(t, model.Aborted, state)
+	})
+	t.Run("other errors are retried", func(t *testing.T) {
+		state, err := newJob().setUploadError(errors.New("connecting"), InternalProcessingFailed)
+		require.NoError(t, err)
+		require.Equal(t, InternalProcessingFailed, state)
+	})
 }
 
 type mockPendingTablesRepo struct {

@@ -96,11 +96,11 @@ require (
 	github.com/rudderlabs/bing-ads-go-sdk v0.3.2
 	github.com/rudderlabs/keydb v1.6.0
 	github.com/rudderlabs/rudder-cp-sdk v1.6.0
-	github.com/rudderlabs/rudder-go-kit v0.92.0
+	github.com/rudderlabs/rudder-go-kit v0.93.0
 	github.com/rudderlabs/rudder-observability-kit v0.0.8
 	github.com/rudderlabs/rudder-schemas v0.12.1
 	github.com/rudderlabs/rudder-transformer/go v1.176.2
-	github.com/rudderlabs/sqlconnect-go v1.38.4
+	github.com/rudderlabs/sqlconnect-go v1.39.0
 	github.com/samber/lo v1.53.0
 	github.com/segmentio/go-hll v1.0.1
 	github.com/segmentio/kafka-go v0.4.51

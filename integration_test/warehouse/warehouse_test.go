@@ -611,7 +611,7 @@ func TestUploads(t *testing.T) {
 			},
 		}
 
-		tunnelDB, err := tunnelling.Connect(tunnelDSN, tunnelInfo.Config)
+		tunnelDB, err := tunnelling.Connect(tunnelDSN, tunnelInfo.Config, nil)
 		require.NoError(t, err)
 		require.NoError(t, tunnelDB.Ping())
 		requireDownstreamEventsCount(t, ctx, sqlmw.New(tunnelDB), fmt.Sprintf("%s.%s", namespace, "tracks"), events, defaultTimeout)

@@ -19,6 +19,7 @@ import (
 
 	"github.com/rudderlabs/rudder-server/services/notifier"
 	migrator "github.com/rudderlabs/rudder-server/services/sql-migrator"
+	"github.com/rudderlabs/rudder-server/utils/privateip"
 	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/repo"
@@ -500,4 +501,57 @@ func getAll(t testing.TB, ctx context.Context, sourceRepo sourceRepo, runs ...jo
 		jobs = append(jobs, job)
 	}
 	return jobs
+}
+
+// TestSourceAbortsRefusedConnection stays out of TestSource, which is skipped.
+func TestSourceAbortsRefusedConnection(t *testing.T) {
+	pool, err := dockertest.NewPool("")
+	require.NoError(t, err)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second).UTC()
+
+	db := setupDB(t, pool)
+	sr := repo.NewSource(db, repo.WithNow(func() time.Time { return now }))
+	ids, err := sr.Insert(ctx, []model.SourceJob{{
+		SourceID:      "source",
+		DestinationID: "destination",
+		WorkspaceID:   "workspace",
+		TableName:     "table",
+		JobType:       model.SourceJobTypeDeleteByJobRunID,
+		Metadata: fmt.Appendf(nil, `{"job_run_id":"job_run","task_run_id":"task_run","jobtype":"%s","start_time":"%s"}`,
+			model.SourceJobTypeDeleteByJobRunID, now.Format(time.RFC3339)),
+	}})
+	require.NoError(t, err)
+
+	response := make(chan *notifier.PublishResponse, 1)
+	response <- &notifier.PublishResponse{Jobs: []notifier.Job{{
+		Payload: fmt.Appendf(nil, `{"id": %d}`, ids[0]),
+		Status:  notifier.Failed,
+		Error:   errors.New("connecting: " + privateip.ErrDenied.Error()), // the notifier keeps only the message
+	}}}
+	close(response)
+	publishResponse := make(chan chan *notifier.PublishResponse, 1)
+	publishResponse <- response
+	close(publishResponse)
+
+	c := config.New()
+	c.Set("Warehouse.jobs.processingSleepInterval", "1ms")
+	c.Set("Warehouse.jobs.maxAttemptsPerJob", 5)
+	m := New(c, logger.NOP, stats.NOP, db, newMockPublisher(publishResponse, nil))
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	g, gCtx := errgroup.WithContext(runCtx)
+	g.Go(func() error { return m.Run(gCtx) })
+	require.Eventually(t, func() bool {
+		job, err := m.sourceRepo.GetByJobRunTaskRun(ctx, "job_run", "task_run")
+		return err == nil && job.Status == model.SourceJobStatusAborted
+	}, 30*time.Second, 50*time.Millisecond)
+	cancel()
+	_ = g.Wait()
+
+	job, err := m.sourceRepo.GetByJobRunTaskRun(ctx, "job_run", "task_run")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), job.Attempts)
+	require.ErrorContains(t, job.Error, privateip.ErrDenied.Error())
 }

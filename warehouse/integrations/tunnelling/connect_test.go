@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"syscall"
 	"testing"
 
 	"github.com/ory/dockertest/v3"
@@ -14,6 +15,9 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/postgres"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/sshserver"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/keygen"
+
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/egress"
 )
 
 func TestConnect(t *testing.T) {
@@ -172,7 +176,7 @@ func TestConnect(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			db, err := Connect(tc.dsn, tc.config)
+			db, err := Connect(tc.dsn, tc.config, nil)
 			if tc.errorContains != "" {
 				require.Nil(t, db)
 				require.ErrorContains(t, err, tc.errorContains)
@@ -190,7 +194,7 @@ func TestConnectErrorsDoNotLeakDSN(t *testing.T) {
 	t.Run("malformed ssh user", func(t *testing.T) {
 		db, err := Connect("postgres://user:SECRETDBPASSWORD@db:5432/x?sslmode=disable", Config{
 			sshUser: "ro%zzot", sshHost: "bastion", sshPort: "22", sshPrivateKey: privateKey,
-		})
+		}, nil)
 		require.Nil(t, db)
 		require.ErrorIs(t, err, ErrOpeningTunnel)
 		require.NotContains(t, err.Error(), "SECRETKEYMATERIAL")
@@ -199,7 +203,7 @@ func TestConnectErrorsDoNotLeakDSN(t *testing.T) {
 	t.Run("unparsable warehouse dsn", func(t *testing.T) {
 		db, err := Connect("postgres://user:SECRETDBPASSWORD@db:5432/x\x7f", Config{
 			sshUser: "user", sshHost: "bastion", sshPort: "22", sshPrivateKey: privateKey,
-		})
+		}, nil)
 		require.Nil(t, db)
 		require.ErrorIs(t, err, ErrEncodingDSN)
 		require.NotContains(t, err.Error(), "SECRETDBPASSWORD")
@@ -241,11 +245,63 @@ func TestConnectClassifiesTunnelErrors(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			db, err := Connect(dsn, tc.config)
+			db, err := Connect(dsn, tc.config, nil)
 			require.Nil(t, db)
 			require.Equal(t, tc.wantErr, err)
 			require.NotContains(t, err.Error(), "PRIVATE KEY")
 			require.NotContains(t, err.Error(), "SECRETDBPASSWORD")
 		})
+	}
+}
+
+func TestConnectChecksSSHHost(t *testing.T) {
+	keyPath, _, err := keygen.NewRSAKeyPair(2048, keygen.SaveTo(t.TempDir()))
+	require.NoError(t, err)
+	key, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+
+	for _, address := range []string{"127.0.0.1", "::1"} {
+		t.Run(address, func(t *testing.T) {
+			listener, err := net.Listen("tcp", net.JoinHostPort(address, "0"))
+			if err != nil {
+				t.Skipf("listening on %s: %v", address, err)
+			}
+			defer func() { _ = listener.Close() }()
+			accepted := make(chan struct{}, 1)
+			go func() {
+				if conn, err := listener.Accept(); err == nil {
+					accepted <- struct{}{}
+					_ = conn.Close()
+				}
+			}()
+			conf := Config{
+				sshUser: "user", sshHost: address, sshPort: strconv.Itoa(listener.Addr().(*net.TCPAddr).Port), sshPrivateKey: string(key),
+			}
+			const dsn = "postgres://user:password@db:5432/x?sslmode=disable"
+
+			denying := &egress.Dialer{Dialer: &net.Dialer{Control: privateip.Control(nil)}}
+			_, err = Connect(dsn, conf, denying)
+			require.ErrorIs(t, err, privateip.ErrDenied)
+			require.Empty(t, accepted)
+
+			allowing := &egress.Dialer{Dialer: &net.Dialer{Control: func(string, string, syscall.RawConn) error { return nil }}}
+			_, err = Connect(dsn, conf, allowing)
+			require.Error(t, err, "the listener is not an SSH server")
+			require.NotErrorIs(t, err, privateip.ErrDenied)
+			require.Len(t, accepted, 1)
+		})
+	}
+}
+
+func TestConnectRefusesInvalidSSHUserAndHost(t *testing.T) {
+	for _, c := range []string{"/", "?", "#"} {
+		for _, config := range []Config{
+			{sshUser: "user" + c + "x", sshHost: "bastion", sshPort: "22", sshPrivateKey: "key"},
+			{sshUser: "user", sshHost: "bastion" + c + "x", sshPort: "22", sshPrivateKey: "key"},
+		} {
+			db, err := Connect("postgres://user:password@db:5432/x?sslmode=disable", config, nil)
+			require.Nil(t, db)
+			require.ErrorIs(t, err, ErrInvalidSSHHost, "user %q, host %q", config[sshUser], config[sshHost])
+		}
 	}
 }

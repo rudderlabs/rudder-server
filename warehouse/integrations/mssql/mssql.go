@@ -30,6 +30,7 @@ import (
 	"github.com/rudderlabs/rudder-server/warehouse/client"
 	sqlmw "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/types"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/egress"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/service/loadfiles/downloader"
 	"github.com/rudderlabs/rudder-server/warehouse/logfield"
@@ -171,7 +172,7 @@ func (ms *MSSQL) connect() (*sqlmw.DB, error) {
 		RawQuery: query.Encode(),
 	}
 
-	db, err := sql.Open("sqlserver", connUrl.String())
+	db, err := egress.NewDialer(ms.conf, ms.stats, ms.logger, &ms.warehouse).OpenSQLServer(connUrl.String())
 	if err != nil {
 		return nil, fmt.Errorf("opening connection: %w", err)
 	}

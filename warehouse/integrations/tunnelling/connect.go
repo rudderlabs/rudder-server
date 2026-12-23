@@ -10,6 +10,8 @@ import (
 
 	stunnel "github.com/rudderlabs/rudder-go-kit/sqltunnels/driver/ssh"
 
+	"github.com/rudderlabs/rudder-server/utils/privateip"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/egress"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -22,6 +24,7 @@ var (
 	ErrSSHUnreachable  = errors.New("ssh host unreachable")
 	ErrSSHAuthFailed   = errors.New("ssh authentication failed")
 	ErrSSHInvalidKey   = errors.New("invalid ssh private key")
+	ErrInvalidSSHHost  = errors.New("invalid ssh user or host")
 )
 
 const (
@@ -49,8 +52,9 @@ func ExtractTunnelInfoFromDestinationConfig(config Config) *TunnelInfo {
 	}
 }
 
-// Connect establishes a database connection over an SSH tunnel.
-func Connect(dsn string, config Config) (*sql.DB, error) {
+// Connect establishes a database connection over an SSH tunnel. dialer checks the SSH host only: the warehouse host
+// is reached from the customer's network.
+func Connect(dsn string, config Config, dialer *egress.Dialer) (*sql.DB, error) {
 	tunnelConfig, err := extractTunnelConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("reading ssh tunnel config: %w", err)
@@ -62,17 +66,33 @@ func Connect(dsn string, config Config) (*sql.DB, error) {
 		return nil, ErrEncodingDSN
 	}
 
-	db, err := sql.Open("sql+ssh", encodedDSN)
+	db, err := open(encodedDSN, dialer)
+	if errors.Is(err, privateip.ErrDenied) {
+		return nil, fmt.Errorf("checking ssh host: %w", privateip.ErrDenied)
+	}
 	if err != nil {
 		return nil, classifyTunnelError(err)
 	}
 
 	err = db.Ping()
 	if err != nil {
+		_ = db.Close() // also closes the tunnel
 		return nil, fmt.Errorf("pinging warehouse connection: %w", err)
 	}
 
 	return db, nil
+}
+
+// open opens the tunnel, dialling the SSH host through dialer when it is set.
+func open(encodedDSN string, dialer *egress.Dialer) (*sql.DB, error) {
+	if dialer == nil {
+		return sql.Open("sql+ssh", encodedDSN)
+	}
+	connector, err := stunnel.NewConnector(encodedDSN, dialer.Dialer)
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(connector), nil
 }
 
 // classifyTunnelError maps an error from opening the tunnel to a fixed error per failure class.
@@ -108,6 +128,10 @@ func extractTunnelConfig(config Config) (*stunnel.Config, error) {
 	}
 	if privateKey, err = readString(sshPrivateKey, config); err != nil {
 		return nil, err
+	}
+	// both end up in the tunnel's dsn, where these would change its meaning
+	if strings.ContainsAny(*user, "/?#") || strings.ContainsAny(*host, "/?#") {
+		return nil, ErrInvalidSSHHost
 	}
 
 	portInt, err := strconv.Atoi(*port)
