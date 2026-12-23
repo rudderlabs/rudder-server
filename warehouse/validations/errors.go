@@ -23,8 +23,7 @@ import (
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
-// Errors returned to the caller in place of connection errors. The caller chooses the host, so the original error
-// would tell them what is listening on it, or relay its response.
+// Fixed messages returned in place of connection errors; the original error is logged.
 var (
 	errConnection     = errors.New("unable to connect: check the host, port, network access and SSL settings")
 	errAuthentication = errors.New("authentication failed: check the credentials")
@@ -32,7 +31,7 @@ var (
 	errTunnel         = errors.New("unable to open the SSH tunnel: check the SSH host, port, user and key")
 )
 
-// tunnelErrors tell whether the SSH host resolved, was listening, and spoke SSH.
+// tunnelErrors are the SSH tunnel's connection errors.
 var tunnelErrors = []error{
 	tunnelling.ErrSSHHostNotFound,
 	tunnelling.ErrSSHUnreachable,
