@@ -1141,8 +1141,8 @@ github.com/rudderlabs/pq v1.12.3-rudder.2 h1:fWB4zCkuRCHMrm/J5nZEV/lf6SxfiL280MP
 github.com/rudderlabs/pq v1.12.3-rudder.2/go.mod h1:/p+8NSbOcwzAEI7wiMXFlgydTwcgTr3OSKMsD2BitpA=
 github.com/rudderlabs/rudder-cp-sdk v1.6.0 h1:1z0D/cBMcTR0aeTHuEZMliaOpoMJUFqcOLdnw9ByYD8=
 github.com/rudderlabs/rudder-cp-sdk v1.6.0/go.mod h1:/allwbNcfTyoVVYCenVTyDt1cgz5D3fXZlW1LIv9aYg=
-github.com/rudderlabs/rudder-go-kit v0.92.1-0.20261222165106-8c7c393dfe2f h1:lYRrhHyQlg1NZPF9/xs+ozK7iwXg2Y5jrP1WRCkdpi0=
-github.com/rudderlabs/rudder-go-kit v0.92.1-0.20261222165106-8c7c393dfe2f/go.mod h1:YYniKAtRhh1fRicn0tiJPiNl+pol4wV/mHZma+Z3kBk=
+github.com/rudderlabs/rudder-go-kit v0.93.0 h1:tBNr17+OuXR1lCU3WvP+/qssEjhatD5ICZqTYu6SQaU=
+github.com/rudderlabs/rudder-go-kit v0.93.0/go.mod h1:YYniKAtRhh1fRicn0tiJPiNl+pol4wV/mHZma+Z3kBk=
 github.com/rudderlabs/rudder-observability-kit v0.0.8 h1:K/4sSuvLHy6P2hSvDpLx6zPl1RvngvmVdpI1KEfbUj8=
 github.com/rudderlabs/rudder-observability-kit v0.0.8/go.mod h1:kACGy+jiPLV/DUz9YukipOW3ysvxklb41shPB54fxg0=
 github.com/rudderlabs/rudder-schemas v0.12.1 h1:oVzy6hRQ0MiNVxYZC2rF9QjB2oU1KVT3ZdpqNgwDNQ8=
@@ -1151,8 +1151,8 @@ github.com/rudderlabs/rudder-transformer/go v1.176.2 h1:vY2vGX0eHR8P8qriyMacLNGh
 github.com/rudderlabs/rudder-transformer/go v1.176.2/go.mod h1:3NGitPz4pYRRZ6Xt09S+8hb0tHK/9pZcKJ3OgOTaSmE=
 github.com/rudderlabs/sonnet v1.0.3 h1:Qqc2gfTarEFoaUO63T8FfuUhKlQsJiU1UAlpp7+qGMQ=
 github.com/rudderlabs/sonnet v1.0.3/go.mod h1:PuyDcG8sEXAwEyXJlEs0XT1kuFGS+Y8v+dwqCtK+Zd0=
-github.com/rudderlabs/sqlconnect-go v1.38.5-0.20261222165037-c0466ba2e48d h1:w+lNWFB8iFFhvseCzwHzAZQR1FAPDBIPMd/SaHOlklg=
-github.com/rudderlabs/sqlconnect-go v1.38.5-0.20261222165037-c0466ba2e48d/go.mod h1:9SQWFS7bfFf4EvsM4UhbMVBvGw94iPOLTxoVLez6wgw=
+github.com/rudderlabs/sqlconnect-go v1.39.0 h1:LWp2rl/FencWuPYGERFUygb0D26GbHWNDVyVFlyyVCc=
+github.com/rudderlabs/sqlconnect-go v1.39.0/go.mod h1:9SQWFS7bfFf4EvsM4UhbMVBvGw94iPOLTxoVLez6wgw=
 github.com/russross/blackfriday/v2 v2.1.0 h1:JIOH55/0cWyOuilr9/qlrm0BSXldqnqwMsf35Ld67mk=
 github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
 github.com/ruudk/golang-pdf417 v0.0.0-20181029194003-1af4ab5afa58/go.mod h1:6lfFZQK844Gfx8o5WFuvpxWRwnSoipWe/p622j1v06w=
