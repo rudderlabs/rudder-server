@@ -146,7 +146,7 @@ func validateDestination(ctx context.Context, dest *backendconfig.DestinationT, 
 				err = maxcompute.ValidationError(step.Name, dest.Config, err)
 			}
 			cause := err
-			err = publicError(destType, err)
+			err = publicError(dest, err)
 			step.Error = err.Error()
 			message := "not able to validate destination configuration"
 			if creatingValidator {

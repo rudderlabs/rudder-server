@@ -6,7 +6,6 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
-	"io/fs"
 	"net"
 	"slices"
 
@@ -16,21 +15,20 @@ import (
 	mssql "github.com/microsoft/go-mssqldb"
 	"golang.org/x/oauth2"
 
+	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
 	"github.com/rudderlabs/rudder-server/utils/privateip"
 	whclickhouse "github.com/rudderlabs/rudder-server/warehouse/integrations/clickhouse"
 	"github.com/rudderlabs/rudder-server/warehouse/integrations/tunnelling"
+	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
 // Errors returned to the caller in place of connection errors. The caller chooses the host, so the original error
 // would tell them what is listening on it, or relay its response.
 var (
-	errUnreachable    = errors.New("unable to reach the host: check the host, port and network access")
-	errTimeout        = errors.New("connection timed out: check the host, port and network access")
-	errTLS            = errors.New("unable to establish a TLS connection: check the SSL settings")
+	errConnection     = errors.New("unable to connect: check the host, port, network access and SSL settings")
 	errAuthentication = errors.New("authentication failed: check the credentials")
 	errDatabase       = errors.New("database does not exist or is not accessible")
-	errConnection     = errors.New("unable to connect to the warehouse: check the host, port, credentials and SSL settings")
 	errTunnel         = errors.New("unable to open the SSH tunnel: check the SSH host, port, user and key")
 )
 
@@ -58,6 +56,7 @@ var settingErrors = []error{
 	tunnelling.ErrUnexpectedType,
 	tunnelling.ErrEncodingDSN,
 	tunnelling.ErrSSHInvalidKey,
+	tunnelling.ErrInvalidSSHHost,
 }
 
 // warehouseError marks an error of the calls that connect to the warehouse: the setup, and the first call of a step.
@@ -71,7 +70,7 @@ func (e *warehouseError) Unwrap() error { return e.err }
 
 // publicError returns the error to show for a failed step. Connection errors are replaced by fixed messages; errors
 // of a warehouse or bucket that was reached, such as missing permissions, are kept.
-func publicError(destType string, err error) error {
+func publicError(dest *backendconfig.DestinationT, err error) error {
 	if known := connectionError(err); known != nil {
 		return known
 	}
@@ -79,7 +78,12 @@ func publicError(destType string, err error) error {
 	if !ok {
 		return err
 	}
+	destType := dest.DestinationDefinition.Name
 	if _, ok := hostDestTypes[destType]; !ok {
+		return err
+	}
+	// Redshift with IAM auth goes through the Data API of a region, not to a host: keep its AssumeRole errors.
+	if useIAM, _ := dest.Config[model.UseIAMForAuthSetting.String()].(bool); destType == warehouseutils.RS && useIAM {
 		return err
 	}
 	if slices.ContainsFunc(settingErrors, func(target error) bool { return errors.Is(err, target) }) {
@@ -118,29 +122,32 @@ func connectionError(err error) error {
 	if isServerError(err) {
 		return serverConnectionError(err)
 	}
-	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
-		return errTLS
-	}
-	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
-		return errTLS
-	}
-	if errors.Is(err, pq.ErrSSLNotSupported) {
-		return errTLS
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return errTimeout
-	}
-	// The syscall.Errno of a local file error is a net.Error too.
-	if _, ok := errors.AsType[*fs.PathError](err); ok {
-		return nil
-	}
-	if _, ok := errors.AsType[net.Error](err); ok ||
-		errors.Is(err, privateip.ErrDenied) ||
-		errors.Is(err, driver.ErrBadConn) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return errUnreachable
+	if isNetworkError(err) {
+		return errConnection
 	}
 	return nil
+}
+
+// isNetworkError reports an error of reaching the host: resolving, dialling, the TLS handshake, or the connection
+// dropping. A *url.Error is a net.Error whatever it wraps, such as a malformed key, so net.Error isn't matched.
+func isNetworkError(err error) bool {
+	if _, ok := errors.AsType[*net.OpError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	return errors.Is(err, pq.ErrSSLNotSupported) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, privateip.ErrDenied) ||
+		errors.Is(err, driver.ErrBadConn) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // serverConnectionError returns the fixed message for a server's refusal to open a session, or nil.

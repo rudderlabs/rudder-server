@@ -45,46 +45,61 @@ func TestPublicError(t *testing.T) {
 	connecting := func(err error) error { return &warehouseError{err: err, connecting: true} }
 	querying := func(err error) error { return fmt.Errorf("create table: %w", &warehouseError{err: err}) }
 
+	malformedKey := &url.Error{Op: "Post", URL: "https://oauth2.googleapis.com/token", Err: errors.New("private key should be a PEM or plain PKCS1 or PKCS8")}
 	for name, tc := range map[string]struct {
 		destType string
 		err      error
 		want     error // nil when the error is kept
 	}{
-		"dial":                            {warehouseutils.POSTGRES, connecting(dialErr), errUnreachable},
-		"dial in a later step":            {warehouseutils.POSTGRES, querying(dialErr), errUnreachable},
-		"dial of an API warehouse":        {warehouseutils.SNOWFLAKE, connecting(dialErr), errUnreachable},
-		"dial of a bucket":                {warehouseutils.POSTGRES, fmt.Errorf("upload file: %w", dialErr), errUnreachable},
-		"lookup":                          {warehouseutils.MSSQL, connecting(&net.DNSError{Name: "db.internal"}), errUnreachable},
-		"blocked private IP":              {warehouseutils.POSTGRES, connecting(privateip.ErrDenied), errUnreachable},
-		"connection closed":               {warehouseutils.POSTGRES, connecting(fmt.Errorf("pinging: %w", io.EOF)), errUnreachable},
-		"timeout":                         {warehouseutils.POSTGRES, connecting(context.DeadlineExceeded), errTimeout},
-		"no TLS":                          {warehouseutils.POSTGRES, connecting(pq.ErrSSLNotSupported), errTLS},
-		"postgres password":               {warehouseutils.POSTGRES, connecting(&pq.Error{Code: "28P01"}), errAuthentication},
-		"postgres password in later step": {warehouseutils.POSTGRES, querying(&pq.Error{Code: "28P01"}), errAuthentication},
-		"postgres database":               {warehouseutils.POSTGRES, connecting(&pq.Error{Code: "3D000"}), errDatabase},
-		"postgres other connection error": {warehouseutils.POSTGRES, connecting(&pq.Error{Code: "53300", Message: "x"}), errConnection},
-		"mssql password":                  {warehouseutils.MSSQL, connecting(mssql.Error{Number: 18456}), errAuthentication},
-		"mssql database":                  {warehouseutils.AzureSynapse, connecting(mssql.Error{Number: 4060}), errDatabase},
-		"clickhouse password":             {warehouseutils.CLICKHOUSE, connecting(&clickhouse.Exception{Code: 516}), errAuthentication},
-		"untyped handshake error":         {warehouseutils.POSTGRES, connecting(errors.New(`pq: unknown response for startup: 'H'`)), errConnection},
-		"untyped handshake in later step": {warehouseutils.MSSQL, querying(errors.New("login error: x")), errConnection},
-		"token response":                  {warehouseutils.BQ, &url.Error{Op: "Post", Err: &oauth2.RetrieveError{Body: []byte("internal"), Response: &http.Response{}}}, errAuthentication},
-		"permission denied in later step": {warehouseutils.POSTGRES, querying(permissionErr), nil},
-		"local file":                      {warehouseutils.POSTGRES, fileErr, nil},
-		"blocked setting":                 {warehouseutils.GCS, testconfig.ErrBlocked, nil},
-		"tunnel":                          {warehouseutils.POSTGRES, connecting(tunnelling.ErrSSHAuthFailed), errTunnel},
-		"tunnel key":                      {warehouseutils.POSTGRES, connecting(tunnelling.ErrSSHInvalidKey), nil},
-		"clickhouse partition type":       {warehouseutils.CLICKHOUSE, querying(whclickhouse.ErrInvalidPartitionType), nil},
-		"message of an API warehouse":     {warehouseutils.BQ, connecting(errors.New("project not found")), nil},
+		"dial":                                {warehouseutils.POSTGRES, connecting(dialErr), errConnection},
+		"dial in a later step":                {warehouseutils.POSTGRES, querying(dialErr), errConnection},
+		"dial of an API warehouse":            {warehouseutils.SNOWFLAKE, connecting(dialErr), errConnection},
+		"dial of a bucket":                    {warehouseutils.POSTGRES, fmt.Errorf("upload file: %w", dialErr), errConnection},
+		"lookup":                              {warehouseutils.MSSQL, connecting(&net.DNSError{Name: "db.internal"}), errConnection},
+		"blocked private IP":                  {warehouseutils.POSTGRES, connecting(privateip.ErrDenied), errConnection},
+		"connection closed":                   {warehouseutils.POSTGRES, connecting(fmt.Errorf("pinging: %w", io.EOF)), errConnection},
+		"timeout":                             {warehouseutils.POSTGRES, connecting(context.DeadlineExceeded), errConnection},
+		"no TLS":                              {warehouseutils.POSTGRES, connecting(pq.ErrSSLNotSupported), errConnection},
+		"postgres password":                   {warehouseutils.POSTGRES, connecting(&pq.Error{Code: "28P01"}), errAuthentication},
+		"postgres password in later step":     {warehouseutils.POSTGRES, querying(&pq.Error{Code: "28P01"}), errAuthentication},
+		"postgres database":                   {warehouseutils.POSTGRES, connecting(&pq.Error{Code: "3D000"}), errDatabase},
+		"postgres other connection error":     {warehouseutils.POSTGRES, connecting(&pq.Error{Code: "53300", Message: "x"}), errConnection},
+		"mssql password":                      {warehouseutils.MSSQL, connecting(mssql.Error{Number: 18456}), errAuthentication},
+		"mssql database":                      {warehouseutils.AzureSynapse, connecting(mssql.Error{Number: 4060}), errDatabase},
+		"clickhouse password":                 {warehouseutils.CLICKHOUSE, connecting(&clickhouse.Exception{Code: 516}), errAuthentication},
+		"untyped handshake error":             {warehouseutils.POSTGRES, connecting(errors.New(`pq: unknown response for startup: 'H'`)), errConnection},
+		"untyped handshake in later step":     {warehouseutils.MSSQL, querying(errors.New("login error: x")), errConnection},
+		"token response":                      {warehouseutils.BQ, &url.Error{Op: "Post", Err: &oauth2.RetrieveError{Body: []byte("internal"), Response: &http.Response{}}}, errAuthentication},
+		"permission denied in later step":     {warehouseutils.POSTGRES, querying(permissionErr), nil},
+		"local file":                          {warehouseutils.POSTGRES, fileErr, nil},
+		"blocked setting":                     {warehouseutils.GCS, testconfig.ErrBlocked, nil},
+		"tunnel":                              {warehouseutils.POSTGRES, connecting(tunnelling.ErrSSHAuthFailed), errTunnel},
+		"tunnel key":                          {warehouseutils.POSTGRES, connecting(tunnelling.ErrSSHInvalidKey), nil},
+		"tunnel user or host":                 {warehouseutils.POSTGRES, connecting(tunnelling.ErrInvalidSSHHost), nil},
+		"tunnel host refused":                 {warehouseutils.POSTGRES, connecting(fmt.Errorf("%w: checking ssh host: %w", tunnelling.ErrOpeningTunnel, privateip.ErrDenied)), errTunnel},
+		"malformed key isn't a network error": {warehouseutils.BQ, connecting(malformedKey), nil},
+		"redshift password":                   {warehouseutils.RS, connecting(errors.New("handshake")), errConnection},
+		"clickhouse partition type":           {warehouseutils.CLICKHOUSE, querying(whclickhouse.ErrInvalidPartitionType), nil},
+		"message of an API warehouse":         {warehouseutils.BQ, connecting(errors.New("project not found")), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			want := tc.want
 			if want == nil {
 				want = tc.err
 			}
-			require.Equal(t, want, publicError(tc.destType, tc.err))
+			dest := &backendconfig.DestinationT{DestinationDefinition: backendconfig.DestinationDefinitionT{Name: tc.destType}}
+			require.Equal(t, want, publicError(dest, tc.err))
 		})
 	}
+
+	t.Run("redshift IAM keeps its error", func(t *testing.T) {
+		err := connecting(errors.New("AssumeRole: AccessDenied"))
+		dest := &backendconfig.DestinationT{
+			DestinationDefinition: backendconfig.DestinationDefinitionT{Name: warehouseutils.RS},
+			Config:                map[string]any{"useIAMForAuth": true},
+		}
+		require.Equal(t, err, publicError(dest, err))
+	})
 }
 
 func validateStep(t *testing.T, destType, step string, cfg map[string]any) *DestinationValidationResponse {
@@ -120,7 +135,7 @@ func TestValidate_DoesNotRevealWhatIsListening(t *testing.T) {
 					"database": "db", "user": "user", "password": "password", "namespace": "ns", "sslMode": "disable",
 				})
 				require.False(t, res.Success)
-				require.Contains(t, []string{errUnreachable.Error(), errConnection.Error(), errTLS.Error(), errTimeout.Error()}, res.Error)
+				require.Equal(t, errConnection.Error(), res.Error)
 				require.Equal(t, res.Error, res.Steps[0].Error)
 			})
 		}
@@ -209,7 +224,7 @@ func TestValidate_GCSTokenURI(t *testing.T) {
 		t.Setenv("RSERVER_FILE_MANAGER_TEST_CONFIG_MODE", "block")
 		res := validateStep(t, warehouseutils.POSTGRES, "1", cfg)
 		require.False(t, res.Success)
-		require.Contains(t, res.Error, testconfig.ErrBlocked.Error())
+		require.Contains(t, res.Error, testconfig.ErrTokenURI.Error())
 		require.Zero(t, requests.Load())
 	})
 
