@@ -2,14 +2,46 @@ package snowpipestreaming
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
+	"github.com/rudderlabs/rudder-go-kit/logger"
 
+	"github.com/rudderlabs/rudder-server/warehouse/slave"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
 const jsonDataType = "json"
+
+var (
+	uuidTSColumn     = whutils.ToProviderCase(whutils.SnowpipeStreaming, "uuid_ts") // set to when the batch was read
+	idColumn         = whutils.ToProviderCase(whutils.SnowpipeStreaming, "id")
+	receivedAtColumn = whutils.ToProviderCase(whutils.SnowpipeStreaming, "received_at")
+)
+
+// Events stay raw JSON, decoded one at a time while preparing and chunking: decoded, they take several times the memory.
+type hpRows struct {
+	schema whutils.ModelTableSchema
+	uuidTS string // what uuid_ts is set to
+	// filled while preparing, then only read
+	overrides map[*hpColumns][]columnOverride
+}
+
+// columnOverride is a column set to uuid_ts, converted to the table's type, or both.
+type columnOverride struct {
+	column           string
+	uuidTS           bool
+	convert          bool
+	expected, actual string // types in the table and in the event
+}
+
+type failedConversion struct {
+	column   string
+	original any
+	err      error
+}
 
 // A struct rather than a map to save allocations; fields in name order so it marshals like the map.
 type discardRowHP struct {
@@ -20,12 +52,6 @@ type discardRowHP struct {
 	RowID       any    `json:"ROW_ID"`
 	TableName   string `json:"TABLE_NAME"`
 	UUIDTS      string `json:"UUID_TS"`
-}
-
-func prepareValuesHP(e *event, schema whutils.ModelTableSchema) {
-	for column, value := range e.Message.Data {
-		e.Message.Data[column] = prepareValueHP(value, schema[column] == jsonDataType, e.Message.Metadata.Columns[column] == jsonDataType)
-	}
 }
 
 // HP doesn't re-parse JSON strings, so json columns get native JSON; others get JSON text as on classic.
@@ -49,6 +75,115 @@ func prepareValueHP(value any, isJSON, typedJSON bool) any {
 	}
 	return value
 }
+
+func newHPRows(schema whutils.ModelTableSchema, uuidTS string) *hpRows {
+	return &hpRows{schema: schema, uuidTS: uuidTS, overrides: make(map[*hpColumns][]columnOverride)}
+}
+
+// overridesOf sorts by column, so values convert in the same order whatever the columns' order.
+func (r *hpRows) overridesOf(columns *hpColumns) []columnOverride {
+	if o, ok := r.overrides[columns]; ok || columns == nil {
+		return o
+	}
+	var overrides []columnOverride
+	for _, c := range columns.columns { // sorted by name
+		o := columnOverride{column: c.name, uuidTS: c.name == uuidTSColumn}
+		// Classic's json conversion quotes values for the SDK to parse; HP sends them natively.
+		if expected, ok := r.schema[c.name]; ok && c.typ != expected && expected != jsonDataType {
+			o.convert, o.expected, o.actual = true, expected, c.typ
+		}
+		if o.uuidTS || o.convert {
+			overrides = append(overrides, o)
+		}
+	}
+	return overrides
+}
+
+// Returns the values that failed to convert, nulled. A null or absent value is neither converted nor discarded.
+func (r *hpRows) decode(log logger.Logger, e *hpEvent, overrides []columnOverride, reuse map[string]any) (map[string]any, []failedConversion, error) {
+	clear(reuse)
+	data := reuse
+	if jsonrs.Unmarshal(e.data, &data) != nil {
+		return nil, nil, errUndecodableData // not the decoder's error: it quotes the value
+	}
+	if len(overrides) == 0 {
+		return data, nil, nil
+	}
+	var failed []failedConversion
+	for _, o := range overrides {
+		if o.uuidTS {
+			data[o.column] = r.uuidTS
+		}
+		original := data[o.column]
+		if !o.convert || original == nil {
+			continue
+		}
+		converted, err := slave.HandleSchemaChange(log, o.expected, o.actual, original)
+		if err != nil {
+			data[o.column] = nil
+			failed = append(failed, failedConversion{column: o.column, original: original, err: err})
+			continue
+		}
+		data[o.column] = converted
+	}
+	return data, failed, nil
+}
+
+func (r *hpRows) prepare(data map[string]any, columns *hpColumns) {
+	for column, value := range data {
+		data[column] = prepareValueHP(value, r.schema[column] == jsonDataType, columns.typeOf(column) == jsonDataType)
+	}
+}
+
+// Discards come in column order. Undecodable events have none: they are aborted when their table is sent.
+func (r *hpRows) prepareEvent(log logger.Logger, e *hpEvent, tableName, formattedTS string) []discardInfo {
+	overrides := r.overridesOf(e.columns)
+	if e.columns != nil {
+		r.overrides[e.columns] = overrides
+	}
+	if !slices.ContainsFunc(overrides, func(o columnOverride) bool { return o.convert }) {
+		return nil
+	}
+	data, failed, err := r.decode(log, e, overrides, nil)
+	if err != nil {
+		return nil
+	}
+	var discards []discardInfo
+	for _, f := range failed {
+		rowID, idExists := data[idColumn]
+		receivedAt, receivedAtExists := data[receivedAtColumn]
+		if !idExists || !receivedAtExists {
+			continue
+		}
+		discards = append(discards, discardInfo{
+			tableName:   tableName,
+			columnName:  f.column,
+			columnValue: f.original,
+			reason:      f.err.Error(),
+			uuidTS:      formattedTS,
+			rowID:       rowID,
+			receivedAt:  receivedAt,
+		})
+	}
+	return discards
+}
+
+// reuse, if not nil, is cleared and decoded into: one per table saves a map per event.
+func (r *hpRows) build(dst []byte, e *hpEvent, reuse map[string]any) ([]byte, error) {
+	data, _, err := r.decode(logger.NOP, e, r.overridesOf(e.columns), reuse) // conversion failures were logged when preparing
+	if err != nil {
+		return dst, err
+	}
+	r.prepare(data, e.columns)
+	row, err := jsonrs.Marshal(data)
+	if err != nil {
+		return dst, fmt.Errorf("encoding: %w", err)
+	}
+	return append(dst, row...), nil
+}
+
+// A value out of range shows only once data is decoded, maybe after appends started: it aborts only its event.
+var errUndecodableData = errors.New("message.data can't be decoded")
 
 func discardRowHPOf(info discardInfo) discardRowHP {
 	return discardRowHP{

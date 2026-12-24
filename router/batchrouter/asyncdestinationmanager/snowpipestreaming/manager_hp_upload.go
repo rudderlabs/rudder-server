@@ -16,7 +16,6 @@ import (
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/restapi"
 	"github.com/rudderlabs/rudder-server/utils/misc"
-	"github.com/rudderlabs/rudder-server/warehouse/slave"
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
@@ -125,7 +124,7 @@ func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInp
 		m.logger.Warnn("Failed to create snowflake client", obskit.Error(err))
 		return m.abortJobs(asyncDest, err.Error())
 	}
-	events, err := m.readBatch(asyncDest.FileName)
+	events, uuidTS, err := m.readBatch(asyncDest.FileName)
 	if err != nil {
 		return m.abortJobs(asyncDest, fmt.Errorf("reading events from file: %w", err).Error())
 	}
@@ -137,7 +136,7 @@ func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInp
 	session := m.acquireSession(ctx, &destConf)
 	defer m.releaseSession(ctx, session)
 
-	infos := tablesToSend(events)
+	infos := tablesToSend(events, uuidTS)
 	m.readNamespace(ctx, session, destConf.Namespace)
 
 	for _, prep := range m.prepareTables(ctx, session, &destConf, infos) {
@@ -231,7 +230,7 @@ func (m *ManagerV2) tableLogger(info *uploadInfo) logger.Logger {
 	return m.logger.Withn(
 		append([]logger.Field{
 			logger.NewStringField("table", info.tableName),
-			logger.NewIntField("events", int64(len(info.events))),
+			logger.NewIntField("events", int64(len(info.hpEvents))),
 		}, jobIDRangeFields(info.jobIDs)...)...,
 	)
 }
@@ -244,41 +243,13 @@ func failedTable(log logger.Logger, info *uploadInfo, err error) *tableResult {
 	return &tableResult{failedJobs: info.jobIDs, failedReason: err.Error()}
 }
 
+// Values that don't match the table's columns become discards.
 func (m *ManagerV2) prepareEvents(info *uploadInfo, schema whutils.ModelTableSchema) []discardInfo {
 	formattedTS := m.now().Format(misc.RFC3339Milli)
-	schema = typedColumns(schema)
+	info.rows = newHPRows(typedColumns(schema), info.uuidTS)
 	var discards []discardInfo
-	for _, e := range info.events {
-		discards = append(discards, discardsOf(m.logger, e, schema, info.tableName, formattedTS)...)
-		prepareValuesHP(e, schema)
-	}
-	return discards
-}
-
-// Classic's rules (getDiscardedRecordsFromEvent), except that a null stays null and slices are left to prepareValueHP.
-func discardsOf(log logger.Logger, e *event, schema whutils.ModelTableSchema, table, formattedTS string) []discardInfo {
-	var discards []discardInfo
-	for column, actual := range e.Message.Metadata.Columns {
-		expected, ok := schema[column]
-		value := e.Message.Data[column]
-		// Classic's json conversion quotes values for the SDK to parse; HP sends them natively.
-		if !ok || actual == expected || value == nil || expected == jsonDataType {
-			continue
-		}
-		converted, err := slave.HandleSchemaChange(log, expected, actual, value)
-		if err == nil {
-			e.Message.Data[column] = converted
-			continue
-		}
-		e.Message.Data[column] = nil
-		rowID, idExists := e.Message.Data[whutils.ToProviderCase(whutils.SnowpipeStreaming, "id")]
-		receivedAt, receivedAtExists := e.Message.Data[whutils.ToProviderCase(whutils.SnowpipeStreaming, "received_at")]
-		if idExists && receivedAtExists {
-			discards = append(discards, discardInfo{
-				tableName: table, columnName: column, columnValue: value, reason: err.Error(),
-				uuidTS: formattedTS, rowID: rowID, receivedAt: receivedAt,
-			})
-		}
+	for _, e := range info.hpEvents {
+		discards = append(discards, info.rows.prepareEvent(m.logger, e, info.tableName, formattedTS)...)
 	}
 	return discards
 }
