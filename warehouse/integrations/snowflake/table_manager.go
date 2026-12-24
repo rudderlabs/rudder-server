@@ -86,10 +86,11 @@ func newIcebergTableManager(externalVolume string) tableManager {
 	}
 }
 
+// createTableQuery never replaces a table: pods racing to create it would drop each other's committed rows.
 func (m *icebergTableManager) createTableQuery(schemaIdentifier, tableName string, columns model.TableSchema) string {
 	baseLocation := whutils.TableLocationPath(schemaIdentifier, tableName)
 	return fmt.Sprintf(
-		`CREATE OR REPLACE ICEBERG TABLE %s.%s ( %v )
+		`CREATE ICEBERG TABLE IF NOT EXISTS %s.%s ( %v )
 		CATALOG = 'SNOWFLAKE'
 		EXTERNAL_VOLUME = %s
 		BASE_LOCATION = %s`,
