@@ -51,6 +51,7 @@ type ManagerV2 struct {
 
 	newAPI              func(creds hpCredentials) (hpAPI, error)
 	newChunker          func(level zstd.EncoderLevel, onChunk func(restapi.Chunk), onOversized func(int)) (rowChunker, error)
+	chunkRawBytes       func(ratio float64) int
 	newWarehouseSession func(destConf *destConfig) warehouseSession
 
 	// Unlocked: the batch router gives a manager one Upload or Poll at a time.
@@ -70,6 +71,7 @@ type ManagerV2 struct {
 		pendingCommitPoll  config.ValueLoader[time.Duration]
 		recoveryTimeout    config.ValueLoader[time.Duration]
 		uploadConcurrency  config.ValueLoader[int]
+		channelsPerTable   config.ValueLoader[int]
 		prepareConcurrency config.ValueLoader[int]
 		maxSQLConns        config.ValueLoader[int]
 		maxRetries         int
@@ -85,8 +87,9 @@ type ManagerV2 struct {
 
 // hpState is lost when the manager is rebuilt (restart or config change); poll recovers by reopening channels.
 type hpState struct {
-	channels         map[channelKey]*hpChannel
+	channels         map[channelKey]*hpChannel // a table has one channel per lane
 	polled           map[channelKey]*importInfo
+	batches          int64
 	pollingStartTime time.Time
 	sessionMu        sync.Mutex // the idle timer closes the session from its own goroutine
 	session          *sharedSession
@@ -108,15 +111,16 @@ func importKey(info *importInfo) channelKey {
 
 func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendconfig.DestinationT, base *Manager, opts ...hpOpt) *ManagerV2 {
 	m := &ManagerV2{
-		base:         base,
-		logger:       base.logger.Withn(logger.NewIntField("version", versionHP)),
-		statsFactory: statsFactory,
-		destination:  destination,
-		now:          timeutil.Now,
-		newChunker:   newStreamChunker,
-		channelName:  destination.ID + "-" + base.config.instanceID,
-		state:        newHPState(),
-		schemas:      hpSchemas{tables: make(map[tableKey]cachedSchema), namespaces: make(map[string]time.Time)},
+		base:          base,
+		logger:        base.logger.Withn(logger.NewIntField("version", versionHP)),
+		statsFactory:  statsFactory,
+		destination:   destination,
+		now:           timeutil.Now,
+		newChunker:    newStreamChunker,
+		chunkRawBytes: restapi.ChunkRawBytes,
+		channelName:   destination.ID + "-" + base.config.instanceID,
+		state:         newHPState(),
+		schemas:       hpSchemas{tables: make(map[tableKey]cachedSchema), namespaces: make(map[string]time.Time)},
 	}
 	// Bounds loss from columns dropped outside RudderStack; a schema read costs ~1 s per upload.
 	m.config.schemaCacheTTL = conf.GetReloadableDurationVar(60, time.Minute, "SnowpipeStreaming.HP.schemaCacheTTL")
@@ -135,6 +139,11 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	m.config.pendingCommitPoll = conf.GetReloadableDurationVar(1, time.Second, "SnowpipeStreaming.HP.pendingCommitPollInterval")
 	// Recovery blocks the poll: imports it has no time left to wait for stay in progress.
 	m.config.recoveryTimeout = conf.GetReloadableDurationVar(60, time.Second, "SnowpipeStreaming.HP.recoveryTimeout")
+	// A channel takes at most 20 MB/s uncompressed and 10 requests/s: large tables can use several.
+	m.config.channelsPerTable = conf.GetReloadableIntVar(1, 1,
+		"SnowpipeStreaming."+destination.ID+".HP.channelsPerTable",
+		"SnowpipeStreaming.HP.channelsPerTable",
+	)
 	m.config.maxRetries = conf.GetIntVar(restapi.DefaultMaxRetries, 1, "SnowpipeStreaming.HP.retryMax")
 	m.config.retryWaitMin = conf.GetDurationVar(int64(restapi.DefaultMinRetryWait/time.Millisecond), time.Millisecond, "SnowpipeStreaming.HP.retryWaitMin")
 	m.config.retryWaitMax = conf.GetDurationVar(int64(restapi.DefaultMaxRetryWait/time.Second), time.Second, "SnowpipeStreaming.HP.retryWaitMax")

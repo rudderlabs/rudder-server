@@ -25,6 +25,8 @@ type hpStats struct {
 	rowErrors            stats.Counter // the only signal that Snowflake rejected rows
 	rejectedAfterRestart stats.Counter // rejections a restarted poll can't attribute: those jobs succeed
 	abortedOnRejection   stats.Counter
+
+	tableLanes stats.Histogram // lanes per table per upload
 }
 
 func newHPStats(factory stats.Stats, destination *backendconfig.DestinationT) hpStats {
@@ -51,6 +53,7 @@ func newHPStats(factory stats.Stats, destination *backendconfig.DestinationT) hp
 	s.rowErrors = factory.NewTaggedStat("snowpipe_streaming_row_errors", stats.CountType, s.tags)
 	s.rejectedAfterRestart = factory.NewTaggedStat("snowpipe_streaming_rejected_after_restart", stats.CountType, s.tags)
 	s.abortedOnRejection = factory.NewTaggedStat("snowpipe_streaming_aborted_on_rejection", stats.CountType, s.tags)
+	s.tableLanes = factory.NewTaggedStat("snowpipe_streaming_table_lanes", stats.HistogramType, s.tags)
 	return s
 }
 
