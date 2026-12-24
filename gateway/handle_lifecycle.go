@@ -594,26 +594,38 @@ func (gw *Handle) StartWebHandler(ctx context.Context) error {
 	)
 	if gw.conf.internalEndpointsEnabled {
 		srvMux.Route(internalRoutesPrefix, func(r chi.Router) {
+			requireToken := middleware.RequireToken(
+				middleware.ParseTokens(gw.config.GetStringVar("", "RS_INTERNAL_API_TOKENS")),
+				gw.config.GetReloadableBoolVar(false, "Gateway.internalApiTokenEnforce"),
+				gw.logger,
+			)
 			r.Route("/v1", func(r chi.Router) {
+				// These two carry a write key in the Authorization header, so they can't carry the token.
 				r.Post("/extract", gw.webExtractHandler())
-				r.Post("/retl", gw.webRetlHandler())
-				r.Route("/warehouse", func(r chi.Router) {
-					r.Get("/fetch-tables", gw.whProxy.ServeHTTP)
-					r.Post("/pending-events", gw.whProxy.ServeHTTP)
-					r.Post("/trigger-upload", gw.whProxy.ServeHTTP)
-					r.Post("/jobs", gw.whProxy.ServeHTTP)
-					r.Get("/jobs/status", gw.whProxy.ServeHTTP)
-				})
 				r.Post("/audiencelist", gw.webAudienceListHandler())
-				r.Post("/replay", gw.webReplayHandler())
-				r.Post("/batch", gw.internalBatchHandler())
+				r.Group(func(r chi.Router) {
+					r.Use(requireToken)
+					r.Post("/retl", gw.webRetlHandler())
+					r.Route("/warehouse", func(r chi.Router) {
+						r.Get("/fetch-tables", gw.whProxy.ServeHTTP)
+						r.Post("/pending-events", gw.whProxy.ServeHTTP)
+						r.Post("/trigger-upload", gw.whProxy.ServeHTTP)
+						r.Post("/jobs", gw.whProxy.ServeHTTP)
+						r.Get("/jobs/status", gw.whProxy.ServeHTTP)
+					})
+					r.Post("/replay", gw.webReplayHandler())
+					r.Post("/batch", gw.internalBatchHandler())
+				})
 			})
-			r.Route("/v2", func(r chi.Router) {
-				r.Mount("/job-status", withContentType("application/json; charset=utf-8", rsourcesHandlerV2.ServeHTTP))
+			r.Group(func(r chi.Router) {
+				r.Use(requireToken)
+				r.Route("/v2", func(r chi.Router) {
+					r.Mount("/job-status", withContentType("application/json; charset=utf-8", rsourcesHandlerV2.ServeHTTP))
+				})
+				for path, handler := range gw.internalHttpHandlers {
+					r.Mount(path, withContentType("application/json; charset=utf-8", handler.ServeHTTP))
+				}
 			})
-			for path, handler := range gw.internalHttpHandlers {
-				r.Mount(path, withContentType("application/json; charset=utf-8", handler.ServeHTTP))
-			}
 		})
 	}
 
@@ -692,36 +704,28 @@ func (gw *Handle) Shutdown() error {
 	return gw.backgroundWait()
 }
 
-// internalRoutesPrefix is the path under which the gateway serves its internal routes. Only servers call them, and
-// most of them check no credential, so a web page must not be able to drive them. That takes two things: no CORS
-// headers, so a page can neither read their responses nor send a request that needs a preflight, and no request that
-// carries an Origin header, so a page cannot send a "simple" cross-origin request either: a POST with a text/plain,
-// application/x-www-form-urlencoded or multipart/form-data body goes out without a preflight and takes effect, even
-// though the page cannot read the response.
+// internalRoutesPrefix is the path under which the gateway serves its internal routes. Only servers call them, and the
+// token most of them require is checked only while Gateway.internalApiTokenEnforce is on, so a web page must not be able
+// to drive them. That takes two things: no CORS headers, so a page can neither read their responses nor send a request
+// that needs a preflight, and no request that carries an Origin header, so a page cannot send a "simple" cross-origin
+// request either: a POST with a text/plain, application/x-www-form-urlencoded or multipart/form-data body goes out
+// without a preflight and takes effect, even though the page cannot read the response.
 const internalRoutesPrefix = "/internal"
 
 // rejectOriginOnInternalRoutes serves every request with the CORS handler c in front of h, except for the ones whose
 // path is the internal routes prefix or lies under it. Those get no CORS headers, and c does not answer their
 // preflights. A request to them that carries an Origin header is refused with 403 Forbidden before it reaches h, the
 // router included. Any other request to them goes straight to h.
-//
-// A browser sets Origin on every cross-origin request, simple or preflighted, and a page cannot remove it (with strict
-// privacy settings its value is the literal "null"). Server-to-server callers, such as Go's HTTP client, send none.
-// The header is tested for presence, not for a non-empty value, so an empty one is refused as well. The refusal is not
-// logged: a page could use it to flood the logs.
 func rejectOriginOnInternalRoutes(c *cors.Cors, h http.Handler) http.Handler {
 	withCORS := c.Handler(h)
+	withoutOrigin := middleware.RejectOrigin(h)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The router does not clean the path, so //internal/... is not served, but match on the path with its leading
 		// slashes collapsed anyway: no spelling of an internal path gets CORS headers or gets past the Origin check,
 		// however the router treats it.
 		path := "/" + strings.TrimLeft(r.URL.Path, "/")
 		if path == internalRoutesPrefix || strings.HasPrefix(path, internalRoutesPrefix+"/") {
-			if len(r.Header.Values("Origin")) > 0 {
-				http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
-				return
-			}
-			h.ServeHTTP(w, r)
+			withoutOrigin.ServeHTTP(w, r)
 			return
 		}
 		withCORS.ServeHTTP(w, r)

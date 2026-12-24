@@ -574,6 +574,82 @@ func TestGateway(t *testing.T) {
 			require.NoError(t, <-wait)
 		})
 
+		t.Run("should require the internal API token on internal routes while enforced", func(t *testing.T) {
+			f := newAllEndpointsFixture(t)
+			f.conf.Set("RS_INTERNAL_API_TOKENS", "old,new")
+			f.mockBackendConfig.EXPECT().WaitForConfig(gomock.Any()).AnyTimes()
+			f.mockJobsDB.EXPECT().WithStoreSafeTx(gomock.Any(), gomock.Any()).AnyTimes()
+			f.gateway.internalHttpHandlers = map[string]http.Handler{"/drain": http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})}
+			wait := make(chan error, 1)
+			ctx, cancel := context.WithCancel(t.Context())
+			go func() {
+				wait <- f.gateway.StartWebHandler(ctx)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				require.NoError(t, <-wait)
+			})
+			require.Eventually(t, func() bool {
+				resp, err := http.Get(f.serverURL + "/version")
+				if err != nil {
+					return false
+				}
+				defer func() { _ = resp.Body.Close() }()
+				return resp.StatusCode == http.StatusOK
+			}, time.Second*10, 100*time.Millisecond)
+
+			status := func(t *testing.T, method, path, authorization string) int {
+				t.Helper()
+				req, err := http.NewRequestWithContext(t.Context(), method, f.serverURL+path, bytes.NewBufferString("[]"))
+				require.NoError(t, err)
+				req.Header.Set("X-Rudder-Source-Id", ReplaySourceID)
+				if authorization != "" {
+					req.Header.Set("Authorization", authorization)
+				}
+				resp, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				defer func() { _ = resp.Body.Close() }()
+				return resp.StatusCode
+			}
+			writeKeyAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(WriteKeyEnabled+":"))
+
+			getEndpoints, postEndpoints, deleteEndpoints := endpointsToVerify()
+			for method, paths := range map[string][]string{
+				http.MethodGet:    getEndpoints,
+				http.MethodPost:   append(postEndpoints, "/internal/v1/batch", "/internal/drain/job"),
+				http.MethodDelete: deleteEndpoints,
+			} {
+				for _, path := range paths {
+					if !strings.HasPrefix(path, "/internal/") {
+						continue
+					}
+					t.Run(method+" "+path, func(t *testing.T) {
+						f.conf.Set("Gateway.internalApiTokenEnforce", true)
+						if path == "/internal/v1/extract" || path == "/internal/v1/audiencelist" { // authenticated by write key
+							require.Equal(t, http.StatusUnauthorized, status(t, method, path, ""))
+							require.Equal(t, http.StatusOK, status(t, method, path, writeKeyAuth))
+							return
+						}
+						proxiedBefore := f.whHits.Load()
+						for _, authorization := range []string{"", "Bearer ", "Bearer other", "Bearer old,new", writeKeyAuth} {
+							require.Equal(t, http.StatusUnauthorized, status(t, method, path, authorization), authorization)
+						}
+						require.Equal(t, proxiedBefore, f.whHits.Load(), "a rejected request must not reach the warehouse")
+						accepted := status(t, method, path, "Bearer old")
+						require.NotContains(t, []int{http.StatusUnauthorized, http.StatusNotFound}, accepted)
+						require.Equal(t, accepted, status(t, method, path, "Bearer new"))
+
+						f.conf.Set("Gateway.internalApiTokenEnforce", false)
+						require.Equal(t, accepted, status(t, method, path, ""), "nothing is rejected while not enforced")
+					})
+				}
+			}
+			f.conf.Set("Gateway.internalApiTokenEnforce", true)
+			require.Equal(t, http.StatusOK, status(t, http.MethodPost, "/v1/track", writeKeyAuth), "public routes need no token")
+		})
+
 		t.Run("should reject Origin requests to internal routes and keep CORS on the others", func(t *testing.T) {
 			f := newAllEndpointsFixture(t)
 			f.mockBackendConfig.EXPECT().WaitForConfig(gomock.Any()).AnyTimes()

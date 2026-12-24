@@ -2,17 +2,13 @@ package api
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/samber/lo"
-	"golang.org/x/time/rate"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
@@ -21,6 +17,7 @@ import (
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
+	"github.com/rudderlabs/rudder-server/middleware"
 	"github.com/rudderlabs/rudder-server/utils/misc"
 	ierrors "github.com/rudderlabs/rudder-server/warehouse/internal/errors"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
@@ -152,48 +149,8 @@ func mapStagingFile(payload *stagingFileSchema) (model.StagingFileWithSchema, er
 // - POST /v1/process
 func (api *WarehouseAPI) Handler() http.Handler {
 	srvMux := chi.NewRouter()
-	srvMux.With(RequireToken(api.AuthTokens, api.EnforceAuth, api.Logger)).Post("/v1/process", api.processHandler)
+	srvMux.With(middleware.RequireToken(api.AuthTokens, api.EnforceAuth, api.Logger)).Post("/v1/process", api.processHandler)
 	return srvMux
-}
-
-// ParseTokens splits a comma-separated list of accepted tokens, dropping whitespace and blanks.
-// Accepting the old and the new token while clients switch over lets a token be rotated without rejections.
-func ParseTokens(value string) []string {
-	return lo.FilterMap(strings.Split(value, ","), func(token string, _ int) (string, bool) {
-		token = strings.TrimSpace(token)
-		return token, token != ""
-	})
-}
-
-// RequireToken returns middleware for internal warehouse routes that checks for "Authorization: Bearer <token>",
-// where the token is any of the given ones. Mismatches are rejected only while enforce is on, so callers can be
-// rolled out before enforcement. Enforcing without tokens rejects every request rather than leaving the route open.
-func RequireToken(tokens []string, enforce config.ValueLoader[bool], log logger.Logger) func(http.Handler) http.Handler {
-	accepted := lo.Map(tokens, func(token string, _ int) []byte { return []byte("Bearer " + token) })
-	missingTokenLog := &rate.Sometimes{Interval: time.Minute}
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if enforce.Load() && !matchesAny([]byte(r.Header.Get("Authorization")), accepted) {
-				if len(accepted) == 0 {
-					missingTokenLog.Do(func() {
-						log.Errorn("rejecting requests: Warehouse.apiTokenEnforce is on but RS_INTERNAL_API_TOKENS is not set")
-					})
-				}
-				http.Error(w, ierrors.ErrUnauthorized.Error(), http.StatusUnauthorized)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-}
-
-// matchesAny compares against every accepted value, so timing doesn't reveal which one matched.
-func matchesAny(got []byte, accepted [][]byte) bool {
-	matched := 0
-	for _, want := range accepted {
-		matched |= subtle.ConstantTimeCompare(got, want)
-	}
-	return matched == 1
 }
 
 // checkConnection verifies that the staging file belongs to a configured warehouse connection of its workspace.

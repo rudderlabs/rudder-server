@@ -23,6 +23,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/stats/memstats"
 
 	backendconfig "github.com/rudderlabs/rudder-server/backend-config"
+	"github.com/rudderlabs/rudder-server/middleware"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/api"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/multitenant"
@@ -287,7 +288,7 @@ func TestAPI_Process(t *testing.T) {
 				Stats:       statsStore,
 				Multitenant: m,
 				Connections: connections,
-				AuthTokens:  api.ParseTokens(tc.authToken),
+				AuthTokens:  middleware.ParseTokens(tc.authToken),
 				EnforceAuth: config.SingleValueLoader(tc.enforceAuth),
 				SchemaSnapshotHandler: &api.StagingFileSchemaSnapshotHandler{
 					Snapshots: &mockStagingFileSchemaSnapshotGetter{
@@ -332,65 +333,6 @@ func TestAPI_Process(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestParseTokens(t *testing.T) {
-	require.Empty(t, api.ParseTokens(""))
-	require.Empty(t, api.ParseTokens(" , ,\n"), "blanks must never become an accepted token")
-	require.Equal(t, []string{"a"}, api.ParseTokens("a\n"))
-	require.Equal(t, []string{"old", "new"}, api.ParseTokens("old, new,"))
-}
-
-func TestRequireToken(t *testing.T) {
-	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-	serve := func(h http.Handler, authHeader string) int {
-		req := httptest.NewRequest(http.MethodPost, "/v1/process", nil)
-		if authHeader != "" {
-			req.Header.Set("Authorization", authHeader)
-		}
-		resp := httptest.NewRecorder()
-		h.ServeHTTP(resp, req)
-		return resp.Code
-	}
-
-	t.Run("no token configured but enforced rejects every request", func(t *testing.T) {
-		h := api.RequireToken(nil, config.SingleValueLoader(true), logger.NOP)(ok)
-		for _, authHeader := range []string{"", "Bearer ", "Bearer other"} {
-			require.Equal(t, http.StatusUnauthorized, serve(h, authHeader))
-		}
-	})
-
-	t.Run("rotation never rejects a client", func(t *testing.T) {
-		for _, step := range []struct{ accepted, sent string }{
-			{"old", "old"},
-			{"old, new", "old"},
-			{"old, new", "new"},
-			{"new", "new"},
-		} {
-			h := api.RequireToken(api.ParseTokens(step.accepted), config.SingleValueLoader(true), logger.NOP)(ok)
-			require.Equal(t, http.StatusOK, serve(h, "Bearer "+step.sent), step)
-		}
-		h := api.RequireToken(api.ParseTokens("new"), config.SingleValueLoader(true), logger.NOP)(ok)
-		require.Equal(t, http.StatusUnauthorized, serve(h, "Bearer old"), "the dropped token is rejected")
-	})
-
-	t.Run("the list itself is not a token", func(t *testing.T) {
-		h := api.RequireToken([]string{"old", "new"}, config.SingleValueLoader(true), logger.NOP)(ok)
-		require.Equal(t, http.StatusUnauthorized, serve(h, "Bearer old,new"))
-	})
-
-	t.Run("enforcement follows the reloadable setting", func(t *testing.T) {
-		c := config.New()
-		enforce := c.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce")
-		h := api.RequireToken([]string{"secret"}, enforce, logger.NOP)(ok)
-
-		require.Equal(t, http.StatusOK, serve(h, ""))
-		c.Set("Warehouse.apiTokenEnforce", true)
-		require.Equal(t, http.StatusUnauthorized, serve(h, ""))
-		require.Equal(t, http.StatusOK, serve(h, "Bearer secret"))
-		c.Set("Warehouse.apiTokenEnforce", false)
-		require.Equal(t, http.StatusOK, serve(h, "Bearer other"))
-	})
 }
 
 func TestAPI_Process_WithSchemaPatch(t *testing.T) {
