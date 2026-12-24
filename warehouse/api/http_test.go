@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -974,6 +975,32 @@ func TestHTTPApi(t *testing.T) {
 				defer func() {
 					httputil.CloseResponse(resp)
 				}()
+			})
+
+			t.Run("requests with an Origin header are rejected", func(t *testing.T) {
+				triggerStore.Delete("POSTGRES:test_source_id:test_destination_id")
+				for _, tc := range []struct{ method, path string }{
+					{http.MethodGet, "/internal/v1/warehouse/fetch-tables"},
+					{http.MethodPost, "/internal/v1/warehouse/pending-events"},
+					{http.MethodPost, "/internal/v1/warehouse/trigger-upload"},
+					{http.MethodPost, "/internal/v1/warehouse/jobs"},
+					{http.MethodGet, "/internal/v1/warehouse/jobs/status"},
+					{http.MethodOptions, "/internal/v1/warehouse/jobs"},
+				} {
+					for _, origin := range []string{"http://evil.test", "null", ""} {
+						req, err := http.NewRequest(tc.method, serverURL+tc.path, strings.NewReader(`{"source_id":"test_source_id","destination_id":"test_destination_id"}`))
+						require.NoError(t, err)
+						req.Header.Set("Content-Type", "text/plain")
+						req.Header.Set("Origin", origin)
+
+						resp, err := http.DefaultClient.Do(req)
+						require.NoError(t, err)
+						httputil.CloseResponse(resp)
+						require.Equal(t, http.StatusForbidden, resp.StatusCode, "%s %s origin=%q", tc.method, tc.path, origin)
+					}
+				}
+				_, isTriggered := triggerStore.Load("POSTGRES:test_source_id:test_destination_id")
+				require.False(t, isTriggered)
 			})
 
 			stopServer()

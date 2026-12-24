@@ -22,6 +22,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
+	"github.com/rudderlabs/rudder-server/middleware"
 	"github.com/rudderlabs/rudder-server/services/notifier"
 	"github.com/rudderlabs/rudder-server/utils/crash"
 	"github.com/rudderlabs/rudder-server/warehouse/bcm"
@@ -187,12 +188,13 @@ func (a *Api) addMasterEndpoints(ctx context.Context, r chi.Router) {
 		Multitenant:           a.tenantManager,
 		SchemaSnapshotHandler: schemaSnapshotHandler,
 		Connections:           a.bcManager,
-		AuthTokens:            api.ParseTokens(a.conf.GetStringVar("", "RS_INTERNAL_API_TOKENS")),
+		AuthTokens:            middleware.ParseTokens(a.conf.GetStringVar("", "RS_INTERNAL_API_TOKENS")),
 		EnforceAuth:           a.conf.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"),
 	}).Handler())
 
 	if a.config.internalEndpointsEnabled {
 		r.Route("/internal", func(r chi.Router) {
+			r.Use(middleware.RejectOrigin)
 			r.Route("/v1", func(r chi.Router) {
 				r.Route("/warehouse", func(r chi.Router) {
 					r.Get("/fetch-tables", a.logMiddleware(a.fetchTablesHandler))
