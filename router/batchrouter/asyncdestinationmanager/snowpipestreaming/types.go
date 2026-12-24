@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mitchellh/mapstructure"
+	"github.com/samber/lo"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -103,9 +104,10 @@ type (
 	}
 
 	importInfo struct {
-		ChannelID string `json:"channelId"`
-		Offset    string `json:"offset"`
-		Table     string `json:"table"`
+		ChannelID   string `json:"channelId"`
+		Offset      string `json:"offset"`                // the last job ID sent; for discards, the channel's own sequence
+		StartOffset string `json:"startOffset,omitempty"` // HP: the first job ID sent, so a restarted poll can attribute rejections
+		Table       string `json:"table"`
 		// Is set to true if all/some jobs have failed.
 		Failed bool   `json:"failed"`
 		Reason string `json:"reason"`
@@ -113,6 +115,12 @@ type (
 		// Marks a specific range of failed job IDs (partial failure).
 		// If all jobs have failed, this field may be nil.
 		FailedJobIds *failedJobIds `json:"failedJobIds,omitempty"`
+		// Aborted is set with Failed when Snowflake rejected rows: a retry would duplicate those that landed.
+		Aborted bool `json:"aborted,omitempty"`
+		// Version 0 is classic; polls follow the import's version, not the flag.
+		Version int `json:"version,omitempty"`
+		// settled stops a later poll of the batch from reopening the channel again.
+		settled bool
 	}
 
 	// jobImportingParameters are the parameters of an importing job; the batch router stores them under
@@ -165,6 +173,10 @@ func (d *destConfig) Decode(m map[string]any) error {
 		whutils.ToSafeNamespace(whutils.SnowpipeStreaming, d.Namespace),
 	)
 	return nil
+}
+
+func jobIDsOf(events []*event) []int64 {
+	return lo.Map(events, func(e *event, _ int) int64 { return e.Metadata.JobID })
 }
 
 func (e *event) setUUIDTimestamp(formattedTimestamp string) bool {
