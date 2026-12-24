@@ -32,6 +32,8 @@ func newEtcdClient(conf *config.Config) (etcdclient.Client, error) {
 		DialTimeout:          conf.GetDurationVar(20, time.Second, "etcd.dialTimeout"),
 		DialKeepAliveTime:    conf.GetDurationVar(30, time.Second, "etcd.keepaliveTime"),
 		DialKeepAliveTimeout: conf.GetDurationVar(10, time.Second, "etcd.keepaliveTimeout"),
+		// must not exceed the --max-request-bytes of the etcd servers, which refuse anything larger
+		MaxCallSendMsgSize: conf.GetIntVar(int(8*bytesize.MB), 1, "etcd.maxRequestBytes"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("etcd client connect (%q): %w", strings.Join(endpoints, ","), err)

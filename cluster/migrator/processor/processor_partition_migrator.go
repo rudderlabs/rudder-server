@@ -17,6 +17,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
+	"github.com/rudderlabs/rudder-go-kit/zstdjson"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 	etcdtypes "github.com/rudderlabs/rudder-schemas/go/cluster"
 
@@ -98,6 +99,7 @@ func (ppm *processorPartitionMigrator) watchNewMigrations(ctx context.Context) {
 				WithPrefix().
 				WithWatchEventType(etcdwatcher.PutWatchEventType).
 				WithWatchMode(etcdwatcher.AllMode).
+				WithValueUnmarshaller(zstdjson.Unmarshal). // the orchestrator may compress large migrations
 				WithFilter(func(event *etcdwatcher.Event[*etcdtypes.PartitionMigration]) bool {
 					// only watch for new migrations
 					if event.Value.Status != etcdtypes.PartitionMigrationStatusNew {
