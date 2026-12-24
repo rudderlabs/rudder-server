@@ -995,7 +995,7 @@ func TestHTTPApi(t *testing.T) {
 
 						resp, err := http.DefaultClient.Do(req)
 						require.NoError(t, err)
-						httputil.CloseResponse(resp)
+						_ = resp.Body.Close()
 						require.Equal(t, http.StatusForbidden, resp.StatusCode, "%s %s origin=%q", tc.method, tc.path, origin)
 					}
 				}
