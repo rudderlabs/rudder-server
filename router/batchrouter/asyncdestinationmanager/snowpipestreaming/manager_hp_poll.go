@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -96,28 +98,37 @@ func (m *ManagerV2) checkImports(ctx context.Context, destConf *destConfig, info
 	})
 }
 
+// One call per pipe, pollConcurrency pipes at a time.
 func (m *ManagerV2) fetchStatuses(ctx context.Context, destConf *destConfig, infos []*importInfo) map[*importInfo]statusResult {
-	statuses := make(map[*importInfo]statusResult, len(infos))
-	byPipe := lo.GroupBy(infos, func(info *importInfo) restapi.PipeRef { return pipeOf(destConf, info) })
 	var (
+		mu          sync.Mutex
+		statuses    = make(map[*importInfo]statusResult, len(infos))
 		failedPipes int
 		firstErr    error
+		g           errgroup.Group
 	)
-	for pipe, imports := range byPipe {
+	g.SetLimit(concurrencyLimit(m.config.pollConcurrency))
+	for pipe, imports := range lo.GroupBy(infos, func(info *importInfo) restapi.PipeRef { return pipeOf(destConf, info) }) {
 		channels := lo.Uniq(lo.Map(imports, func(info *importInfo, _ int) string { return info.ChannelID }))
-		found, err := m.channelStatuses(ctx, pipe, channels)
-		if err != nil {
-			failedPipes++
-			firstErr = cmp.Or(firstErr, err)
-		}
-		for _, info := range imports {
-			res := statusResult{err: err} // a failed read leaves only this pipe's imports in progress
-			if st, ok := found[info.ChannelID]; ok {
-				res.status = &st
+		g.Go(func() error {
+			found, err := m.channelStatuses(ctx, pipe, channels)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				failedPipes++
+				firstErr = cmp.Or(firstErr, err)
 			}
-			statuses[info] = res
-		}
+			for _, info := range imports {
+				res := statusResult{err: err} // a failed read leaves only this pipe's imports in progress
+				if st, ok := found[info.ChannelID]; ok {
+					res.status = &st
+				}
+				statuses[info] = res
+			}
+			return nil
+		})
 	}
+	_ = g.Wait()
 	if failedPipes > 0 {
 		m.logger.Warnn("Failed to get channel statuses, polling again", logger.NewIntField("tables", int64(failedPipes)), obskit.Error(firstErr))
 	}
