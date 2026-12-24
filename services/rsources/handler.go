@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"github.com/lib/pq/pqerror"
 	"github.com/segmentio/ksuid"
@@ -500,7 +501,11 @@ func (sh *sourcesHandler) init(ctx context.Context) error {
 
 	if err := withAdvisoryLock(ctx, sh.localDB, lockID, func(tx *sql.Tx) error {
 		sh.log.Debugn("setting up rsources tables", logger.NewStringField("hostname", sh.config.LocalHostname))
-		if err := setupTables(ctx, sh.localDB, sh.config.LocalHostname, sh.log); err != nil {
+		// db_name is part of the unique keys in the shared db, which can hold rows that a node with the same hostname
+		// replicated from another disk. The random suffix keeps the keys of each disk apart.
+		// Only table creation uses it: existing tables keep the db_name they were created with.
+		dbName := sh.config.LocalHostname + "/" + uuid.NewString()[:8]
+		if err := setupTables(ctx, sh.localDB, dbName, sh.log); err != nil {
 			return err
 		}
 		sh.log.Debugn("rsources tables setup successfully", logger.NewStringField("hostname", sh.config.LocalHostname))
@@ -548,7 +553,7 @@ func setupFailedKeysTable(ctx context.Context, db *sql.DB, defaultDbName string,
 		unique (job_run_id, task_run_id, source_id, destination_id, db_name)
 	)`, defaultDbName)); err != nil {
 		if pqError, ok := err.(*pq.Error); ok && pqError.Code == "42P07" {
-			log.Debugn("table rsources_failed_keys_v2 already exists", logger.NewStringField("dbName", defaultDbName))
+			log.Debugn("table rsources_failed_keys_v2 already exists")
 		} else {
 			return err
 		}
@@ -561,7 +566,7 @@ func setupFailedKeysTable(ctx context.Context, db *sql.DB, defaultDbName string,
 		primary key (id, record_id)
 	)`); err != nil {
 		if pqError, ok := err.(*pq.Error); ok && pqError.Code == "42P07" {
-			log.Debugn("table rsources_failed_keys_v2_records already exists", logger.NewStringField("dbName", defaultDbName))
+			log.Debugn("table rsources_failed_keys_v2_records already exists")
 		} else {
 			return err
 		}
@@ -616,7 +621,7 @@ func setupStatsTable(ctx context.Context, db *sql.DB, defaultDbName string, log 
 	_, err := db.ExecContext(ctx, sqlStatement)
 	if err != nil {
 		if pqError, ok := err.(*pq.Error); ok && pqError.Code == "42P07" {
-			log.Debugn("table rsources_stats already exists in db", logger.NewStringField("dbName", defaultDbName))
+			log.Debugn("table rsources_stats already exists in db")
 		} else {
 			return err
 		}
