@@ -14,6 +14,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/logger"
 
 	migrator "github.com/rudderlabs/rudder-server/services/sql-migrator"
+	sqlmiddleware "github.com/rudderlabs/rudder-server/warehouse/integrations/middleware/sqlquerywrapper"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/model"
 	"github.com/rudderlabs/rudder-server/warehouse/internal/repo"
 	warehouseutils "github.com/rudderlabs/rudder-server/warehouse/utils"
@@ -668,9 +669,110 @@ func TestWHSchemasRepo_GetForNamespace(t *testing.T) {
 		_, err := db.ExecContext(ctx, `UPDATE wh_schemas SET schema = '{"column_name_1":"int"}' WHERE destination_id = 'destination_id_1' AND namespace = 'namespace_1' AND table_name = 'table_name_1';`)
 		require.NoError(t, err)
 
-		_, err = r.GetForNamespace(ctx, "destination_id_1", "namespace_1")
-		require.EqualError(t, err, "parent schema does not match")
+		// The read doesn't fail: both copies are rewritten with their merge (the table-level
+		// type wins), and the schema is expired so the upload refetches it from the warehouse.
+		want := model.Schema{"table_name_1": {"column_name_1": "int"}}
+		got, err := r.GetForNamespace(ctx, "destination_id_1", "namespace_1")
+		require.NoError(t, err)
+		require.Equal(t, want, got.Schema)
+		require.False(t, got.ExpiresAt.After(time.Now()), "schema must be expired")
+
+		require.Equal(t, map[string]string{
+			"":             `{"table_name_1": {"column_name_1": "int"}}`,
+			"table_name_1": `{"column_name_1": "int"}`,
+		}, schemaRows(t, db, "source_id_1"))
+
+		// The copies agree now: the next read returns the same schema.
+		got, err = r.GetForNamespace(ctx, "destination_id_1", "namespace_1")
+		require.NoError(t, err)
+		require.Equal(t, want, got.Schema)
 	})
+	t.Run("Parent schema missing a table the table-level rows have", func(t *testing.T) {
+		// The state of the 3 Dec 2026 outage: every parent lost a new table, while
+		// table-level rows for it existed for some sources.
+		conf := config.New()
+		conf.Set("Warehouse.enableTableLevelSchema", true)
+
+		db, ctx := setupDB(t), context.Background()
+		r := repo.NewWHSchemas(db, conf, logger.NOP)
+
+		withNew := model.Schema{
+			"existing": {"id": "string"},
+			"new":      {"id": "string", "code": "string"},
+		}
+		for _, src := range []string{"source_id_1", "source_id_2"} {
+			require.NoError(t, r.Insert(ctx, &model.WHSchema{
+				SourceID:        src,
+				Namespace:       "namespace_1",
+				DestinationID:   "destination_id_1",
+				DestinationType: "destination_type_1",
+				Schema:          withNew,
+				ExpiresAt:       time.Now().Add(time.Hour),
+			}))
+		}
+		_, err := db.ExecContext(ctx, `UPDATE wh_schemas SET schema = '{"existing":{"id":"string"}}' WHERE destination_id = 'destination_id_1' AND table_name = '';`)
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, `DELETE FROM wh_schemas WHERE source_id = 'source_id_2' AND table_name = 'new';`)
+		require.NoError(t, err)
+
+		got, err := r.GetForNamespace(ctx, "destination_id_1", "namespace_1")
+		require.NoError(t, err)
+		require.Equal(t, withNew, got.Schema)
+		require.False(t, got.ExpiresAt.After(time.Now()), "schema must be expired")
+
+		want := map[string]string{
+			"":         `{"new": {"id": "string", "code": "string"}, "existing": {"id": "string"}}`,
+			"existing": `{"id": "string"}`,
+			"new":      `{"id": "string", "code": "string"}`,
+		}
+		require.Equal(t, want, schemaRows(t, db, "source_id_1"))
+		require.Equal(t, want, schemaRows(t, db, "source_id_2"))
+	})
+	t.Run("Table-level row missing a column the parent has", func(t *testing.T) {
+		// The reverse drift: a column was added in the warehouse and saved in the parent,
+		// but the table-level row lost it. The column is kept, not dropped.
+		conf := config.New()
+		conf.Set("Warehouse.enableTableLevelSchema", true)
+
+		db, ctx := setupDB(t), context.Background()
+		r := repo.NewWHSchemas(db, conf, logger.NOP)
+
+		require.NoError(t, r.Insert(ctx, &model.WHSchema{
+			SourceID:        "source_id_1",
+			Namespace:       "namespace_1",
+			DestinationID:   "destination_id_1",
+			DestinationType: "destination_type_1",
+			Schema:          model.Schema{"t": {"id": "string", "p_40": "string", "n": "int"}},
+			ExpiresAt:       time.Now().Add(time.Hour),
+		}))
+		_, err := db.ExecContext(ctx, `UPDATE wh_schemas SET schema = '{"id":"string","n":"text"}' WHERE destination_id = 'destination_id_1' AND table_name = 't';`)
+		require.NoError(t, err)
+
+		got, err := r.GetForNamespace(ctx, "destination_id_1", "namespace_1")
+		require.NoError(t, err)
+		require.Equal(t, model.Schema{"t": {"id": "string", "p_40": "string", "n": "text"}}, got.Schema)
+		require.Equal(t, map[string]string{
+			"":  `{"t": {"n": "text", "id": "string", "p_40": "string"}}`,
+			"t": `{"n": "text", "id": "string", "p_40": "string"}`,
+		}, schemaRows(t, db, "source_id_1"))
+	})
+}
+
+// schemaRows returns the schema rows of a source, keyed by table_name (” for the parent),
+// normalised by Postgres' jsonb output.
+func schemaRows(t *testing.T, db *sqlmiddleware.DB, sourceID string) map[string]string {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(), `SELECT table_name, schema::jsonb::text FROM wh_schemas WHERE source_id = $1;`, sourceID)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	out := map[string]string{}
+	for rows.Next() {
+		var tableName, schema string
+		require.NoError(t, rows.Scan(&tableName, &schema))
+		out[tableName] = schema
+	}
+	require.NoError(t, rows.Err())
+	return out
 }
 
 func TestWHSchemasRepo_GetDestinationNamespaces(t *testing.T) {
