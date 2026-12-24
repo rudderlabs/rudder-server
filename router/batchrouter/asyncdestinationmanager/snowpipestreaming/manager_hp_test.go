@@ -1141,6 +1141,73 @@ func TestManagerV2Rejections(t *testing.T) {
 		require.EqualValues(t, 2, h.stat("snowpipe_streaming_row_errors", nil), "both counted")
 	})
 
+	// One row per append, so that each job ends its own append.
+	for _, tc := range []struct {
+		name                       string
+		events                     []testEvent
+		setup                      func(api *fakeHP)
+		restart                    bool
+		succeeded, failed, aborted []int64 // none: every job committed
+		abortedStat                float64
+	}{
+		{
+			name:   "the jobs up to the last append with rejected rows are aborted and counted, the later ones succeed",
+			events: tracks(3), succeeded: []int64{3}, aborted: []int64{1, 2}, abortedStat: 2,
+			setup: func(api *fakeHP) { api.commit(); api.rejectTracks("2") },
+		},
+		{
+			name:   "after a restart, rows rejected before it aren't told apart: the committed import succeeds",
+			events: tracks(3), restart: true,
+			setup: func(api *fakeHP) { api.commit(); api.rejectTracks("3") },
+		},
+		{
+			name:   "a partial commit marks only the committed jobs succeeded",
+			events: []testEvent{track(1001), track(1042), track(2500), track(3000)}, restart: true,
+			succeeded: []int64{1001, 1042}, failed: []int64{2500, 3000},
+			setup: func(api *fakeHP) {
+				api.commitTracks(2) // up to 1042; the other appends are then lost
+				api.loseUncommitted()
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHPTest(t, nil, withOneRowPerChunk())
+			b := h.send(tc.events...)
+			tc.setup(h.api)
+			if tc.restart {
+				h.m = h.restart()
+			}
+			res := h.poll(b)
+			if tc.succeeded == nil && tc.failed == nil && tc.aborted == nil {
+				requireCommitted(t, res)
+				return
+			}
+			require.True(t, res.HasFailed)
+			b.requireOutcome(t, h.m, res, tc.succeeded, tc.failed, tc.aborted)
+			if tc.abortedStat > 0 {
+				require.EqualValues(t, tc.abortedStat, h.stat("snowpipe_streaming_aborted_on_rejection", nil))
+			}
+		})
+	}
+
+	t.Run("a partial commit aborts the committed jobs up to the rejected append: the rest of the committed ones succeed, the others fail", func(t *testing.T) {
+		h := newHPTest(t, nil, withOneRowPerChunk())
+		b := h.send(track(1), track(2), track(3), track(4))
+		h.api.commitTracks(2) // up to 2; the other appends are then lost
+		h.api.loseUncommitted()
+		h.api.rejectTracks("1")
+		require.True(t, h.poll(b).InProgress, "the rest of the import may still commit")
+
+		// Past the stuck threshold, the import fails and its channel is reopened; a poll repeated on the reopened channel
+		// settles the import the same way.
+		h.advance(16 * time.Minute)
+		for range 2 {
+			res := h.poll(b)
+			require.True(t, res.HasFailed)
+			b.requireOutcome(t, h.m, res, []int64{2}, []int64{3, 4}, []int64{1})
+		}
+	})
+
 	// A rejected-rows abort sticks until the batch settles and the next one is uploaded.
 	t.Run("a poll repeated after the batch settled still aborts", func(t *testing.T) {
 		h := newHPTest(t, nil)
@@ -1388,6 +1455,57 @@ func TestResolveImport(t *testing.T) {
 	}
 	_, _, err := resolveImport("", "", "not a number")
 	require.Error(t, err)
+}
+
+func TestRejectedRange(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		info     *importInfo // nil for jobs up to 300
+		rej      rejection
+		rejected bool
+		aborted  *failedJobIds
+	}{
+		{name: "nothing rejected", rej: rejection{}},
+		{name: "rejected after the import", rej: rejection{rows: 1, lastOffset: "500"}},
+		{name: "rejected in the last append: every job", rej: rejection{rows: 1, lastOffset: "300"}, rejected: true},
+		{name: "rejected in an earlier append: the jobs up to it", rej: rejection{rows: 5, lastOffset: "200"}, rejected: true, aborted: &failedJobIds{Start: fromFirstJob, End: 200}},
+		{name: "rejected before the import's first job: none of its jobs", rej: rejection{rows: 1, lastOffset: "-5"}, rejected: true, aborted: &failedJobIds{Start: fromFirstJob, End: -5}},
+		{name: "unparsable offset", rej: rejection{rows: 1, lastOffset: "x"}},
+		{name: "discards are never aborted", info: &importInfo{Table: discardsTable(), Offset: "3"}, rej: rejection{rows: 1, lastOffset: "2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := cmp.Or(tc.info, &importInfo{Table: "TRACKS", Offset: "300", Count: 60})
+			rejected, aborted := rejectedRange(tc.rej, info)
+			require.Equal(t, tc.rejected, rejected)
+			require.Equal(t, tc.aborted, aborted)
+		})
+	}
+}
+
+func TestCommittedRejectedRange(t *testing.T) {
+	// Jobs up to 300; those from 201 were lost.
+	info := &importInfo{Table: "TRACKS", Offset: "300", Count: 60}
+	lost := &failedJobIds{Start: 201, End: 300}
+	for _, tc := range []struct {
+		name     string
+		rej      rejection
+		rejected bool
+		aborted  *failedJobIds
+	}{
+		{name: "nothing rejected", rej: rejection{}},
+		{name: "rows up to a committed append", rej: rejection{rows: 3, lastOffset: "150"}, rejected: true, aborted: &failedJobIds{Start: fromFirstJob, End: 150}},
+		{name: "one row in a lost append", rej: rejection{rows: 1, lastOffset: "300"}},
+		{name: "rows up to a lost append: the committed ones may hold some", rej: rejection{rows: 2, lastOffset: "300"}, rejected: true, aborted: &failedJobIds{Start: fromFirstJob, End: 200}},
+		{name: "rows after the import", rej: rejection{rows: 2, lastOffset: "400"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rejected, aborted := committedRejectedRange(tc.rej, info, lost)
+			require.Equal(t, tc.rejected, rejected)
+			require.Equal(t, tc.aborted, aborted)
+		})
+	}
+	rejected, _ := committedRejectedRange(rejection{rows: 1, lastOffset: "100"}, info, nil)
+	require.False(t, rejected, "nothing committed")
 }
 
 // T0-T1 can't be reopened, T2-T3 commit just before their reopen, T4-T5 have nothing committed.

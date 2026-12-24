@@ -2,6 +2,7 @@ package snowpipestreaming
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -60,73 +61,141 @@ func (m *ManagerV2) warnRejectedAfterRestart(log logger.Logger, status *restapi.
 	)
 }
 
-func (m *ManagerV2) abortIfRejected(log logger.Logger, ch *hpChannel, info *importInfo) bool {
-	if !m.rejectedWithin(ch, info) {
+// rejection is what Snowflake rejected on a channel since the upload.
+type rejection struct {
+	rows       int64
+	lastOffset string
+}
+
+func (m *ManagerV2) abortIfRejected(log logger.Logger, rej rejection, info *importInfo) bool {
+	rejected, aborted := rejectedRange(rej, info)
+	if !rejected {
 		return false
 	}
-	// Identifiers only: the reason ends up in jobs' errors.
-	reason := fmt.Sprintf("Snowflake rejected %d rows of the import into table %s on channel %s, the last one at or below offset %s",
-		ch.rejectedRows, info.Table, ch.ref.Channel, ch.lastRejectedOffset)
-	log.Warnn("Aborting an import with rows Snowflake rejected", logger.NewIntField("rejectedRows", ch.rejectedRows))
-	m.stats.abortedOnRejection.Count(info.Count)
-	m.markAborted(info, reason)
+	m.markAborted(info, aborted, rejectionReason(rej, info))
+	m.countRejection(log, rej, info)
 	return true
 }
 
-// The discards import is never aborted: no job belongs to it.
-func (m *ManagerV2) rejectedWithin(ch *hpChannel, info *importInfo) bool {
-	if ch.rejectedRows == 0 || info.Table == discardsTable() {
-		return false
+// abortIfRejectedCommitted aborts committed jobs with rejected rows; the jobs in failed are retried.
+func (m *ManagerV2) abortIfRejectedCommitted(log logger.Logger, rej rejection, info *importInfo, failed *failedJobIds) {
+	rejected, aborted := committedRejectedRange(rej, info, failed)
+	if !rejected {
+		return
 	}
-	upper, err := strconv.ParseInt(ch.lastRejectedOffset, 10, 64)
-	if err != nil {
-		return false
+	m.markAborted(info, aborted, fmt.Sprintf("%s; rows from offset %d were not committed", rejectionReason(rej, info), failed.Start))
+	info.FailedJobIds = failed
+	m.countRejection(log, rej, info)
+}
+
+// rejectedRange returns the jobs to abort, nil for all. Jobs arrive in ID order, so those up to the last append with
+// rejected rows are aborted: Snowflake doesn't say which earlier appends had the others. Later jobs succeed.
+func rejectedRange(rej rejection, info *importInfo) (rejected bool, aborted *failedJobIds) {
+	upper, ok := rejectedUpper(rej, info)
+	if !ok {
+		return false, nil
 	}
 	last, err := strconv.ParseInt(info.Offset, 10, 64)
 	if err != nil {
-		return false
+		return false, nil
 	}
-	return upper <= last // a bound above the import's last offset is a later append's rejection
+	switch {
+	case upper > last: // a later append's rejection
+		return false, nil
+	case upper == last:
+		return true, nil
+	default:
+		return true, &failedJobIds{Start: fromFirstJob, End: upper}
+	}
+}
+
+// committedRejectedRange is [rejectedRange] for a partly committed import. If the last rejecting append was lost and
+// more than one row was rejected, all committed jobs are aborted.
+func committedRejectedRange(rej rejection, info *importInfo, failed *failedJobIds) (rejected bool, aborted *failedJobIds) {
+	upper, ok := rejectedUpper(rej, info)
+	if failed == nil || !ok {
+		return false, nil
+	}
+	committed := failed.Start - 1
+	switch {
+	case upper <= committed:
+		return true, &failedJobIds{Start: fromFirstJob, End: upper}
+	case upper <= failed.End && rej.rows > 1:
+		return true, &failedJobIds{Start: fromFirstJob, End: committed}
+	default:
+		return false, nil
+	}
+}
+
+const fromFirstJob = math.MinInt64
+
+// rejectedUpper is false if nothing was rejected, or for the discards import, which no job belongs to.
+func rejectedUpper(rej rejection, info *importInfo) (int64, bool) {
+	if rej.rows <= 0 || info.Table == discardsTable() {
+		return 0, false
+	}
+	upper, err := strconv.ParseInt(rej.lastOffset, 10, 64)
+	return upper, err == nil
+}
+
+// rejectionReason holds identifiers only: Snowflake's message can quote the rejected values.
+func rejectionReason(rej rejection, info *importInfo) string {
+	return fmt.Sprintf("Snowflake rejected %d rows of the import into table %s on channel %s, the last one at or below offset %s",
+		rej.rows, info.Table, info.ChannelID, rej.lastOffset)
+}
+
+func (m *ManagerV2) countRejection(log logger.Logger, rej rejection, info *importInfo) {
+	fields := []logger.Field{logger.NewIntField("rejectedRows", rej.rows)}
+	if info.AbortedJobIds != nil {
+		fields = append(fields, logger.NewIntField("abortedUpToJobID", info.AbortedJobIds.End))
+	}
+	log.Warnn("Aborting jobs of an import with rows Snowflake rejected", fields...)
 }
 
 func (m *ManagerV2) GetUploadStats(input common.GetUploadStatsInput) common.GetUploadStatsResponse {
 	var infos []*importInfo
-	if err := jsonrs.Unmarshal([]byte(input.FailedJobParameters), &infos); err != nil {
+	if err := jsonrs.Unmarshal([]byte(input.FailedJobParameters), &infos); err != nil || !lo.SomeBy(infos, func(info *importInfo) bool { return info.Aborted }) {
 		return m.base.GetUploadStats(input) // reports the error
 	}
-	aborted := make(map[string]*importInfo)
-	for _, info := range infos {
-		if info.Aborted {
-			aborted[info.Table] = info
-		}
-	}
-	if len(aborted) == 0 {
-		return m.base.GetUploadStats(input)
-	}
-	var abortedJobs, otherJobs []*jobsdb.JobT
+	byTable := lo.KeyBy(infos, func(info *importInfo) string { return info.Table })
+	meta := common.EventStatMeta{FailedReasons: make(map[int64]string), AbortedReasons: make(map[int64]string)}
+	var landed, failed, aborted int // jobs of aborted imports: Poll counts the others
 	for _, job := range input.ImportingList {
-		if _, ok := aborted[jobTable(job)]; ok {
-			abortedJobs = append(abortedJobs, job)
-		} else {
-			otherJobs = append(otherJobs, job)
+		info, ok := byTable[jobTable(job)]
+		switch {
+		case !ok:
+		case info.Aborted && within(job.JobID, info.AbortedJobIds):
+			meta.AbortedKeys = append(meta.AbortedKeys, job.JobID)
+			meta.AbortedReasons[job.JobID] = info.Reason
+			aborted++
+		case failedJob(job.JobID, info):
+			meta.FailedKeys = append(meta.FailedKeys, job.JobID)
+			meta.FailedReasons[job.JobID] = info.Reason
+			failed += lo.Ternary(info.Aborted, 1, 0)
+		default:
+			meta.SucceededKeys = append(meta.SucceededKeys, job.JobID)
+			landed += lo.Ternary(info.Aborted, 1, 0)
 		}
 	}
-	params, err := jsonrs.Marshal(lo.Filter(infos, func(info *importInfo, _ int) bool { return !info.Aborted }))
-	if err != nil {
-		return common.GetUploadStatsResponse{StatusCode: http.StatusInternalServerError, Error: fmt.Errorf("marshalling imports: %w", err).Error()}
+	m.stats.jobsSucceeded.Count(landed)
+	m.stats.jobsFailed.Count(failed)
+	m.stats.jobsAborted.Count(aborted)
+	m.stats.abortedOnRejection.Count(aborted)
+	return common.GetUploadStatsResponse{StatusCode: http.StatusOK, Metadata: meta}
+}
+
+// As on the classic path, a failed import's jobs fail unless FailedJobIds limits them. An aborted one's jobs past
+// AbortedJobIds landed, unless FailedJobIds holds them.
+func failedJob(id int64, info *importInfo) bool {
+	if info.Aborted {
+		return info.FailedJobIds != nil && within(id, info.FailedJobIds)
 	}
-	// The classic path settles the jobs of the other imports.
-	input.FailedJobParameters, input.ImportingList = string(params), otherJobs
-	res := m.base.GetUploadStats(input)
-	if res.StatusCode != http.StatusOK {
-		return res
-	}
-	res.Metadata.AbortedReasons = make(map[int64]string, len(abortedJobs))
-	for _, job := range abortedJobs {
-		res.Metadata.AbortedKeys = append(res.Metadata.AbortedKeys, job.JobID)
-		res.Metadata.AbortedReasons[job.JobID] = aborted[jobTable(job)].Reason
-	}
-	return res
+	return info.Failed && within(id, info.FailedJobIds)
+}
+
+// within holds for any id if r is nil.
+func within(id int64, r *failedJobIds) bool {
+	return r == nil || (id >= r.Start && id <= r.End)
 }
 
 // jobTable falls back to the payload for jobs uploaded before the importing parameters held the table.
