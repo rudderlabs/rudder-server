@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -13,7 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	"github.com/ory/dockertest/v3"
 	"github.com/ory/dockertest/v3/docker"
 	"github.com/segmentio/ksuid"
@@ -84,8 +85,10 @@ func newMultiTenantFixture(t *testing.T) *multiTenantFixture {
 	f.pgB = newDBResource(t, pool, f.network.ID, postgres2Hostname, "wal_level=logical")
 	f.pgC = newDBResource(t, pool, f.network.ID, postgres3Hostname)
 
+	// Longer than a postgres identifier, so that the subscription name is truncated while db_name is not.
+	hostnameSuffix := "." + strings.Repeat("x", maxIdentifierLength)
 	f.configA = JobServiceConfig{
-		LocalHostname:          postgres1Hostname,
+		LocalHostname:          postgres1Hostname + hostnameSuffix,
 		MaxPoolSize:            1,
 		LocalConn:              f.pgA.externalDSN,
 		SharedConn:             f.pgC.externalDSN,
@@ -95,7 +98,7 @@ func newMultiTenantFixture(t *testing.T) *multiTenantFixture {
 	}
 
 	f.configB = JobServiceConfig{
-		LocalHostname:          postgres2Hostname,
+		LocalHostname:          postgres2Hostname + hostnameSuffix,
 		MaxPoolSize:            1,
 		LocalConn:              f.pgB.externalDSN,
 		SharedConn:             f.pgC.externalDSN,
@@ -110,6 +113,51 @@ func newMultiTenantFixture(t *testing.T) *multiTenantFixture {
 	f.serviceA = createService(t, f.configA)
 	f.serviceB = createService(t, f.configB)
 	return f
+}
+
+// replaceLocalDBOfA removes node A's database and starts the node again under the same hostname with an empty one.
+func (f *multiTenantFixture) replaceLocalDBOfA(t *testing.T) {
+	t.Helper()
+	require.NoError(t, f.pool.Purge(f.pgA.resource))
+	containerHostname := randomString()
+	f.pgA = newDBResource(t, f.pool, f.network.ID, containerHostname, "wal_level=logical")
+	f.configA.LocalConn = f.pgA.externalDSN
+	f.configA.SubscriptionTargetConn = f.pgA.internalDSN
+	f.serviceA = createService(t, f.configA)
+}
+
+// requireSharedState waits until the shared db has the given totals and failed records for the job run.
+func requireSharedState(t *testing.T, f *multiTenantFixture, jobRunId string, stats Stats, records ...string) {
+	t.Helper()
+	var gotStats Stats
+	var gotRecords []string
+	matches := func() bool {
+		gotStats, gotRecords = Stats{}, nil
+		if err := f.pgC.db.QueryRowContext(t.Context(), `SELECT coalesce(sum(in_count), 0), coalesce(sum(out_count), 0), coalesce(sum(failed_count), 0)
+			FROM rsources_stats WHERE job_run_id = $1`, jobRunId).Scan(&gotStats.In, &gotStats.Out, &gotStats.Failed); err != nil {
+			return false
+		}
+		if err := f.pgC.db.QueryRowContext(t.Context(), `SELECT array_agg(r.record_id ORDER BY r.record_id) FROM rsources_failed_keys_v2_records r
+			JOIN rsources_failed_keys_v2 k ON k.id = r.id WHERE k.job_run_id = $1`, jobRunId).Scan(pq.Array(&gotRecords)); err != nil {
+			return false
+		}
+		return gotStats == stats && slices.Equal(gotRecords, records)
+	}
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if matches() {
+			return
+		}
+	}
+	require.Failf(t, "unexpected shared state", "want %+v %v, got %+v %v", stats, records, gotStats, gotRecords)
+}
+
+func requireNoSubscriptionErrors(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	var applyErrors, syncErrors int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT coalesce(sum(apply_error_count), 0), coalesce(sum(sync_error_count), 0) FROM pg_stat_subscription_stats`).Scan(&applyErrors, &syncErrors))
+	require.Zero(t, applyErrors)
+	require.Zero(t, syncErrors)
 }
 
 type monitoringFixture struct {
@@ -1184,6 +1232,27 @@ func TestUsingSourcesHandler(t *testing.T) {
 			}, 30*time.Second, 100*time.Millisecond, "replication should resume after slot recreation")
 		})
 
+		t.Run("should keep replicating when a node returns with an empty local db during a job run", func(t *testing.T) {
+			f := newMultiTenantFixture(t)
+			ctx := t.Context()
+			jobRunId, otherJobRunId := newJobRunId(), newJobRunId()
+			increment(t, f.pgA.db, jobRunId, defaultJobTargetKey, Stats{In: 5, Out: 3, Failed: 2}, f.serviceA)
+			addFailedRecords(t, f.pgA.db, jobRunId, defaultJobTargetKey, f.serviceA, []FailedRecord{
+				{Record: []byte(`"record-1"`)}, {Record: []byte(`"record-2"`)},
+			})
+			increment(t, f.pgB.db, jobRunId, defaultJobTargetKey, Stats{In: 10, Out: 10}, f.serviceB)
+			requireSharedState(t, f, jobRunId, Stats{In: 15, Out: 13, Failed: 2}, `"record-1"`, `"record-2"`)
+
+			f.replaceLocalDBOfA(t)
+			increment(t, f.pgA.db, jobRunId, defaultJobTargetKey, Stats{In: 3, Out: 2, Failed: 1}, f.serviceA)
+			addFailedRecords(t, f.pgA.db, jobRunId, defaultJobTargetKey, f.serviceA, []FailedRecord{{Record: []byte(`"record-3"`)}})
+			increment(t, f.pgA.db, otherJobRunId, defaultJobTargetKey, Stats{In: 7, Out: 7}, f.serviceA)
+
+			requireSharedState(t, f, otherJobRunId, Stats{In: 7, Out: 7})
+			requireSharedState(t, f, jobRunId, Stats{In: 18, Out: 15, Failed: 3}, `"record-1"`, `"record-2"`, `"record-3"`)
+			requireNoSubscriptionErrors(t, ctx, f.pgC.db)
+		})
+
 		t.Run("should cleanup orphaned rows in the shared db older than the shared retention", func(t *testing.T) {
 			f := newMultiTenantFixture(t)
 			ctx := t.Context()
@@ -1559,4 +1628,60 @@ func TestSetupTablesDoesNotWaitForTableLocksWhenUpToDate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, setupTables(ctx, db, "postgres", logger.NOP))
+}
+
+func TestLocalDBName(t *testing.T) {
+	const hostname = "node-0.nodes-headless"
+
+	pool, err := dockertest.NewPool("")
+	require.NoError(t, err)
+
+	insertedDBNames := func(t *testing.T, db *sql.DB) (stats, failedKeys string) {
+		t.Helper()
+		jobRunId := newJobRunId()
+		require.NoError(t, db.QueryRowContext(t.Context(), `insert into rsources_stats (job_run_id, task_run_id, source_id, destination_id)
+			values ($1, 't', 's', 'd') returning db_name`, jobRunId).Scan(&stats))
+		require.NoError(t, db.QueryRowContext(t.Context(), `insert into rsources_failed_keys_v2 (id, job_run_id, task_run_id, source_id, destination_id)
+			values ($1, $2, 't', 's', 'd') returning db_name`, ksuid.New().String(), jobRunId).Scan(&failedKeys))
+		return stats, failedKeys
+	}
+
+	start := func(t *testing.T, resource postgresResource) {
+		t.Helper()
+		createService(t, JobServiceConfig{
+			LocalHostname: hostname,
+			MaxPoolSize:   1,
+			LocalConn:     resource.externalDSN,
+			Log:           logger.NOP,
+		})
+	}
+
+	t.Run("new tables get a db_name that is unique per database and survives restarts", func(t *testing.T) {
+		first, second := newDBResource(t, pool, "", "first"), newDBResource(t, pool, "", "second")
+		start(t, first)
+		start(t, second)
+
+		firstStats, firstFailedKeys := insertedDBNames(t, first.db)
+		secondStats, secondFailedKeys := insertedDBNames(t, second.db)
+		for _, name := range []string{firstStats, firstFailedKeys, secondStats, secondFailedKeys} {
+			require.Regexp(t, `^node-0\.nodes-headless/[0-9a-f]{8}$`, name)
+		}
+		require.NotEqual(t, firstStats, secondStats)
+		require.NotEqual(t, firstFailedKeys, secondFailedKeys)
+
+		start(t, first)
+		stats, failedKeys := insertedDBNames(t, first.db)
+		require.Equal(t, firstStats, stats)
+		require.Equal(t, firstFailedKeys, failedKeys)
+	})
+
+	t.Run("existing tables keep a db_name without a suffix", func(t *testing.T) {
+		resource := newDBResource(t, pool, "", "existing")
+		require.NoError(t, setupTables(t.Context(), resource.db, hostname, logger.NOP))
+		start(t, resource)
+
+		stats, failedKeys := insertedDBNames(t, resource.db)
+		require.Equal(t, hostname, stats)
+		require.Equal(t, hostname, failedKeys)
+	})
 }
