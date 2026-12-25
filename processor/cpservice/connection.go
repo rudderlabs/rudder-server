@@ -121,18 +121,31 @@ func (c *Connector) Run(ctx context.Context) error {
 	}
 }
 
-// apply reads the cp-router connection flag for this service from the workspace
-// config and applies it. The flags are identical across workspaces in a
-// multi-workspace deployment, so the first one carrying the flag is enough.
+// apply keeps the cp-router connection active when any workspace enables this
+// service, using an enabled workspace's URL. Workspaces sharing a dataplane can
+// carry different flags; taking the first one in (random) map order turned the
+// connection off and on across config updates, which cancelled in-flight
+// forwards such as transformation tests.
 func (c *Connector) apply(configData map[string]backendconfig.ConfigT) {
+	var url string
+	var seen, active bool
 	for _, wConfig := range configData {
 		flags := wConfig.ConnectionFlags
-		if active, ok := flags.Services[ServiceName]; ok {
-			c.lastURL = flags.URL
-			c.applyConn(flags.URL, active)
-			return
+		enabled, ok := flags.Services[ServiceName]
+		if !ok {
+			continue
 		}
+		if !seen || (enabled && !active) {
+			url = flags.URL
+		}
+		seen = true
+		active = active || enabled
 	}
+	if !seen {
+		return
+	}
+	c.lastURL = url
+	c.applyConn(url, active)
 }
 
 func (c *Connector) stop() {
