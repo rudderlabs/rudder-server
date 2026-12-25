@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.98.0](https://github.com/rudderlabs/rudder-server/compare/v1.97.2...v1.98.0) (2026-12-25)
+
+
+### Features
+
+* read compressed partition migrations from etcd ([#7806](https://github.com/rudderlabs/rudder-server/issues/7806)) ([2482d48](https://github.com/rudderlabs/rudder-server/commit/2482d483736bb314a6dba8ba59ea806945b4d3d0))
+
+
+### Bug Fixes
+
+* rsources replication stops when a node returns with a new disk ([#7812](https://github.com/rudderlabs/rudder-server/issues/7812)) ([6d48b60](https://github.com/rudderlabs/rudder-server/commit/6d48b60510d2412c056c76c89d22fab32858f06c))
+
+
+### Miscellaneous
+
+* remove unused dispatch-deploy-event-dev workflow ([#7809](https://github.com/rudderlabs/rudder-server/issues/7809)) ([142c0f6](https://github.com/rudderlabs/rudder-server/commit/142c0f67ebd90c229478f149648482cefcb61377))
+* **tooling:** pull snowpipe clients test image from develop repository ([#7807](https://github.com/rudderlabs/rudder-server/issues/7807)) ([2b9ea08](https://github.com/rudderlabs/rudder-server/commit/2b9ea08c203959946de0e7c3d71b102aed97719e))
+
 ## [1.97.2](https://github.com/rudderlabs/rudder-server/compare/v1.97.1...v1.97.2) (2026-12-23)
 
 
