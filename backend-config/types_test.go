@@ -167,3 +167,29 @@ func TestGetMergedConfig(t *testing.T) {
 		require.Empty(t, empty.GetMergedConfig("track"))
 	})
 }
+
+func TestSettings_EventBlockingJSON(t *testing.T) {
+	t.Run("workspace and source rules", func(t *testing.T) {
+		data := `{"eventBlocking":{"events":{"track":["Purchase"]},"sources":{"source-1":{"track":["AddToCart"]}}}}`
+
+		var settings Settings
+		require.NoError(t, jsonrs.Unmarshal([]byte(data), &settings))
+		require.Equal(t, EventBlocking{
+			Events:  map[string][]string{"track": {"Purchase"}},
+			Sources: map[string]map[string][]string{"source-1": {"track": {"AddToCart"}}},
+		}, settings.EventBlocking)
+	})
+
+	t.Run("workspace rules only, as before source rules existed", func(t *testing.T) {
+		data := `{"events":{"track":["Purchase"]}}`
+
+		var eventBlocking EventBlocking
+		require.NoError(t, jsonrs.Unmarshal([]byte(data), &eventBlocking))
+		require.Equal(t, map[string][]string{"track": {"Purchase"}}, eventBlocking.Events)
+		require.Nil(t, eventBlocking.Sources)
+
+		out, err := jsonrs.Marshal(eventBlocking)
+		require.NoError(t, err)
+		require.JSONEq(t, data, string(out), "a config without source rules should serialise as it did before")
+	})
+}
