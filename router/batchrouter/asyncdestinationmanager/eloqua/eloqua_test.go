@@ -536,3 +536,38 @@ func TestEloquaPersistedRejectionCorrelation(t *testing.T) {
 	}, result.Metadata.AbortedReasons)
 	require.NotContains(t, result.Metadata.AbortedReasons, int64(1023))
 }
+
+func TestEloquaTransformCustomObjectID(t *testing.T) {
+	testCases := []struct {
+		name           string
+		eventType      string
+		customObjectID string
+		wantErr        bool
+	}{
+		{name: "track with numeric id", eventType: "track", customObjectID: "172"},
+		{name: "identify with contacts", eventType: "identify", customObjectID: "contacts"},
+		{name: "track with path segments", eventType: "track", customObjectID: "../accounts", wantErr: true},
+		{name: "track with encoded path segments", eventType: "track", customObjectID: "..%2Faccounts", wantErr: true},
+		{name: "track with query", eventType: "track", customObjectID: "172?a=b", wantErr: true},
+		{name: "track with trailing newline", eventType: "track", customObjectID: "172\n", wantErr: true},
+		{name: "track with empty id", eventType: "track", customObjectID: "", wantErr: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEloquaFixture(t)
+			payload, err := sjson.SetBytes([]byte(`{"body":{"JSON":{"data":{"C_FirstName":"Test"},"identifierFieldName":"C_FirstName"}}}`), "body.JSON.type", tc.eventType)
+			require.NoError(t, err)
+			payload, err = sjson.SetBytes(payload, "body.JSON.customObjectId", tc.customObjectID)
+			require.NoError(t, err)
+
+			line, err := f.bulkUploader.Transform(&jobsdb.JobT{JobID: 1, EventPayload: payload})
+			if tc.wantErr {
+				require.ErrorContains(t, err, "invalid customObjectId")
+				require.Empty(t, line)
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, line, tc.customObjectID)
+		})
+	}
+}
