@@ -159,7 +159,8 @@ func (a *Api) Start(ctx context.Context) error {
 }
 
 // rejectOrigin refuses requests that carry an Origin header, even an empty one. Only servers call this API and they
-// don't send it, while browsers add it to every cross-origin POST, so a web page can't use a browser to drive the API.
+// don't send it, while browsers add it to every cross-origin POST, so a web page can't use a browser to change anything
+// here. A simple cross-origin GET carries no Origin and gets through, so GET routes must stay read-only.
 func rejectOrigin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(r.Header.Values("Origin")) > 0 {
