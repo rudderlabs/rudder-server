@@ -1062,7 +1062,7 @@ func enhanceWithTimeFields(event *types.TransformerEvent, singularEvent types.Si
 
 	// use existing timestamp if it exists in the event, add new timestamp otherwise
 	if timestamp, ok = misc.GetParsedTimestamp(event.Message["timestamp"]); !ok {
-		if receivedAt.Sub(sentAt).Abs() <= clockSkewTolerance {
+		if clockSkewTolerance > 0 && receivedAt.Sub(sentAt).Abs() <= clockSkewTolerance {
 			// a small gap is more likely network delay than a wrong device clock, and correcting for it can reorder events
 			timestamp = originalTimestamp.In(receivedAt.Location()) // the time zone the formula returns
 		} else {
