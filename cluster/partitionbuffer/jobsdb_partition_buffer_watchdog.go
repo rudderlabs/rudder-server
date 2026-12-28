@@ -100,12 +100,19 @@ func (b *jobsDBPartitionBuffer) startBufferWatchdog() {
 					jobCount += movedCount
 				}
 			}
+			if jobCount == 0 {
+				b.logger.Warnn("Found a buffered job for unbuffered partition but moved none, retrying at the next interval",
+					logger.NewStringField("partitionId", partitionID),
+					logger.NewStringField("prefix", b.bufferReadJobsDB.Identifier()),
+				)
+				return false, nil
+			}
 			b.logger.Infon("Moving buffered jobs for unbuffered partition completed",
 				logger.NewStringField("partitionId", partitionID),
 				logger.NewStringField("prefix", b.bufferReadJobsDB.Identifier()),
 				logger.NewIntField("jobCount", int64(jobCount)),
 			)
-			return jobCount > 0, nil
+			return true, nil
 		}
 
 		for {
@@ -114,9 +121,9 @@ func (b *jobsDBPartitionBuffer) startBufferWatchdog() {
 				return
 			case <-time.After(b.watchdogInterval.Load()):
 				// keep flushing partitions as long as run keeps moving jobs of unbuffered partitions
-				for flushedPartition := true; flushedPartition; {
+				for movedJobs := true; movedJobs; {
 					var err error
-					flushedPartition, err = run(ctx)
+					movedJobs, err = run(ctx)
 					if err != nil && ctx.Err() == nil {
 						b.logger.Errorn("Buffer watchdog encountered an error",
 							logger.NewStringField("prefix", b.bufferReadJobsDB.Identifier()),
