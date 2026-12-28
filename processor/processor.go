@@ -184,6 +184,7 @@ type Handle struct {
 		enableDedup                               bool
 		transformTimesPQLength                    int
 		captureEventNameStats                     config.ValueLoader[bool]
+		clockSkewTolerance                        config.ValueLoader[time.Duration]
 		transformerURL                            string
 		GWCustomVal                               string
 		asyncInit                                 *misc.AsyncInit
@@ -849,6 +850,8 @@ func (proc *Handle) loadReloadableConfig(defaultPayloadLimit int64, defaultMaxEv
 	proc.config.archivalEnabled = proc.conf.GetReloadableBoolVar(true, "archival.Enabled")
 	// Capture event name as a tag in event level stats
 	proc.config.captureEventNameStats = proc.conf.GetReloadableBoolVar(false, "Processor.Stats.captureEventName")
+	// Up to this gap between sentAt and receivedAt, an event's timestamp is its originalTimestamp; 0 always corrects for the gap
+	proc.config.clockSkewTolerance = proc.conf.GetReloadableDurationVar(0, time.Second, "Processor.clockSkewTolerance")
 	proc.config.enableConcurrentStore = proc.conf.GetReloadableBoolVar(false, "Processor.enableConcurrentStore")
 	// Destination types that use job IDs as offsets and need stores for the same destination to commit in order; empty turns it off
 	proc.config.orderedBatchStoreDestTypes = proc.conf.GetReloadableStringSliceVar([]string{"SNOWPIPE_STREAMING"}, "Processor.orderedBatchStore.destinationTypes")
@@ -1050,7 +1053,7 @@ func getTimestampFromEvent(event types.SingularEventT, field string, defaultTime
 	return timestamp
 }
 
-func enhanceWithTimeFields(event *types.TransformerEvent, singularEvent types.SingularEventT, receivedAt time.Time) {
+func enhanceWithTimeFields(event *types.TransformerEvent, singularEvent types.SingularEventT, receivedAt time.Time, clockSkewTolerance time.Duration) {
 	// set timestamp skew based on timestamp fields from SDKs
 	originalTimestamp := getTimestampFromEvent(singularEvent, "originalTimestamp", receivedAt)
 	sentAt := getTimestampFromEvent(singularEvent, "sentAt", receivedAt)
@@ -1059,9 +1062,14 @@ func enhanceWithTimeFields(event *types.TransformerEvent, singularEvent types.Si
 
 	// use existing timestamp if it exists in the event, add new timestamp otherwise
 	if timestamp, ok = misc.GetParsedTimestamp(event.Message["timestamp"]); !ok {
-		// calculate new timestamp using the formula
-		// timestamp = receivedAt - (sentAt - originalTimestamp)
-		timestamp = misc.GetChronologicalTimeStamp(receivedAt, sentAt, originalTimestamp)
+		if receivedAt.Sub(sentAt).Abs() <= clockSkewTolerance {
+			// a small gap is more likely network delay than a wrong device clock, and correcting for it can reorder events
+			timestamp = originalTimestamp
+		} else {
+			// calculate new timestamp using the formula
+			// timestamp = receivedAt - (sentAt - originalTimestamp)
+			timestamp = misc.GetChronologicalTimeStamp(receivedAt, sentAt, originalTimestamp)
+		}
 	}
 
 	// set all timestamps in RFC3339 format
@@ -2265,7 +2273,7 @@ func (proc *Handle) preprocessStage(partition string, subJobs subJob, delay time
 		transformerEvent.Message = event.singularEvent
 		transformerEvent.Message["request_ip"] = event.requestIP
 		transformerEvent.Metadata = *singularEventMetadata
-		enhanceWithTimeFields(&transformerEvent, event.singularEvent, event.receivedAt)
+		enhanceWithTimeFields(&transformerEvent, event.singularEvent, event.receivedAt, proc.config.clockSkewTolerance.Load())
 
 		// fill in tracking plan details
 		trackingPlanID := event.source.DgSourceTrackingPlanConfig.TrackingPlan.Id

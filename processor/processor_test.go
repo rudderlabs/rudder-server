@@ -5769,10 +5769,92 @@ func Test_EnhanceWithTimeFields(t *testing.T) {
 
 	for _, in := range input {
 		t.Run("EnhanceWithTimeFields", func(t *testing.T) {
-			enhanceWithTimeFields(&in.event, in.singularEvent, in.recievedAt)
+			enhanceWithTimeFields(&in.event, in.singularEvent, in.recievedAt, 0)
 			require.Equal(t, in.expectedSentAt, in.event.Message["sentAt"])
 			require.Equal(t, in.expectedTimeStamp, in.event.Message["timestamp"])
 			require.Equal(t, in.expectedOriginalTimestamp, in.event.Message["originalTimestamp"])
+		})
+	}
+}
+
+func Test_EnhanceWithTimeFields_ClockSkewTolerance(t *testing.T) {
+	const (
+		originalTimestamp = "2021-06-09T09:00:00.000Z"
+		sentAt            = "2021-06-09T09:00:10.000Z"
+	)
+	sent := time.Date(2021, 6, 9, 9, 0, 10, 0, time.UTC)
+
+	testCases := []struct {
+		name              string
+		tolerance         time.Duration
+		receivedAt        time.Time
+		singularEvent     types.SingularEventT
+		messageTimestamp  string
+		expectedTimestamp string
+	}{
+		{
+			name:              "disabled, the gap is added to the original timestamp",
+			receivedAt:        sent.Add(time.Second),
+			expectedTimestamp: "2021-06-09T09:00:01.000Z",
+		},
+		{
+			name:              "received after sentAt, within the tolerance",
+			tolerance:         time.Minute,
+			receivedAt:        sent.Add(time.Minute),
+			expectedTimestamp: originalTimestamp,
+		},
+		{
+			name:              "received after sentAt, beyond the tolerance",
+			tolerance:         time.Minute,
+			receivedAt:        sent.Add(time.Minute + time.Millisecond),
+			expectedTimestamp: "2021-06-09T09:01:00.001Z",
+		},
+		{
+			name:              "received before sentAt, within the tolerance",
+			tolerance:         time.Minute,
+			receivedAt:        sent.Add(-time.Minute),
+			expectedTimestamp: originalTimestamp,
+		},
+		{
+			name:              "received before sentAt, beyond the tolerance",
+			tolerance:         time.Minute,
+			receivedAt:        sent.Add(-time.Minute - time.Millisecond),
+			expectedTimestamp: "2021-06-09T08:58:59.999Z",
+		},
+		{
+			name:              "no sentAt",
+			tolerance:         time.Minute,
+			receivedAt:        sent.Add(time.Hour),
+			singularEvent:     types.SingularEventT{"originalTimestamp": originalTimestamp},
+			expectedTimestamp: originalTimestamp,
+		},
+		{
+			name:              "no originalTimestamp",
+			tolerance:         time.Minute,
+			receivedAt:        sent.Add(time.Second),
+			singularEvent:     types.SingularEventT{"sentAt": sentAt},
+			expectedTimestamp: "2021-06-09T09:00:11.000Z",
+		},
+		{
+			name:              "a timestamp set by the user is kept",
+			tolerance:         time.Minute,
+			receivedAt:        sent.Add(time.Second),
+			messageTimestamp:  "2020-01-01T00:00:00.000Z",
+			expectedTimestamp: "2020-01-01T00:00:00.000Z",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			event := types.TransformerEvent{Message: types.SingularEventT{}}
+			if tc.messageTimestamp != "" {
+				event.Message["timestamp"] = tc.messageTimestamp
+			}
+			singularEvent := tc.singularEvent
+			if singularEvent == nil {
+				singularEvent = types.SingularEventT{"originalTimestamp": originalTimestamp, "sentAt": sentAt}
+			}
+			enhanceWithTimeFields(&event, singularEvent, tc.receivedAt, tc.tolerance)
+			require.Equal(t, tc.expectedTimestamp, event.Message["timestamp"])
 		})
 	}
 }
