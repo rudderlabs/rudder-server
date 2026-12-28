@@ -5,6 +5,7 @@ import (
 	stdjson "encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/common"
 )
 
+var customObjectIDRegex = regexp.MustCompile(`^[0-9]+$`)
+
 func (b *EloquaBulkUploader) createAsyncUploadErrorOutput(errorString string, err error, destinationId string, input *common.AsyncUploadInput) common.AsyncUploadOutput {
 	return common.AsyncUploadOutput{
 		FailedJobIDs:  input.ImportingJobIDs,
@@ -29,7 +32,12 @@ func (b *EloquaBulkUploader) createAsyncUploadErrorOutput(errorString string, er
 }
 
 func (*EloquaBulkUploader) Transform(job *jobsdb.JobT) (string, error) {
-	return common.GetMarshalledData(gjson.GetBytes(job.EventPayload, "body.JSON").String(), job.JobID)
+	message := gjson.GetBytes(job.EventPayload, "body.JSON")
+	// customObjectId comes from the event and becomes a path segment of the Eloqua API URLs
+	if customObjectID := message.Get("customObjectId").String(); message.Get("type").String() == "track" && !customObjectIDRegex.MatchString(customObjectID) {
+		return "", fmt.Errorf("invalid customObjectId %q: must be numeric", customObjectID)
+	}
+	return common.GetMarshalledData(message.String(), job.JobID)
 }
 
 func (b *EloquaBulkUploader) Upload(_ context.Context, input *common.AsyncUploadInput) common.AsyncUploadOutput {
