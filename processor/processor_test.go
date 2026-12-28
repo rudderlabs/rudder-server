@@ -5777,6 +5777,37 @@ func Test_EnhanceWithTimeFields(t *testing.T) {
 	}
 }
 
+func TestProcessorClockSkewTolerance(t *testing.T) {
+	initProcessor()
+	processor, conf, _, _ := newVisibilityProcessor(t, false)
+	t.Cleanup(processor.Shutdown)
+
+	job := &jobsdb.JobT{
+		JobID:       1,
+		UUID:        uuid.New(),
+		WorkspaceId: sampleWorkspaceID,
+		Parameters:  createBatchParameters(SourceIDEnabled),
+		EventCount:  2,
+		EventPayload: fmt.Appendf(nil, `{"writeKey":%q,"receivedAt":"2021-06-09T09:00:10.000Z","batch":[
+			{"rudderId":"user","messageId":"no gap","type":"track","originalTimestamp":"2021-06-09T10:00:00.000+01:00","sentAt":"2021-06-09T09:00:10.000Z"},
+			{"rudderId":"user","messageId":"small gap","type":"track","originalTimestamp":"2021-06-09T10:00:00.000+01:00","sentAt":"2021-06-09T09:00:09.000Z"}
+		]}`, WriteKeyEnabled),
+	}
+	timestamps := func(t *testing.T) map[string]any {
+		msg, err := processor.preprocessStage("", subJob{ctx: t.Context(), subJobs: []*jobsdb.JobT{job}}, 0)
+		require.NoError(t, err)
+		got := make(map[string]any)
+		for _, event := range msg.groupedEventsBySourceId[SourceIDT(SourceIDEnabled)] {
+			got[event.Metadata.MessageID] = event.Message["timestamp"]
+		}
+		return got
+	}
+
+	require.Equal(t, map[string]any{"no gap": "2021-06-09T09:00:00.000Z", "small gap": "2021-06-09T09:00:01.000Z"}, timestamps(t), "off by default")
+	conf.Set("Processor.clockSkewTolerance", "2s")
+	require.Equal(t, map[string]any{"no gap": "2021-06-09T09:00:00.000Z", "small gap": "2021-06-09T09:00:00.000Z"}, timestamps(t), "applied without a restart")
+}
+
 func Test_EnhanceWithTimeFields_ClockSkewTolerance(t *testing.T) {
 	const (
 		originalTimestamp = "2021-06-09T09:00:00.000Z"
