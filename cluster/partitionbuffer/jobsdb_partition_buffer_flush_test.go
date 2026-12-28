@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ory/dockertest/v3"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 
 	"github.com/rudderlabs/rudder-go-kit/bytesize"
@@ -264,6 +265,44 @@ func TestFlushBufferedPartitions(t *testing.T) {
 			err = sqlDB.QueryRow("select count(*) from rt_buffered_partitions where partition_id = 'partition-1'").Scan(&count)
 			require.NoError(t, err, "it should be able to query buffered partitions")
 			require.Equal(t, 0, count, "expected partition-1 to be removed from buffered partitions after flush")
+		})
+
+		t.Run("jobs of multiple partitions stored between move and switchover", func(t *testing.T) {
+			const batchSize, payloadSize, concurrency = 3, 100 * bytesize.MB, 2
+			partitions := []string{"partition-1", "partition-2"}
+			pbuf, _, sqlDB, bufferDB := setup(t)
+			pb := pbuf.(*jobsDBPartitionBuffer)
+			require.NoError(t, pb.BufferPartitions(t.Context(), partitions))
+
+			// move phase: each partition is read separately and found empty
+			moved, _, err := pb.moveBufferedPartitionsConcurrently(t.Context(), partitions, batchSize, payloadSize, concurrency)
+			require.NoError(t, err)
+			require.Zero(t, moved)
+
+			// both partitions are still buffered when a batch with jobs for both of them arrives
+			require.NoError(t, pb.Store(t.Context(), lo.Map(partitions, func(partitionID string, _ int) *jobsdb.JobT {
+				return &jobsdb.JobT{
+					UUID:         uuid.New(),
+					CustomVal:    "test",
+					EventCount:   1,
+					Parameters:   []byte("{}"),
+					WorkspaceId:  "workspace-1",
+					UserID:       "user-1",
+					EventPayload: []byte("{}"),
+					PartitionID:  partitionID,
+				}
+			})))
+
+			// switchover phase: moves what is left in the buffer and unmarks the partitions as buffered
+			_, err = pb.switchoverBufferedPartitions(t.Context(), partitions, batchSize, payloadSize)
+			require.NoError(t, err)
+
+			left, err := bufferDB.GetUnprocessed(t.Context(), jobsdb.GetQueryParams{JobsLimit: 10})
+			require.NoError(t, err)
+			require.Empty(t, lo.Map(left.Jobs, func(job *jobsdb.JobT, _ int) string { return job.PartitionID }), "no partition should have jobs left in the buffer")
+			var primaryCount int
+			require.NoError(t, sqlDB.QueryRow("SELECT COUNT(*) FROM rt_jobs_1").Scan(&primaryCount))
+			require.Equal(t, len(partitions), primaryCount, "all jobs should be in the primary jobsdb")
 		})
 	})
 

@@ -2,6 +2,7 @@ package partitionbuffer
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -234,4 +235,64 @@ func TestPartitionBufferWatchdog(t *testing.T) {
 		require.EqualValues(t, bufferedCount, len(bufferJobs.Jobs), "number of jobs left in buffer should remain the same after watchdog interruption")
 		pb.Stop()
 	})
+	t.Run("watchdog waits for the next interval when it finds a job that it cannot move", func(t *testing.T) {
+		pool, err := dockertest.NewPool("")
+		require.NoError(t, err)
+		pg, err := postgres.Setup(pool, t)
+		require.NoError(t, err)
+		runNodeMigration(t, pg.DB)
+
+		primary := jobsdb.NewForReadWrite("primary",
+			jobsdb.WithDBHandle(pg.DB),
+			jobsdb.WithNumPartitions(numPartitions),
+			jobsdb.WithSkipMaintenanceErr(true),
+		)
+		buffer := jobsdb.NewForReadWrite("buf",
+			jobsdb.WithDBHandle(pg.DB),
+			jobsdb.WithSkipMaintenanceErr(true),
+		)
+		require.NoError(t, buffer.Start())
+		require.NoError(t, buffer.Store(t.Context(), []*jobsdb.JobT{
+			{UUID: uuid.New(), UserID: "user-1", CustomVal: "cv1", EventCount: 1, EventPayload: []byte(`{}`), Parameters: []byte(`{}`), WorkspaceId: "workspace-1", PartitionID: "partition1"},
+		}))
+		buffer.Stop()
+
+		interval := &countingInterval{interval: time.Millisecond}
+		pb, err := NewJobsDBPartitionBuffer(t.Context(),
+			WithReadWriteJobsDBs(primary, &emptyPartitionReadsJobsDB{JobsDB: buffer}),
+			WithNumPartitions(numPartitions),
+			WithWatchdogInterval(interval),
+		)
+		require.NoError(t, err)
+		require.NoError(t, pb.Start())
+		t.Cleanup(pb.Stop)
+
+		// the watchdog loads the interval every time it starts waiting
+		require.Eventually(t, func() bool {
+			return interval.loads.Load() >= 3
+		}, 10*time.Second, 10*time.Millisecond, "watchdog should go back to waiting after moving no jobs")
+	})
+}
+
+// emptyPartitionReadsJobsDB returns no jobs for reads with partition filters.
+type emptyPartitionReadsJobsDB struct {
+	jobsdb.JobsDB
+}
+
+func (e *emptyPartitionReadsJobsDB) GetUnprocessed(ctx context.Context, params jobsdb.GetQueryParams) (jobsdb.JobsResult, error) {
+	if len(params.PartitionFilters) > 0 {
+		return jobsdb.JobsResult{}, nil
+	}
+	return e.JobsDB.GetUnprocessed(ctx, params)
+}
+
+// countingInterval is a config value loader that counts how many times its value was loaded.
+type countingInterval struct {
+	interval time.Duration
+	loads    atomic.Int64
+}
+
+func (c *countingInterval) Load() time.Duration {
+	c.loads.Add(1)
+	return c.interval
 }

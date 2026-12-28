@@ -97,7 +97,8 @@ func (jd *Handle) inStoreSafeCtx(ctx context.Context, f func(lastDS dataSetT) er
 }
 
 func (jd *Handle) invalidateCacheForJobs(ds dataSetT, jobList []*JobT) {
-	cacheKeys := make(map[string]map[string]map[string]struct{})
+	type cacheKey struct{ partitionID, workspace, customVal, params string }
+	invalidated := make(map[cacheKey]struct{})
 	for _, job := range jobList {
 		partitionID := job.PartitionID
 		if partitionID == "" {
@@ -105,16 +106,8 @@ func (jd *Handle) invalidateCacheForJobs(ds dataSetT, jobList []*JobT) {
 			// No need to log a warning, because partitioning is optional, it is not enabled for all jobsdbs
 			partitionID = "none"
 		}
-		partitions := []string{partitionID}
 		workspace := job.WorkspaceId
 		customVal := job.CustomVal
-
-		if _, ok := cacheKeys[workspace]; !ok {
-			cacheKeys[workspace] = make(map[string]map[string]struct{})
-		}
-		if _, ok := cacheKeys[workspace][customVal]; !ok {
-			cacheKeys[workspace][customVal] = make(map[string]struct{})
-		}
 
 		var params []string
 		var parameterFilters []ParameterFilterT
@@ -138,10 +131,10 @@ func (jd *Handle) invalidateCacheForJobs(ds dataSetT, jobList []*JobT) {
 			parameterFilters = append(parameterFilters, ParameterFilterT{Name: consumerParamName, Value: "*"})
 		}
 
-		paramsKey := strings.Join(params, "#")
-		if _, ok := cacheKeys[workspace][customVal][paramsKey]; !ok {
-			cacheKeys[workspace][customVal][paramsKey] = struct{}{}
-			jd.noResultsCache.Invalidate(ds.Index, partitions, workspace, []string{customVal}, []string{Unprocessed.State}, parameterFilters)
+		key := cacheKey{partitionID: partitionID, workspace: workspace, customVal: customVal, params: strings.Join(params, "#")}
+		if _, ok := invalidated[key]; !ok {
+			invalidated[key] = struct{}{}
+			jd.noResultsCache.Invalidate(ds.Index, []string{partitionID}, workspace, []string{customVal}, []string{Unprocessed.State}, parameterFilters)
 		}
 	}
 }

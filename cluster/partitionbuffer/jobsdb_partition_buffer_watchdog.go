@@ -27,10 +27,10 @@ func (b *jobsDBPartitionBuffer) startBufferWatchdog() {
 			return slices.Collect(b.bufferedPartitions.Keys()), nil
 		}
 
-		// run performs a single iteration of the watchdog logic, returning true if a partition was flushed:
+		// run performs a single iteration of the watchdog logic:
 		// it gets the first unprocessed job from the buffer JobsDB, checks if its partition is buffered,
 		// and if not, flushes the partition.
-		// It returns true if a partition was flushed, false otherwise.
+		// It returns true only if jobs were moved, so that the caller doesn't keep retrying in a tight loop a partition whose jobs cannot be moved.
 		run := func(ctx context.Context) (bool, error) {
 			isPartitionBuffered := func(partitionID string) (bool, error) {
 				bufferedPartitions, err := getBufferedPartitionsSnapshot()
@@ -100,6 +100,13 @@ func (b *jobsDBPartitionBuffer) startBufferWatchdog() {
 					jobCount += movedCount
 				}
 			}
+			if jobCount == 0 {
+				b.logger.Warnn("Found a buffered job for unbuffered partition but moved none, retrying at the next interval",
+					logger.NewStringField("partitionId", partitionID),
+					logger.NewStringField("prefix", b.bufferReadJobsDB.Identifier()),
+				)
+				return false, nil
+			}
 			b.logger.Infon("Moving buffered jobs for unbuffered partition completed",
 				logger.NewStringField("partitionId", partitionID),
 				logger.NewStringField("prefix", b.bufferReadJobsDB.Identifier()),
@@ -113,10 +120,10 @@ func (b *jobsDBPartitionBuffer) startBufferWatchdog() {
 			case <-ctx.Done():
 				return
 			case <-time.After(b.watchdogInterval.Load()):
-				// keep flushing partitions as long as run keeps finding unbuffered partitions with buffered jobs
-				for flushedPartition := true; flushedPartition; {
+				// keep flushing partitions as long as run keeps moving jobs of unbuffered partitions
+				for movedJobs := true; movedJobs; {
 					var err error
-					flushedPartition, err = run(ctx)
+					movedJobs, err = run(ctx)
 					if err != nil && ctx.Err() == nil {
 						b.logger.Errorn("Buffer watchdog encountered an error",
 							logger.NewStringField("prefix", b.bufferReadJobsDB.Identifier()),
