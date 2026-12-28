@@ -216,3 +216,40 @@ func TestReadPartitionFilter(t *testing.T) {
 		require.Equal(t, 0, len(result.Jobs), "should not return the aborted job, because no jobs cache should not have been invalidated")
 	})
 }
+
+func TestReadPartitionFilterAfterStoringMultiplePartitions(t *testing.T) {
+	const partitionA, partitionB = "partition-a", "partition-b"
+
+	postgres := startPostgres(t)
+	db := NewForReadWrite("read_partitions", WithNumPartitions(64), WithDBHandle(postgres.DB))
+	require.NoError(t, db.Start(), "should start the jobs db handle")
+	defer db.TearDown()
+
+	getPartition := func(partitionID string) []*JobT {
+		result, err := db.GetUnprocessed(t.Context(), GetQueryParams{JobsLimit: 10, PartitionFilters: []string{partitionID}})
+		require.NoError(t, err, "should get unprocessed jobs")
+		return result.Jobs
+	}
+
+	// reading the empty partitions caches a "no results" entry for each one of them
+	require.Empty(t, getPartition(partitionA))
+	require.Empty(t, getPartition(partitionB))
+
+	// the two jobs differ only in their partition
+	newJob := func(partitionID string) *JobT {
+		return &JobT{
+			UUID:         uuid.New(),
+			PartitionID:  partitionID,
+			WorkspaceId:  "workspace-1",
+			UserID:       "user-1",
+			CustomVal:    "custom-val-1",
+			Parameters:   []byte(`{"source_id":"source-1","destination_id":"destination-1"}`),
+			EventPayload: []byte(`{}`),
+			EventCount:   1,
+		}
+	}
+	require.NoError(t, db.Store(t.Context(), []*JobT{newJob(partitionA), newJob(partitionB)}))
+
+	require.Len(t, getPartition(partitionA), 1, "should return the job of the first partition in the batch")
+	require.Len(t, getPartition(partitionB), 1, "should return the job of the second partition in the batch")
+}
