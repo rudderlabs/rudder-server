@@ -980,6 +980,8 @@ func TestHTTPApi(t *testing.T) {
 			t.Run("requests with an Origin header are rejected", func(t *testing.T) {
 				triggerStore.Delete("POSTGRES:test_source_id:test_destination_id")
 				for _, tc := range []struct{ method, path string }{
+					{http.MethodGet, "/health"},
+					{http.MethodPost, "/v1/process"},
 					{http.MethodGet, "/internal/v1/warehouse/fetch-tables"},
 					{http.MethodPost, "/internal/v1/warehouse/pending-events"},
 					{http.MethodPost, "/internal/v1/warehouse/trigger-upload"},

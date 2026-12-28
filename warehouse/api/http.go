@@ -22,7 +22,6 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
-	"github.com/rudderlabs/rudder-server/middleware"
 	"github.com/rudderlabs/rudder-server/services/notifier"
 	"github.com/rudderlabs/rudder-server/utils/crash"
 	"github.com/rudderlabs/rudder-server/warehouse/bcm"
@@ -131,6 +130,7 @@ func (a *Api) Start(ctx context.Context) error {
 	srvMux := chi.NewRouter()
 	srvMux.Use(
 		chiware.StatMiddleware(ctx, a.statsFactory, "warehouse"),
+		rejectOrigin,
 	)
 
 	if mode.IsStandAlone(a.mode) {
@@ -156,6 +156,18 @@ func (a *Api) Start(ctx context.Context) error {
 		ReadHeaderTimeout: a.config.readerHeaderTimeout,
 	}
 	return kithttputil.ListenAndServe(ctx, srv)
+}
+
+// rejectOrigin refuses requests that carry an Origin header, even an empty one. Only servers call this API and they
+// don't send it, while browsers add it to every cross-origin POST, so a web page can't use a browser to drive the API.
+func rejectOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header.Values("Origin")) > 0 {
+			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (a *Api) addMasterEndpoints(ctx context.Context, r chi.Router) {
@@ -188,13 +200,12 @@ func (a *Api) addMasterEndpoints(ctx context.Context, r chi.Router) {
 		Multitenant:           a.tenantManager,
 		SchemaSnapshotHandler: schemaSnapshotHandler,
 		Connections:           a.bcManager,
-		AuthTokens:            middleware.ParseTokens(a.conf.GetStringVar("", "RS_INTERNAL_API_TOKENS")),
+		AuthTokens:            api.ParseTokens(a.conf.GetStringVar("", "RS_INTERNAL_API_TOKENS")),
 		EnforceAuth:           a.conf.GetReloadableBoolVar(false, "Warehouse.apiTokenEnforce"),
 	}).Handler())
 
 	if a.config.internalEndpointsEnabled {
 		r.Route("/internal", func(r chi.Router) {
-			r.Use(middleware.RejectOrigin)
 			r.Route("/v1", func(r chi.Router) {
 				r.Route("/warehouse", func(r chi.Router) {
 					r.Get("/fetch-tables", a.logMiddleware(a.fetchTablesHandler))
