@@ -21,6 +21,7 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/logger/mock_logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 	kithelper "github.com/rudderlabs/rudder-go-kit/testhelper"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/postgres"
@@ -987,7 +988,6 @@ func TestHTTPApi(t *testing.T) {
 					{http.MethodPost, "/internal/v1/warehouse/trigger-upload"},
 					{http.MethodPost, "/internal/v1/warehouse/jobs"},
 					{http.MethodGet, "/internal/v1/warehouse/jobs/status"},
-					{http.MethodOptions, "/internal/v1/warehouse/jobs"},
 				} {
 					for _, origin := range []string{"http://evil.test", "null", ""} {
 						req, err := http.NewRequest(tc.method, serverURL+tc.path, strings.NewReader(`{"source_id":"test_source_id","destination_id":"test_destination_id"}`))
@@ -1003,6 +1003,20 @@ func TestHTTPApi(t *testing.T) {
 				}
 				_, isTriggered := triggerStore.Load("POSTGRES:test_source_id:test_destination_id")
 				require.False(t, isTriggered)
+			})
+
+			t.Run("preflight requests are rejected", func(t *testing.T) {
+				req, err := http.NewRequest(http.MethodOptions, serverURL+"/internal/v1/warehouse/jobs", nil)
+				require.NoError(t, err)
+				req.Header.Set("Origin", "http://evil.test")
+				req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+				req.Header.Set("Access-Control-Request-Headers", "content-type")
+
+				resp, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				_ = resp.Body.Close()
+				require.Equal(t, http.StatusForbidden, resp.StatusCode)
+				require.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
 			})
 
 			stopServer()
@@ -1105,4 +1119,22 @@ func TestHTTPApi(t *testing.T) {
 	stopTest()
 
 	<-setupCh
+}
+
+func TestRejectOriginLog(t *testing.T) {
+	log := mock_logger.NewMockLogger(gomock.NewController(t))
+	log.EXPECT().Warnn("rejecting request with an Origin header",
+		logger.NewStringField("method", http.MethodPost),
+		logger.NewStringField("path", "/v1/process"),
+	).Times(1)
+	handler := rejectOrigin(log)(http.NotFoundHandler())
+
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/process", nil)) // not refused, not logged
+	for range 2 {
+		req := httptest.NewRequest(http.MethodPost, "/v1/process?q=1", nil)
+		req.Header.Set("Origin", "http://evil.test")
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		require.Equal(t, http.StatusForbidden, resp.Code)
+	}
 }
