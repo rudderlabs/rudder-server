@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/time/rate"
 
 	"github.com/rudderlabs/rudder-go-kit/chiware"
 	"github.com/rudderlabs/rudder-go-kit/config"
@@ -130,6 +131,7 @@ func (a *Api) Start(ctx context.Context) error {
 	srvMux := chi.NewRouter()
 	srvMux.Use(
 		chiware.StatMiddleware(ctx, a.statsFactory, "warehouse"),
+		rejectOrigin(a.logger),
 	)
 
 	if mode.IsStandAlone(a.mode) {
@@ -155,6 +157,30 @@ func (a *Api) Start(ctx context.Context) error {
 		ReadHeaderTimeout: a.config.readerHeaderTimeout,
 	}
 	return kithttputil.ListenAndServe(ctx, srv)
+}
+
+// rejectOrigin refuses requests that carry an Origin header, even an empty one. Only servers call this API and they
+// don't send it, while browsers add it to every cross-origin POST, so a web page can't use a browser to change anything
+// here. A cross-origin GET from an img or script tag, a navigation or a no-cors fetch carries no Origin and gets through,
+// so GET routes must stay read-only.
+// Refusals are logged at most once a minute, so a page can't flood the logs.
+func rejectOrigin(log logger.Logger) func(http.Handler) http.Handler {
+	refusedLog := &rate.Sometimes{Interval: time.Minute}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if len(r.Header.Values("Origin")) > 0 {
+				refusedLog.Do(func() {
+					log.Warnn("rejecting request with an Origin header",
+						logger.NewStringField("method", r.Method),
+						logger.NewStringField("path", r.URL.Path),
+					)
+				})
+				http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 func (a *Api) addMasterEndpoints(ctx context.Context, r chi.Router) {
