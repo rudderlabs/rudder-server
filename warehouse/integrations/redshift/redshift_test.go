@@ -251,6 +251,7 @@ func TestIntegration(t *testing.T) {
 					return map[string]string{
 						"AWS_ACCESS_KEY_ID":       credentials.AccessKeyID,
 						"AWS_SECRET_ACCESS_KEY":   credentials.AccessKey,
+						"AWS_SESSION_TOKEN":       "",
 						"RUDDER_WAREHOUSE_BUCKET": credentials.BucketName,
 					}
 				},
