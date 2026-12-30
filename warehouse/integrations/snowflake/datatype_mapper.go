@@ -2,6 +2,7 @@ package snowflake
 
 var dataTypesMapToRudder = map[string]string{
 	"NUMBER":           "int",
+	"FIXED":            "int", // SHOW COLUMNS' name for every number
 	"DECIMAL":          "int",
 	"NUMERIC":          "int",
 	"INT":              "int",
@@ -30,6 +31,8 @@ var dataTypesMapToRudder = map[string]string{
 	"TIMESTAMP_LTZ":    "datetime",
 	"TIMESTAMP_TZ":     "datetime",
 	"VARIANT":          "json",
+	"OBJECT":           "json", // RudderStack creates VARIANT; customers may create these
+	"ARRAY":            "json",
 }
 
 func CalculateDataType(columnType string, numericScale int64) (string, bool) {
