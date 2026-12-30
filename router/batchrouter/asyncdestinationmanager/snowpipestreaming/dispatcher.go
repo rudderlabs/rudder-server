@@ -19,7 +19,8 @@ import (
 
 type asyncManager = common.AsyncDestinationManager
 
-// Dispatcher routes Upload by the HP flag, Poll by import version: an import finishes where it started.
+// Transform and Upload follow the HP flag, and both managers read the same lines; Poll follows the import's version,
+// so an import finishes where it started.
 type Dispatcher struct {
 	v1     asyncManager
 	v2     asyncManager
@@ -43,7 +44,7 @@ func NewManager(conf *config.Config, log logger.Logger, statsFactory stats.Stats
 
 // Both paths read the classic line, so a batch staged before the flag flips is sent either way.
 func (d *Dispatcher) Transform(job *jobsdb.JobT) (string, error) {
-	return d.v1.Transform(job)
+	return d.pick(d.useHP.Load()).Transform(job)
 }
 
 func (d *Dispatcher) Upload(ctx context.Context, asyncDest *common.AsyncUploadInput) common.AsyncUploadOutput {

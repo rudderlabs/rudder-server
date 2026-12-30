@@ -1,17 +1,20 @@
 package snowpipestreaming
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/rudderlabs/rudder-go-kit/config"
+	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats"
 
@@ -168,8 +171,14 @@ func (m *ManagerV2) newRESTClient(creds hpCredentials) (hpAPI, error) {
 	)
 }
 
+// Transform copies the payload as stored into the classic line format: decoding and encoding it again costs most
+// of a batch's build time and memory. Payloads that aren't a one-line JSON object take the classic path.
 func (m *ManagerV2) Transform(job *jobsdb.JobT) (string, error) {
-	return m.base.Transform(job)
+	payload := bytes.TrimSpace(job.EventPayload)
+	if len(payload) == 0 || payload[0] != '{' || bytes.ContainsAny(payload, "\r\n") || !jsonrs.Valid(payload) {
+		return m.base.Transform(job)
+	}
+	return `{"message":` + string(payload) + `,"metadata":{"job_id":` + strconv.FormatInt(job.JobID, 10) + `}}`, nil
 }
 
 // Built on first use: a destination on the classic path never parses its key. The error is kept:
