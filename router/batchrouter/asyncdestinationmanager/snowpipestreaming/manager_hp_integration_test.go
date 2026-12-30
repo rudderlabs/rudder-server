@@ -8,7 +8,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"strconv"
@@ -164,6 +166,24 @@ func runHPIntegration(t *testing.T, credsKey string, full bool) {
 	if !full {
 		return // for the encrypted key, proving that it authenticates and loads is enough
 	}
+
+	t.Run("pre-flight opens a channel on a valid destination, and says what is refused otherwise", func(t *testing.T) {
+		require.NoError(t, Preflight(ctx, conf, logger.NOP, live.destination, "tracks"))
+
+		missing := Preflight(ctx, conf, logger.NOP, live.destination, "no_such_table")
+		pfErr, ok := errors.AsType[*PreflightError](missing)
+		require.True(t, ok, "%v", missing)
+		require.Equal(t, PreflightTable, pfErr.Check, "%v", missing)
+
+		wrongRole := *live.destination
+		wrongRole.Config = maps.Clone(live.destination.Config)
+		wrongRole.Config["role"] = "RUDDER_PREFLIGHT_NO_SUCH_ROLE"
+		refused := Preflight(ctx, conf, logger.NOP, &wrongRole, "tracks")
+		pfErr, ok = errors.AsType[*PreflightError](refused)
+		require.True(t, ok, "%v", refused)
+		require.Contains(t, []PreflightCheck{PreflightAuth, PreflightGrants}, pfErr.Check, "%v", refused)
+		t.Logf("wrong role: %v", refused) // identifiers only
+	})
 
 	statsStore, err := memstats.New()
 	require.NoError(t, err)

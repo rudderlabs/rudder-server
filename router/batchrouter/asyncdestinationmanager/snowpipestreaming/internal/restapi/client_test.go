@@ -358,6 +358,7 @@ func TestClientAuthentication(t *testing.T) {
 		_, err := c.BulkChannelStatus(ctx, testChannel.PipeRef, []string{testChannel.Channel})
 		return err
 	}
+	authenticate := func(_ *testing.T, c *Client) error { return c.Authenticate(ctx) }
 	token := func(_ *testing.T, c *Client) error {
 		_, err := c.tokens.Token(ctx, "ingest.example")
 		return err
@@ -398,6 +399,10 @@ func TestClientAuthentication(t *testing.T) {
 		{name: "a connection error that outlasts the retries makes the next call look the host up again", failIngest: 4, call: openFailsThenStatus(testChannel), hostnameCalls: 2, exchanges: 1},
 		{name: "a 404 without Snowflake's error body that outlasts the retries does too", failNext: []int{404, 404, 404, 404}, call: openFailsThenStatus(testChannel), hostnameCalls: 2, exchanges: 1},
 		{name: "a 404 naming a missing table keeps the host", call: openFailsThenStatus(missingTable), hostnameCalls: 1, exchanges: 1},
+		{name: "Authenticate discovers the host and exchanges a token, both kept for the calls that follow", hostnameCalls: 1, exchanges: 1, call: func(t *testing.T, c *Client) error {
+			return errors.Join(authenticate(t, c), status(t, c))
+		}},
+		{name: "a refused discovery is an API error with its status", hostnameStatus: []int{http.StatusUnauthorized}, call: authenticate, wantStatus: http.StatusUnauthorized, hostnameCalls: 1},
 		{name: "a 503 on discovery is retried, as the token exchange is", hostnameStatus: []int{http.StatusServiceUnavailable}, call: status, hostnameCalls: 2, exchanges: 1},
 		{name: "a 401 on discovery isn't", hostnameStatus: []int{http.StatusUnauthorized}, call: status, wantStatus: http.StatusUnauthorized, hostnameCalls: 1},
 		{name: "a 503 on the token exchange is retried", tokenStatus: []int{http.StatusServiceUnavailable}, call: token, exchanges: 2},

@@ -167,6 +167,18 @@ func (c *Client) OpenChannel(ctx context.Context, ref ChannelRef) (*OpenChannelR
 	return &res, nil
 }
 
+// Without the ingest API: a failure is about the account, key, user or role, never a table.
+func (c *Client) Authenticate(ctx context.Context) error {
+	host, err := c.host(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := c.tokens.Token(ctx, host); err != nil {
+		return fmt.Errorf("getting token: %w", err)
+	}
+	return nil
+}
+
 // Retries reuse the continuation token, by which Snowflake validates the request sequence: https://docs.snowflake.com/en/user-guide/snowpipe-streaming/snowpipe-streaming-channels#roles-of-offsettoken-and-continuationtoken
 func (c *Client) AppendRows(ctx context.Context, ref ChannelRef, req AppendRowsRequest) (*AppendRowsResponse, error) {
 	path := "/v2/streaming/data" + channelPath(ref) + "/rows"
