@@ -148,6 +148,10 @@ type (
 		eventsSchema           whutils.ModelTableSchema
 		discardChannelResponse *model.ChannelResponse
 		latestJobID            int64
+		// HP only: events stays nil, and rows builds the rows once the table is prepared. uuid_ts is set to uuidTS.
+		hpEvents []*hpEvent
+		rows     *hpRows
+		uuidTS   string
 	}
 
 	api interface {
