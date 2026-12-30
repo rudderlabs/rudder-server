@@ -1,0 +1,35 @@
+name: Agora reachability probe
+
+# Temporary: checks whether the arc-arm64 runner can reach Agora, which sits on
+# the private network. Remove once the ai-preview publish target is decided.
+on:
+  push:
+    branches: [ mihir/ai-preview ]
+    paths: [ .github/workflows/agora-reachability-probe.yaml ]
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: arc-arm64
+    timeout-minutes: 5
+    steps:
+      - name: Resolve and call Agora without credentials
+        run: |
+          set -uo pipefail
+          echo "--- DNS"
+          getent hosts agora.rudderstack.com || echo "DNS lookup returned nothing"
+          echo "--- MCP endpoint (401 means reachable, no token is sent)"
+          code="$(curl -sS -m 20 -o /tmp/agora-body -w '%{http_code}' \
+            https://agora.rudderstack.com/mcp \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}')" \
+            || { echo "curl exited $? (not reachable)"; exit 1; }
+          echo "HTTP ${code}"
+          head -c 300 /tmp/agora-body || true
+          echo
+          case "$code" in
+            200|401|403) echo "Agora is reachable from this runner." ;;
+            *) echo "Unexpected status; treat as not reachable."; exit 1 ;;
+          esac
