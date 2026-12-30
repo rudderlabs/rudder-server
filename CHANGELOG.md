@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.98.0](https://github.com/rudderlabs/rudder-server/compare/v1.97.2...v1.98.0) (2026-12-30)
+
+
+### Features
+
+* **gateway:** block an event on chosen sources ([#7757](https://github.com/rudderlabs/rudder-server/issues/7757)) ([0dced1e](https://github.com/rudderlabs/rudder-server/commit/0dced1e04c14ce2727d2b34b6961daf191e69ced))
+* read compressed partition migrations from etcd ([#7806](https://github.com/rudderlabs/rudder-server/issues/7806)) ([2482d48](https://github.com/rudderlabs/rudder-server/commit/2482d483736bb314a6dba8ba59ea806945b4d3d0))
+
+
+### Bug Fixes
+
+* **jobsdb:** jobs left behind in partition buffers after a migration ([#7823](https://github.com/rudderlabs/rudder-server/issues/7823)) ([12a17be](https://github.com/rudderlabs/rudder-server/commit/12a17bea691d28d4d80ea31d5f2595b822b8db43))
+* rsources replication stops when a node returns with a new disk ([#7812](https://github.com/rudderlabs/rudder-server/issues/7812)) ([6d48b60](https://github.com/rudderlabs/rudder-server/commit/6d48b60510d2412c056c76c89d22fab32858f06c))
+* validate eloqua custom object id ([#7813](https://github.com/rudderlabs/rudder-server/issues/7813)) ([0747f05](https://github.com/rudderlabs/rudder-server/commit/0747f0539c76b6a02a3b90af593c14ddce5010f0))
+* **warehouse:** reject browser requests to the warehouse API ([#7814](https://github.com/rudderlabs/rudder-server/issues/7814)) ([732f5ab](https://github.com/rudderlabs/rudder-server/commit/732f5ab43150b32897e2afb62dda915871910f82))
+
+
+### Miscellaneous
+
+* remove unused dispatch-deploy-event-dev workflow ([#7809](https://github.com/rudderlabs/rudder-server/issues/7809)) ([142c0f6](https://github.com/rudderlabs/rudder-server/commit/142c0f67ebd90c229478f149648482cefcb61377))
+* **tooling:** pull snowpipe clients test image from develop repository ([#7807](https://github.com/rudderlabs/rudder-server/issues/7807)) ([2b9ea08](https://github.com/rudderlabs/rudder-server/commit/2b9ea08c203959946de0e7c3d71b102aed97719e))
+
 ## [1.97.2](https://github.com/rudderlabs/rudder-server/compare/v1.97.1...v1.97.2) (2026-12-23)
 
 
