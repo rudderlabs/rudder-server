@@ -243,8 +243,8 @@ func TestTrackedUsersReporting(t *testing.T) {
 	}, 1*time.Minute, 5*time.Second, "data not reported to reporting service")
 
 	cardinalityMap := tc.reportingServer.getCardinalityFromReportingServer()
-	require.Equal(t, 4, cardinalityMap[workspaceID][sourceID].userIDCount)
-	require.Equal(t, 0, cardinalityMap[workspaceID][sourceID].anonIDCount)
+	require.Equal(t, 2, cardinalityMap[workspaceID][sourceID].userIDCount)
+	require.Equal(t, 2, cardinalityMap[workspaceID][sourceID].anonIDCount)
 	require.Equal(t, 3, cardinalityMap[workspaceID][sourceID].identifiedUsersCount)
 	cancel()
 	require.NoError(t, wg.Wait())
@@ -295,9 +295,10 @@ func TestTrackedUsersReportingExcludesDroppedEvents(t *testing.T) {
 	}, 1*time.Minute, 5*time.Second, "data not reported to reporting service")
 
 	cardinalityMap := tc.reportingServer.getCardinalityFromReportingServer()
-	// flagged-user-1, flagged-anon-1, user-1, anon-1, anon-2
-	require.Equal(t, 5, cardinalityMap[workspaceID][sourceID].userIDCount)
-	require.Equal(t, 0, cardinalityMap[workspaceID][sourceID].anonIDCount)
+	// flagged-user-1, user-1
+	require.Equal(t, 2, cardinalityMap[workspaceID][sourceID].userIDCount)
+	// flagged-anon-1, anon-1, anon-2
+	require.Equal(t, 3, cardinalityMap[workspaceID][sourceID].anonIDCount)
 	// flagged-anon-1, anon-1
 	require.Equal(t, 2, cardinalityMap[workspaceID][sourceID].identifiedUsersCount)
 	cancel()

@@ -142,7 +142,7 @@ func (u *UniqueUsersReporter) GenerateReportsFromJobs(jobs []*jobsdb.JobT, sourc
 		}
 
 		if anonymousID != "" && userID != anonymousID {
-			workspaceSourceUserIdTypeMap[job.WorkspaceId][sourceID] = u.recordIdentifier(workspaceSourceUserIdTypeMap[job.WorkspaceId][sourceID], anonymousID, idTypeUserID)
+			workspaceSourceUserIdTypeMap[job.WorkspaceId][sourceID] = u.recordIdentifier(workspaceSourceUserIdTypeMap[job.WorkspaceId][sourceID], anonymousID, idTypeAnonymousID)
 		}
 
 		if userID != "" && anonymousID != "" && userID != anonymousID {
@@ -158,8 +158,8 @@ func (u *UniqueUsersReporter) GenerateReportsFromJobs(jobs []*jobsdb.JobT, sourc
 		// {type:track, userID: user2}
 		// {type:identify, userID: user1, anonymousID: anon1}
 		// {type:alias, previousId: user2, userID: user1}
-		// userHLL: {user1, user2, anon1}, identifiedAnonHLL: {anon1, user2}
-		// cardinality: len(userHLL)-len(identifiedAnonHLL): 3-2 = 1
+		// userHLL: {user1, user2}, anonHLL: {anon1}, identifiedAnonHLL: {anon1, user2}
+		// cardinality: len(userHLL ∪ anonHLL)-len(identifiedAnonHLL): 3-2 = 1
 		if eventType == eventTypeAlias {
 			previousID := gjson.GetBytes(job.EventPayload, "batch.0.previousId").String()
 			if previousID != "" && previousID != userID && previousID != anonymousID {
