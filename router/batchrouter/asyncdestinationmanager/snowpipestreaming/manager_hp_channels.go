@@ -18,9 +18,10 @@ import (
 // At most one append in flight per channel; one channel per table lane.
 type hpChannel struct {
 	ref               restapi.ChannelRef
-	usedInBatch       int64  // the last upload ([hpState.batches]) that used it: idle lanes are forgotten
-	continuationToken string // replaced after every call: a stale one is rejected and the channel reopened
-	appendedOffset    string // empty after an open, which discards uncommitted rows
+	usedInBatch       int64     // the last upload ([hpState.batches]) that used it: idle lanes are forgotten
+	continuationToken string    // replaced after every call: a stale one is rejected and the channel reopened
+	appendedOffset    string    // empty after an open, which discards uncommitted rows
+	appendedAt        time.Time // when appendedOffset was accepted, to time its commit
 	committedOffset   string
 	rowsErrorBaseline int64
 	// Counted since the last upload: errors can show up after the import commits.

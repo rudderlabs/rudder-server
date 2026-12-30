@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 
@@ -26,7 +28,8 @@ type hpRows struct {
 	schema whutils.ModelTableSchema
 	uuidTS string // what uuid_ts is set to
 	// filled while preparing, then only read, by lanes in parallel
-	overrides map[*hpColumns][]columnOverride
+	overrides  map[*hpColumns][]columnOverride
+	duplicates int // events whose id an earlier event of the table has
 }
 
 // columnOverride is a column set to uuid_ts, converted to the table's type, or both.
@@ -52,6 +55,14 @@ type discardRowHP struct {
 	RowID       any    `json:"ROW_ID"`
 	TableName   string `json:"TABLE_NAME"`
 	UUIDTS      string `json:"UUID_TS"`
+}
+
+// idSet is [checkForDuplicateIDsInBatch] with typed keys. A JSON id is compared by its text, or not at all when native
+// JSON.
+type idSet struct {
+	strs   map[string]struct{}
+	raws   map[string]struct{}
+	others map[any]struct{}
 }
 
 // HP doesn't re-parse JSON strings, so json columns get native JSON; others get JSON text as on classic.
@@ -136,12 +147,19 @@ func (r *hpRows) prepare(data map[string]any, columns *hpColumns) {
 }
 
 // Discards come in column order. Undecodable events have none: they are aborted when their table is sent.
-func (r *hpRows) prepareEvent(log logger.Logger, e *hpEvent, tableName, formattedTS string) []discardInfo {
+func (r *hpRows) prepareEvent(log logger.Logger, e *hpEvent, ids *idSet, tableName, formattedTS string) []discardInfo {
 	overrides := r.overridesOf(e.columns)
 	if e.columns != nil {
 		r.overrides[e.columns] = overrides
 	}
 	if !slices.ContainsFunc(overrides, func(o columnOverride) bool { return o.convert }) {
+		// Nothing to discard: decode only the id.
+		if id := gjson.GetBytes(e.data, idColumn); id.Exists() {
+			var v any
+			if jsonrs.Unmarshal([]byte(id.Raw), &v) == nil {
+				r.countID(ids, v, e.columns)
+			}
+		}
 		return nil
 	}
 	data, failed, err := r.decode(log, e, overrides, nil)
@@ -165,7 +183,17 @@ func (r *hpRows) prepareEvent(log logger.Logger, e *hpEvent, tableName, formatte
 			receivedAt:  receivedAt,
 		})
 	}
+	if id, ok := data[idColumn]; ok {
+		r.countID(ids, id, e.columns)
+	}
 	return discards
+}
+
+// countID compares the id as the row holds it.
+func (r *hpRows) countID(ids *idSet, id any, columns *hpColumns) {
+	if ids.seen(prepareValueHP(id, r.schema[idColumn] == jsonDataType, columns.typeOf(idColumn) == jsonDataType)) {
+		r.duplicates++
+	}
 }
 
 // reuse, if not nil, is cleared and decoded into: one per lane saves a map per event.
@@ -180,6 +208,30 @@ func (r *hpRows) build(dst []byte, e *hpEvent, reuse map[string]any) ([]byte, er
 		return dst, fmt.Errorf("encoding: %w", err)
 	}
 	return append(dst, row...), nil
+}
+
+func newIDSet(n int) *idSet {
+	return &idSet{strs: make(map[string]struct{}, n), raws: make(map[string]struct{}), others: make(map[any]struct{})}
+}
+
+func (s *idSet) seen(id any) bool {
+	switch v := id.(type) {
+	case string:
+		return seenBefore(s.strs, v)
+	case json.RawMessage:
+		return seenBefore(s.raws, string(v))
+	case nil, float64, bool, json.Number:
+		return seenBefore(s.others, id)
+	}
+	return false
+}
+
+func seenBefore[K comparable](set map[K]struct{}, key K) bool {
+	if _, ok := set[key]; ok {
+		return true
+	}
+	set[key] = struct{}{}
+	return false
 }
 
 // A value out of range shows only once data is decoded, maybe after appends started: it aborts only its event.

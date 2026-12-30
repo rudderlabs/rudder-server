@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
@@ -121,6 +122,8 @@ func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInp
 	m.pruneLanes()
 	maxLanes := max(1, m.config.channelsPerTable.Load())
 	m.logger.Infon("Uploading data to snowpipe streaming destination")
+	start := time.Now()
+	defer func() { m.stats.uploadStep("total").Since(start) }()
 
 	ctx = context.WithoutCancel(ctx) // an append cut off by shutdown may still land: a retry would duplicate it
 
@@ -132,10 +135,12 @@ func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInp
 		m.logger.Warnn("Failed to create snowflake client", obskit.Error(err))
 		return m.abortJobs(asyncDest, err.Error())
 	}
+	steps := newStepTimer(m.stats.uploadStep)
 	events, uuidTS, err := m.readBatch(asyncDest.FileName)
 	if err != nil {
 		return m.abortJobs(asyncDest, fmt.Errorf("reading events from file: %w", err).Error())
 	}
+	steps.done("read_events")
 
 	var (
 		result uploadResult
@@ -145,7 +150,10 @@ func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInp
 	defer m.releaseSession(ctx, session)
 
 	infos := tablesToSend(events, uuidTS)
+	m.stats.uploadTables.Observe(float64(len(infos)))
+	steps.done("group_tables")
 	m.readNamespace(ctx, session, destConf.Namespace)
+	steps.done("read_namespace")
 
 	for _, prep := range m.prepareTables(ctx, session, &destConf, infos, maxLanes) {
 		if prep.chErr != nil {
@@ -163,17 +171,20 @@ func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInp
 		}
 		ready = append(ready, prep)
 	}
+	steps.done("prepare_tables")
 	ready, err = m.sendAllDiscards(ctx, session, &destConf, ready, &result)
 	if err != nil {
 		m.logger.Warnn("Failed to send discards", obskit.Error(err))
 		return m.abortJobs(asyncDest, err.Error())
 	}
+	steps.done("send_discards")
 	for _, sent := range m.sendRows(ctx, ready) {
 		if sent.reopened != nil {
 			m.recordChannel(sent.table, sent.reopened.ref.Channel, sent.reopened, nil)
 		}
 		result.add(sent.tableResult)
 	}
+	steps.done("send_rows")
 
 	out, err := result.output(asyncDest.Destination.ID)
 	if err != nil {
@@ -232,13 +243,17 @@ func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession,
 
 func (m *ManagerV2) prepareTable(ctx context.Context, session warehouseSession, destConf *destConfig, prep *preparedTable) {
 	info := prep.info
+	steps := newStepTimer(m.stats.tableStep)
 	schema, err := m.ensureSchema(ctx, session, destConf.Namespace, info.tableName, info.eventsSchema)
+	steps.done("ensure_schema")
 	if err != nil {
 		prep.failed = failedTable(prep.log, info, fmt.Errorf("preparing table %s: %w", info.tableName, err))
 		return
 	}
 	prep.discards = m.prepareEvents(info, schema)
+	steps.done("prepare_events")
 	ch, err := m.laneChannel(ctx, session, destConf, info.tableName, m.channelName, info.eventsSchema, prep.existingLanes[0])
+	steps.done("channel")
 	if err != nil {
 		prep.chErr = err
 		prep.failed = failedTable(prep.log, info, err) // the error names the table's pipe
@@ -247,6 +262,7 @@ func (m *ManagerV2) prepareTable(ctx context.Context, session warehouseSession, 
 	prep.lanes = []*hpChannel{ch}
 	if lanes := m.laneCount(len(prep.existingLanes), info, ch.chunkRatio); lanes > 1 {
 		m.openLanes(ctx, session, destConf, prep, lanes)
+		steps.done("lanes")
 	}
 }
 
@@ -289,13 +305,14 @@ func failedTable(log logger.Logger, info *uploadInfo, err error) *tableResult {
 	return &tableResult{failedJobs: info.jobIDs, failedReason: err.Error()}
 }
 
-// Values that don't match the table's columns become discards.
+// Values that don't match the table's columns become discards; duplicate ids are counted.
 func (m *ManagerV2) prepareEvents(info *uploadInfo, schema whutils.ModelTableSchema) []discardInfo {
 	formattedTS := m.now().Format(misc.RFC3339Milli)
 	info.rows = newHPRows(typedColumns(schema), info.uuidTS)
+	ids := newIDSet(len(info.hpEvents))
 	var discards []discardInfo
 	for _, e := range info.hpEvents {
-		discards = append(discards, info.rows.prepareEvent(m.logger, e, info.tableName, formattedTS)...)
+		discards = append(discards, info.rows.prepareEvent(m.logger, e, ids, info.tableName, formattedTS)...)
 	}
 	return discards
 }

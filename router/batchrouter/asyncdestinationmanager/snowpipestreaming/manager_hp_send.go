@@ -4,15 +4,18 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/logger"
+	"github.com/rudderlabs/rudder-go-kit/stats"
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
 	"github.com/rudderlabs/rudder-server/router/batchrouter/asyncdestinationmanager/snowpipestreaming/internal/restapi"
+	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
 // rowChunker cuts rows into append requests.
@@ -48,11 +51,22 @@ func lanesOf(sends []*preparedTable) []*laneSend {
 }
 
 // sendRows sends each lane as its own stream of appends, up to uploadConcurrency at a time. Lanes share nothing.
+// Duplicates are counted first, before any event is released.
 func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sentRows {
 	lanes := lanesOf(sends)
 	concurrency := concurrencyLimit(m.config.uploadConcurrency)
-	results := make([]sentRows, len(lanes))
 	var g errgroup.Group
+	g.SetLimit(concurrency)
+	for _, send := range sends {
+		g.Go(func() error {
+			m.countDuplicates(send.log, send.info, lo.Filter(lanes, func(l *laneSend, _ int) bool { return l.table == send }))
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	results := make([]sentRows, len(lanes))
+	g = errgroup.Group{}
 	g.SetLimit(concurrency)
 	for i, lane := range lanes {
 		g.Go(func() error {
@@ -81,17 +95,21 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, info *uploadI
 		appendErr                error
 		oversized, unmarshalable []int64
 		marshalErr               error
+		appendTook, buildTook    time.Duration
 		row                      []byte
 		decoded                  = make(map[string]any)
 	)
+	start := time.Now()
 	onChunk := func(chunk restapi.Chunk) {
 		if appendErr != nil {
 			res.failedJobs = append(res.failedJobs, chunkRows(chunk, jobIDs)...)
 			return
 		}
+		appendStart := time.Now()
 		err := m.appendChunk(ctx, ch, chunk, jobIDs[chunk.FirstRow], jobIDs[chunk.LastRow])
 		sent = append(sent, restapi.Chunk{FirstRow: chunk.FirstRow, LastRow: chunk.LastRow})
 		if err == nil {
+			appendTook += time.Since(appendStart)
 			res.importingJobs = append(res.importingJobs, chunkRows(chunk, jobIDs)...)
 			return
 		}
@@ -99,6 +117,7 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, info *uploadI
 		appendErr = err
 		res.importingJobs, res.failedJobs, reopened = m.settleFailedAppend(ctx, ch, table, sent, len(sent)-1, jobIDs, log)
 		res.failedReason = err.Error()
+		appendTook += time.Since(appendStart)
 	}
 	stream, err := m.newStream(onChunk, func(row int) { oversized = append(oversized, jobIDs[row]) })
 	if err != nil {
@@ -108,8 +127,10 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, info *uploadI
 	}
 	for i, e := range events {
 		events[i] = nil
+		buildStart := time.Now()
 		var err error
 		row, err = info.rows.build(row[:0], e, decoded)
+		buildTook += time.Since(buildStart)
 		if err != nil {
 			unmarshalable, marshalErr = append(unmarshalable, e.jobID), err
 			continue
@@ -125,6 +146,10 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, info *uploadI
 	if reopened != nil {
 		reopened.chunkRatio = ch.chunkRatio
 	}
+	m.stats.tableStep("marshal").SendTiming(buildTook)
+	m.stats.tableStep("chunk").SendTiming(time.Since(start) - buildTook - appendTook)
+	m.stats.tableStep("append").SendTiming(appendTook)
+
 	if len(oversized) > 0 {
 		res.abort(oversized, "some events were aborted because they exceed the 4 MB request limit even when compressed")
 	}
@@ -152,8 +177,9 @@ func (m *ManagerV2) appendChunk(ctx context.Context, ch *hpChannel, chunk restap
 	if err != nil {
 		return err
 	}
+	m.stats.uncompressedBytes.Count(chunk.RawBytes) // HP bills per uncompressed GB
 	ch.continuationToken = res.NextContinuationToken
-	ch.appendedOffset = endOffset
+	ch.appendedOffset, ch.appendedAt = endOffset, time.Now()
 	return nil
 }
 
@@ -194,6 +220,29 @@ func (m *ManagerV2) settleFailedAppend(ctx context.Context, ch *hpChannel, table
 
 func chunkJobIDs(chunks []restapi.Chunk, jobIDs []int64) []int64 {
 	return lo.FlatMap(chunks, func(c restapi.Chunk, _ int) []int64 { return chunkRows(c, jobIDs) })
+}
+
+// Likely duplicates only: repeated job IDs, and job IDs at or below the committed offset, which doesn't prove they landed.
+func (m *ManagerV2) countDuplicates(log logger.Logger, info *uploadInfo, lanes []*laneSend) {
+	if info.tableName == whutils.ToProviderCase(whutils.SnowpipeStreaming, whutils.UsersTable) {
+		return
+	}
+	report := func(n int, reason string, counter stats.Counter) {
+		if n > 0 {
+			log.Debugn("Duplicate ids found in the events", logger.NewIntField("duplicateEvents", int64(n)), logger.NewStringField("reason", reason))
+			counter.Count(n)
+		}
+	}
+	report(info.rows.duplicates, "batch", m.stats.duplicateEventsInBatch)
+	var n int
+	for _, lane := range lanes {
+		committed, err := strconv.ParseInt(lane.ch.committedOffset, 10, 64)
+		if err != nil {
+			continue
+		}
+		n += lo.CountBy(lane.events, func(e *hpEvent) bool { return e.jobID >= 0 && e.jobID <= committed })
+	}
+	report(n, "offset", m.stats.duplicateEventsDueToOffset)
 }
 
 func newStreamChunker(level zstd.EncoderLevel, onChunk func(restapi.Chunk), onOversized func(int)) (rowChunker, error) {
