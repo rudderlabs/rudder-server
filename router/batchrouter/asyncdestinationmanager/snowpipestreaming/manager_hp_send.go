@@ -7,6 +7,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -21,17 +22,26 @@ type rowChunker interface {
 	Flush()
 }
 
+// sendRows sends each table as its own stream of appends, up to uploadConcurrency at a time. Tables share nothing.
 func (m *ManagerV2) sendRows(ctx context.Context, sends []*preparedTable) []sentRows {
 	results := make([]sentRows, len(sends))
+	var g errgroup.Group
+	g.SetLimit(concurrencyLimit(m.config.uploadConcurrency))
 	for i, send := range sends {
-		res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, send.info.events, send.log)
-		send.log.Debugn("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
-		results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
+		g.Go(func() error {
+			res, reopened := m.appendRows(ctx, send.ch, send.info.tableName, send.info.events, send.log)
+			send.info.events = nil // each event was released as it was sent
+			send.log.Debugn("Sent events", logger.NewIntField("importing", int64(len(res.importingJobs))))
+			results[i] = sentRows{tableResult: res, table: send.info.tableName, reopened: reopened}
+			return nil
+		})
 	}
+	_ = g.Wait()
 	return results
 }
 
-// After a failed append the rest is still chunked, so rows to abort are aborted rather than retried.
+// Events are released once marshalled, so about one chunk is held at a time. After a failed append the rest is
+// still chunked, so rows to abort are aborted rather than retried.
 func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string, events []*event, log logger.Logger) (res tableResult, reopened *hpChannel) {
 	var (
 		jobIDs                   = make([]int64, 0, len(events)) // by row number
@@ -62,7 +72,8 @@ func (m *ManagerV2) appendRows(ctx context.Context, ch *hpChannel, table string,
 		res.failedReason = fmt.Sprintf("chunking rows: %v", err)
 		return res, nil
 	}
-	for _, e := range events {
+	for i, e := range events {
+		events[i] = nil
 		// The job ID goes first: adding a row too large to wait for others sends it right away.
 		jobIDs = append(jobIDs, e.Metadata.JobID)
 		row, err := jsonrs.Marshal(e.Message.Data)

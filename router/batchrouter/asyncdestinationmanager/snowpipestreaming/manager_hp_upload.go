@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
 	"github.com/rudderlabs/rudder-go-kit/logger"
@@ -104,6 +105,7 @@ func (u *uploadResult) output(destinationID string) (common.AsyncUploadOutput, e
 	return u.out, nil
 }
 
+// Tables are prepared in parallel; then all discards go in one stream, then the rows.
 func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInput) common.AsyncUploadOutput {
 	// The previous batch has settled, but its rejections are kept until now so that a repeated poll still aborts.
 	for _, ch := range m.state.channels {
@@ -132,8 +134,8 @@ func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInp
 		result uploadResult
 		ready  []*preparedTable
 	)
-	session := m.newWarehouseSession(&destConf)
-	defer session.Close(ctx)
+	session := m.acquireSession(ctx, &destConf)
+	defer m.releaseSession(ctx, session)
 
 	infos := tablesToSend(events)
 	m.readNamespace(ctx, session, destConf.Namespace)
@@ -195,11 +197,19 @@ func (m *ManagerV2) abortJobs(asyncDest *common.AsyncUploadInput, reason string)
 }
 
 func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession, destConf *destConfig, infos []*uploadInfo) []*preparedTable {
-	return lo.Map(infos, func(info *uploadInfo, _ int) *preparedTable {
-		prep := &preparedTable{info: info, log: m.tableLogger(info)}
-		m.prepareTable(ctx, session, destConf, prep)
-		return prep
+	prepared := lo.Map(infos, func(info *uploadInfo, _ int) *preparedTable {
+		return &preparedTable{info: info, log: m.tableLogger(info)}
 	})
+	var g errgroup.Group
+	g.SetLimit(concurrencyLimit(m.config.prepareConcurrency))
+	for _, prep := range prepared {
+		g.Go(func() error {
+			m.prepareTable(ctx, session, destConf, prep)
+			return nil
+		})
+	}
+	_ = g.Wait() // every outcome is in prepared
+	return prepared
 }
 
 func (m *ManagerV2) prepareTable(ctx context.Context, session warehouseSession, destConf *destConfig, prep *preparedTable) {
@@ -210,7 +220,7 @@ func (m *ManagerV2) prepareTable(ctx context.Context, session warehouseSession, 
 		return
 	}
 	prep.discards = m.prepareEvents(info, schema)
-	existing := m.state.channels[channelKey{table: info.tableName, channel: m.channelName}]
+	existing := m.state.channels[channelKey{table: info.tableName, channel: m.channelName}] // only read while preparing
 	prep.ch, prep.chErr = m.tableChannel(ctx, session, destConf, info.tableName, info.eventsSchema, existing)
 	if prep.chErr != nil {
 		prep.failed = failedTable(prep.log, info, prep.chErr)

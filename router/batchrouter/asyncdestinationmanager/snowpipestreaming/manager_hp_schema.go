@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
@@ -15,7 +16,9 @@ import (
 	whutils "github.com/rudderlabs/rudder-server/warehouse/utils"
 )
 
+// Locked: tables are prepared in parallel.
 type hpSchemas struct {
+	mu         sync.Mutex
 	tables     map[tableKey]cachedSchema
 	namespaces map[string]time.Time // when each was last read
 }
@@ -30,7 +33,7 @@ type cachedSchema struct {
 // The default pipe matches columns by name, so a field with no column is lost: any unknown column triggers a re-read.
 func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, namespace, table string, eventSchema whutils.ModelTableSchema) (whutils.ModelTableSchema, error) {
 	key := tableKey{namespace: namespace, table: table}
-	cached, isCached := m.schemas.tables[key]
+	cached, isCached := m.schemas.get(key)
 	expired := isCached && m.now().Sub(cached.fetchedAt) > m.config.schemaCacheTTL.Load()
 	if isCached && !expired && len(findNewColumns(eventSchema, cached.schema)) == 0 {
 		return cached.schema, nil
@@ -44,7 +47,7 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 		trigger = "unknown_column"
 	}
 	m.stats.schemaCacheRefresh(trigger).Increment()
-	delete(m.schemas.tables, key)
+	m.schemas.forget(key)
 	log := m.logger.Withn(logger.NewStringField("table", table), logger.NewStringField("namespace", namespace))
 
 	schema, err := session.Columns(ctx, table)
@@ -76,7 +79,7 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 			return nil, fmt.Errorf("columns of %s still missing after adding them, not sending the batch: %d, e.g. %s", table, len(missing), missing[0].Name)
 		}
 	}
-	m.schemas.tables[key] = cachedSchema{schema: schema, fetchedAt: m.now()}
+	m.schemas.set(key, cachedSchema{schema: schema, fetchedAt: m.now()})
 	return schema, nil
 }
 
@@ -116,16 +119,41 @@ func (m *ManagerV2) readNamespace(ctx context.Context, session warehouseSession,
 		return
 	}
 	m.stats.schemaCacheRefresh("namespace_show_columns").Increment()
-	maps.DeleteFunc(m.schemas.tables, func(key tableKey, _ cachedSchema) bool { return key.namespace == namespace })
-	for table, schema := range tables {
-		m.schemas.tables[tableKey{namespace: namespace, table: table}] = cachedSchema{schema: schema, fetchedAt: m.now()}
-	}
+	m.schemas.replaceNamespace(namespace, tables, m.now())
 	log.Debugn("Read the namespace's columns", logger.NewIntField("tables", int64(len(tables))))
 }
 
 // With a stale schema, fields of missing columns are lost unless the table has ENABLE_SCHEMA_EVOLUTION.
 func (m *ManagerV2) forgetTableSchema(namespace, table string) {
-	delete(m.schemas.tables, tableKey{namespace: namespace, table: table})
+	m.schemas.forget(tableKey{namespace: namespace, table: table})
+}
+
+func (s *hpSchemas) get(key tableKey) (cachedSchema, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cached, ok := s.tables[key]
+	return cached, ok
+}
+
+func (s *hpSchemas) set(key tableKey, cached cachedSchema) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tables[key] = cached
+}
+
+func (s *hpSchemas) forget(key tableKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.tables, key)
+}
+
+func (s *hpSchemas) replaceNamespace(namespace string, tables map[string]whutils.ModelTableSchema, readAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	maps.DeleteFunc(s.tables, func(key tableKey, _ cachedSchema) bool { return key.namespace == namespace })
+	for table, schema := range tables {
+		s.tables[tableKey{namespace: namespace, table: table}] = cachedSchema{schema: schema, fetchedAt: readAt}
+	}
 }
 
 // Values of columns not typed by us are sent as is, for Snowflake to convert or reject.
