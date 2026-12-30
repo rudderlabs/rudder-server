@@ -152,8 +152,10 @@ func (m *ManagerV2) resolve(destConf *destConfig, info *importInfo, res statusRe
 
 	committed, appended := res.status.CommittedOffset(), ""
 	ch := m.channelFor(info)
+	var rej rejection
 	if ch != nil {
 		m.recordRowErrors(log, ch, res.status)
+		rej = ch.rejection()
 		appended = ch.appendedOffset
 		if committed == "" && ch.committedOffset != "" {
 			// The channel lost its committed offset: its table was replaced, maybe with other columns.
@@ -167,7 +169,7 @@ func (m *ManagerV2) resolve(destConf *destConfig, info *importInfo, res statusRe
 	case importCommitted:
 		if ch == nil {
 			m.warnRejectedAfterRestart(log, res.status, info)
-		} else if m.abortIfRejected(log, ch, info) {
+		} else if m.abortIfRejected(log, rej, info) {
 			return importFailed
 		}
 		m.state.polled[importKey(info)] = info
@@ -185,6 +187,7 @@ func (m *ManagerV2) resolve(destConf *destConfig, info *importInfo, res statusRe
 			obskit.Error(err),
 		)
 		m.markFailed(info, failedRange, err.Error())
+		m.abortIfRejectedCommitted(log, rej, info, failedRange)
 	}
 	return state
 }
@@ -218,7 +221,7 @@ func resolveImport(committed, appended, expected string) (state importState, fai
 }
 
 func clearFailure(info *importInfo) {
-	info.Failed, info.Aborted, info.FailedJobIds, info.Reason = false, false, nil, ""
+	info.Failed, info.Aborted, info.AbortedJobIds, info.FailedJobIds, info.Reason = false, false, nil, nil, ""
 }
 
 func (m *ManagerV2) markFailed(info *importInfo, failedRange *failedJobIds, reason string) {
@@ -250,14 +253,14 @@ func (m *ManagerV2) finishBatch(results []*importInfo) common.PollStatusResponse
 	return m.base.buildPollStatusResponse(results, lo.Filter(results, func(info *importInfo, _ int) bool { return info.Failed }))
 }
 
-// updateJobStatistics skips the discards import, which holds no job.
+// updateJobStatistics skips the discards import, which holds no job, and aborted imports, counted by GetUploadStats.
 func (m *ManagerV2) updateJobStatistics(infos []*importInfo) {
-	var succeeded, failed, aborted int
+	var succeeded, failed int
 	for _, info := range infos {
 		switch {
 		case info.Table == discardsTable():
 		case info.Aborted:
-			aborted += info.Count
+			// counted by GetUploadStats
 		case info.Failed:
 			failed += info.Count
 		default:
@@ -266,7 +269,6 @@ func (m *ManagerV2) updateJobStatistics(infos []*importInfo) {
 	}
 	m.stats.jobsSucceeded.Count(succeeded)
 	m.stats.jobsFailed.Count(failed)
-	m.stats.jobsAborted.Count(aborted)
 }
 
 func (m *ManagerV2) requeue(info *importInfo) {
@@ -274,7 +276,8 @@ func (m *ManagerV2) requeue(info *importInfo) {
 	delete(m.state.polled, importKey(info))
 }
 
-func (m *ManagerV2) markAborted(info *importInfo, reason string) {
-	info.Failed, info.Aborted, info.FailedJobIds, info.Reason = true, true, nil, reason
+// markAborted aborts the import's jobs in range, or all if nil; the others succeed, as their rows landed.
+func (m *ManagerV2) markAborted(info *importInfo, aborted *failedJobIds, reason string) {
+	info.Failed, info.Aborted, info.AbortedJobIds, info.FailedJobIds, info.Reason = true, true, aborted, nil, reason
 	m.state.polled[importKey(info)] = info
 }

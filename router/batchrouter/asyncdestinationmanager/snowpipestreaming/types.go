@@ -117,6 +117,8 @@ type (
 		FailedJobIds *failedJobIds `json:"failedJobIds,omitempty"`
 		// Aborted is set with Failed when Snowflake rejected rows: a retry would duplicate those that landed.
 		Aborted bool `json:"aborted,omitempty"`
+		// AbortedJobIds is the range of the aborted jobs, nil for all; FailedJobIds is then the uncommitted range.
+		AbortedJobIds *failedJobIds `json:"abortedJobIds,omitempty"`
 		// Version 0 is classic; polls follow the import's version, not the flag.
 		Version int `json:"version,omitempty"`
 		// settled stops a later poll of the batch from reopening the channel again.

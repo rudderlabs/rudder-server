@@ -40,7 +40,7 @@ func (m *ManagerV2) channelsToReopen(destConf *destConfig, failed []*importInfo)
 	var reopenings []*reopening
 	byRef := make(map[restapi.ChannelRef]*reopening)
 	for _, info := range failed {
-		if info.Aborted {
+		if info.Aborted && info.FailedJobIds == nil {
 			continue // its rows committed: nothing to recover, and the abort stands
 		}
 		if info.settled {
@@ -91,12 +91,13 @@ func (m *ManagerV2) recordReopening(r *reopening) bool {
 		switch state {
 		case importCommitted:
 			clearFailure(info)
-			if m.abortIfRejected(log, r.ch, info) {
+			if m.abortIfRejected(log, r.ch.rejection(), info) {
 				continue
 			}
 			log.Infon("Import committed before its channel was reopened", logger.NewStringField("committedOffset", r.ch.committedOffset))
 		case importFailed:
-			info.FailedJobIds = failedRange
+			info.Aborted, info.AbortedJobIds, info.FailedJobIds = false, nil, failedRange
+			m.abortIfRejectedCommitted(log, r.ch.rejection(), info, failedRange)
 		}
 	}
 	return true
