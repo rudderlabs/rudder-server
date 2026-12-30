@@ -59,6 +59,9 @@ type ManagerV2 struct {
 		schemaCacheTTL    config.ValueLoader[time.Duration]
 		compressionLevel  config.ValueLoader[string]
 		decodeConcurrency config.ValueLoader[int]
+		pendingCommitWait config.ValueLoader[time.Duration] // 0 disables
+		pendingCommitPoll config.ValueLoader[time.Duration]
+		recoveryTimeout   config.ValueLoader[time.Duration]
 		maxRetries        int
 		retryWaitMin      time.Duration
 		retryWaitMax      time.Duration
@@ -108,6 +111,11 @@ func NewV2(conf *config.Config, statsFactory stats.Stats, destination *backendco
 	m.config.compressionLevel = conf.GetReloadableStringVar(restapi.DefaultCompressionLevel.String(), "SnowpipeStreaming.HP.compressionLevel")
 	// Per upload, and up to 16 destinations upload at once: each decoding chunk holds 4 MB and its events.
 	m.config.decodeConcurrency = conf.GetReloadableIntVar(4, 1, "SnowpipeStreaming.HP.decodeConcurrency")
+	// A reopen discards uncommitted rows, so Snowflake asks to wait for pending commits first.
+	m.config.pendingCommitWait = conf.GetReloadableDurationVar(30, time.Second, "SnowpipeStreaming.HP.pendingCommitWait")
+	m.config.pendingCommitPoll = conf.GetReloadableDurationVar(1, time.Second, "SnowpipeStreaming.HP.pendingCommitPollInterval")
+	// Recovery blocks the poll: imports it has no time left to wait for stay in progress.
+	m.config.recoveryTimeout = conf.GetReloadableDurationVar(60, time.Second, "SnowpipeStreaming.HP.recoveryTimeout")
 	m.config.maxRetries = conf.GetIntVar(restapi.DefaultMaxRetries, 1, "SnowpipeStreaming.HP.retryMax")
 	m.config.retryWaitMin = conf.GetDurationVar(int64(restapi.DefaultMinRetryWait/time.Millisecond), time.Millisecond, "SnowpipeStreaming.HP.retryWaitMin")
 	m.config.retryWaitMax = conf.GetDurationVar(int64(restapi.DefaultMaxRetryWait/time.Second), time.Second, "SnowpipeStreaming.HP.retryWaitMax")

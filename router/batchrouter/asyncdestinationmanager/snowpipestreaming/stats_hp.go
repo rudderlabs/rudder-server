@@ -77,6 +77,10 @@ func (s *hpStats) apiTimer(api string, err *error) func() {
 	}
 }
 
+func (s *hpStats) pendingCommitWait(outcome string) stats.Timer {
+	return s.byTagValue("snowpipe_streaming_pending_commit_wait", stats.TimerType, "outcome", outcome)
+}
+
 func (s *hpStats) byTagValue(name, statType, tag, value string) stats.Measurement {
 	return s.factory.NewTaggedStat(name, statType, s.with(stats.Tags{tag: value}))
 }

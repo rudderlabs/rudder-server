@@ -22,17 +22,30 @@ type reopening struct {
 	err     error
 }
 
-// Reopening stops retried jobs from also committing later; the committed offset at reopen is final.
-func (m *ManagerV2) recoverFailedImports(ctx context.Context, destConf *destConfig, failed []*importInfo) (settled bool) {
+// Reopening stops retried jobs from also committing later; the committed offset at reopen is final. Returns the
+// imports left for the next poll: unreopened, or past recoveryTimeout. Started reopens aren't cancelled.
+func (m *ManagerV2) recoverFailedImports(ctx context.Context, destConf *destConfig, failed []*importInfo) (deferred []*importInfo) {
 	reopenings := m.channelsToReopen(destConf, failed)
-	for _, r := range reopenings {
+	budget, cancel := context.WithTimeout(ctx, m.config.recoveryTimeout.Load())
+	defer cancel()
+	for i, r := range reopenings {
+		if budget.Err() != nil {
+			for _, left := range reopenings[i:] {
+				deferred = append(deferred, left.imports...)
+			}
+			reopenings = reopenings[:i]
+			break
+		}
+		// Wait so the reopen doesn't discard rows about to land.
+		m.awaitPendingCommits(budget, r.ref, lo.Map(r.imports, func(info *importInfo, _ int) string { return info.Offset }))
 		r.ch, r.err = m.openChannel(ctx, r.ref, m.channelFor(r.imports[0]))
 	}
-	settled = true
 	for _, r := range reopenings {
-		settled = m.recordReopening(r) && settled
+		if !m.recordReopening(r) {
+			deferred = append(deferred, r.imports...)
+		}
 	}
-	return settled
+	return deferred
 }
 
 // Columns are forgotten: the channels are invalid or gone, maybe with their tables.
