@@ -102,6 +102,9 @@ func (m *ManagerV2) recordReopening(r *reopening) bool {
 		}
 		return false
 	}
+	if r.previous != nil {
+		r.ch.chunkRatio = r.previous.chunkRatio // reopening doesn't change how compressible its rows are
+	}
 	m.recordChannel(r.table, r.ref.Channel, r.ch, nil)
 
 	for _, info := range r.imports {

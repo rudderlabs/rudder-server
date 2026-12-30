@@ -1,9 +1,11 @@
 package snowpipestreaming
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/samber/lo"
@@ -152,28 +154,32 @@ func (m *ManagerV2) countRejection(log logger.Logger, rej rejection, info *impor
 	log.Warnn("Aborting jobs of an import with rows Snowflake rejected", fields...)
 }
 
+// Imports map back to jobs by table and job ID range; jobs of rejected rows are aborted.
 func (m *ManagerV2) GetUploadStats(input common.GetUploadStatsInput) common.GetUploadStatsResponse {
 	var infos []*importInfo
-	if err := jsonrs.Unmarshal([]byte(input.FailedJobParameters), &infos); err != nil || !lo.SomeBy(infos, func(info *importInfo) bool { return info.Aborted }) {
+	if err := jsonrs.Unmarshal([]byte(input.FailedJobParameters), &infos); err != nil {
 		return m.base.GetUploadStats(input) // reports the error
 	}
-	byTable := lo.KeyBy(infos, func(info *importInfo) string { return info.Table })
+	imports := newJobImports(infos)
 	meta := common.EventStatMeta{FailedReasons: make(map[int64]string), AbortedReasons: make(map[int64]string)}
 	var landed, failed, aborted int // jobs of aborted imports: Poll counts the others
 	for _, job := range input.ImportingList {
-		info, ok := byTable[jobTable(job)]
+		id := job.JobID
+		info := imports.of(jobTable(job), id)
 		switch {
-		case !ok:
-		case info.Aborted && within(job.JobID, info.AbortedJobIds):
-			meta.AbortedKeys = append(meta.AbortedKeys, job.JobID)
-			meta.AbortedReasons[job.JobID] = info.Reason
+		case info == nil:
+			meta.FailedKeys = append(meta.FailedKeys, id)
+			meta.FailedReasons[id] = errNoImport
+		case info.Aborted && within(id, info.AbortedJobIds):
+			meta.AbortedKeys = append(meta.AbortedKeys, id)
+			meta.AbortedReasons[id] = info.Reason
 			aborted++
-		case failedJob(job.JobID, info):
-			meta.FailedKeys = append(meta.FailedKeys, job.JobID)
-			meta.FailedReasons[job.JobID] = info.Reason
+		case failedJob(id, info):
+			meta.FailedKeys = append(meta.FailedKeys, id)
+			meta.FailedReasons[id] = info.Reason
 			failed += lo.Ternary(info.Aborted, 1, 0)
 		default:
-			meta.SucceededKeys = append(meta.SucceededKeys, job.JobID)
+			meta.SucceededKeys = append(meta.SucceededKeys, id)
 			landed += lo.Ternary(info.Aborted, 1, 0)
 		}
 	}
@@ -182,6 +188,42 @@ func (m *ManagerV2) GetUploadStats(input common.GetUploadStatsInput) common.GetU
 	m.stats.jobsAborted.Count(aborted)
 	m.stats.abortedOnRejection.Count(aborted)
 	return common.GetUploadStatsResponse{StatusCode: http.StatusOK, Metadata: meta}
+}
+
+const errNoImport = "the job belongs to none of the batch's imports"
+
+// A table has one import per lane, each a contiguous job ID range up to its Offset: a job belongs to the one with the
+// lowest offset at or above its ID.
+type jobImports map[string][]*importInfo // by table, in offset order
+
+func newJobImports(infos []*importInfo) jobImports {
+	byTable := make(jobImports)
+	for _, info := range infos {
+		byTable[info.Table] = append(byTable[info.Table], info)
+	}
+	for _, imports := range byTable {
+		slices.SortStableFunc(imports, func(a, b *importInfo) int { return cmp.Compare(offsetOf(a), offsetOf(b)) })
+	}
+	return byTable
+}
+
+// offsetOf returns the import's offset as a job ID, MaxInt64 if it can't be parsed: such an import is its table's last.
+func offsetOf(info *importInfo) int64 {
+	offset, err := strconv.ParseInt(info.Offset, 10, 64)
+	if err != nil {
+		return math.MaxInt64
+	}
+	return offset
+}
+
+// of returns the import of the job of the given table and job ID, nil if none.
+func (j jobImports) of(table string, jobID int64) *importInfo {
+	for _, info := range j[table] {
+		if jobID <= offsetOf(info) {
+			return info
+		}
+	}
+	return nil
 }
 
 // As on the classic path, a failed import's jobs fail unless FailedJobIds limits them. An aborted one's jobs past

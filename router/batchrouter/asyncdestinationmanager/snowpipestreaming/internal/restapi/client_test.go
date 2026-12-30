@@ -575,6 +575,31 @@ func requireChunksCover(t *testing.T, rows [][]byte, chunks []Chunk, oversized [
 	require.Equal(t, len(rows), next, "every row is sent or oversized")
 }
 
+func TestStreamRatio(t *testing.T) {
+	rows := testRows(3000, true, 5)
+	var raw, body int
+	s, err := NewStream(DefaultCompressionLevel, func(ch Chunk) {
+		body += len(ch.Body)
+		for _, row := range rows[ch.FirstRow : ch.LastRow+1] {
+			raw += len(row) + 1
+		}
+	}, func(int) {})
+	require.NoError(t, err)
+	require.Zero(t, s.Ratio(), "nothing sent")
+	for _, row := range rows {
+		s.Add(row)
+	}
+	s.Flush()
+	require.InDelta(t, float64(body)/float64(raw), s.Ratio(), 1e-9)
+	require.Less(t, s.Ratio(), 0.5, "event rows compress well")
+}
+
+func TestChunkRawBytes(t *testing.T) {
+	require.Equal(t, int(maxRequestBodyBytes/unmeasuredRatio), ChunkRawBytes(0), "the ratio unknown")
+	require.Equal(t, int(maxRequestBodyBytes/0.25), ChunkRawBytes(0.25), "as many as compress to a full request")
+	require.Equal(t, maxRequestBodyBytes, ChunkRawBytes(1), "incompressible rows")
+}
+
 func TestStream(t *testing.T) {
 	t.Run("splits poorly compressible rows to fit, in order, and chunks are nearly full", func(t *testing.T) {
 		rows := testRows(2000, false, 3) // about 2 MB, which compresses by a quarter only

@@ -148,7 +148,9 @@ type (
 		eventsSchema           whutils.ModelTableSchema
 		discardChannelResponse *model.ChannelResponse
 		latestJobID            int64
-		// HP only: events stays nil, and rows builds the rows once the table is prepared. uuid_ts is set to uuidTS.
+		// HP only: rawBytes is the size of the events' lines, about the rows' size before compression. events stays nil,
+		// and rows builds the rows once the table is prepared. uuid_ts is set to uuidTS.
+		rawBytes int
 		hpEvents []*hpEvent
 		rows     *hpRows
 		uuidTS   string

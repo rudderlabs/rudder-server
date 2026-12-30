@@ -33,6 +33,17 @@ type Chunk struct {
 	RawBytes int    // Body's size uncompressed, newlines included
 }
 
+// Errs towards fewer, fuller lanes: event rows compress to about 0.13 at [DefaultCompressionLevel].
+const unmeasuredRatio = 0.125
+
+// About how many uncompressed bytes fill a request at the given ratio, or at [unmeasuredRatio] if 0.
+func ChunkRawBytes(ratio float64) int {
+	if ratio <= 0 {
+		ratio = unmeasuredRatio
+	}
+	return max(1, int(float64(maxRequestBodyBytes)/ratio))
+}
+
 // Stream cuts rows into chunks that fit a request, holding one at a time. A row too large even alone goes to
 // onOversized: only a single-row chunk can exceed the limit.
 type Stream struct {
@@ -46,6 +57,8 @@ type Stream struct {
 	chunk   Chunk         // the open chunk, but for Body, set when it closes
 	nextRow int           // the next row's index: rows are numbered from 0 across chunks
 	pending int           // uncompressed bytes the encoder may not have written to body yet
+
+	rawSent, bodySent int // for [Stream.Ratio]
 }
 
 func NewStream(level zstd.EncoderLevel, onChunk func(Chunk), onOversized func(int)) (*Stream, error) {
@@ -108,7 +121,16 @@ func (s *Stream) close() {
 		s.onOversized(chunk.FirstRow)
 		return
 	}
+	s.rawSent, s.bodySent = s.rawSent+chunk.RawBytes, s.bodySent+len(chunk.Body)
 	s.onChunk(chunk)
+}
+
+// Compressed over raw size of the chunks sent; 0 if none was.
+func (s *Stream) Ratio() float64 {
+	if s.rawSent == 0 {
+		return 0
+	}
+	return float64(s.bodySent) / float64(s.rawSent)
 }
 
 // One pool per level: an encoder's level is fixed when it's created. Not rudder-go-kit/compress: it compresses

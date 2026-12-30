@@ -44,9 +44,13 @@ type preparedTable struct {
 	info     *uploadInfo
 	log      logger.Logger
 	discards []discardInfo
-	ch       *hpChannel
-	chErr    error // opening failed: the channel is forgotten
+	chErr    error // opening the first lane failed: its channel is forgotten
 	failed   *tableResult
+	// existingLanes is read before tables are prepared in parallel.
+	existingLanes []*hpChannel
+	// lanes are the channels the rows are sent on, the first lane first. unopenedLanes are forgotten.
+	lanes         []*hpChannel
+	unopenedLanes []string
 }
 
 func (r *tableResult) abort(jobIDs []int64, reason string) {
@@ -104,7 +108,8 @@ func (u *uploadResult) output(destinationID string) (common.AsyncUploadOutput, e
 	return u.out, nil
 }
 
-// Tables are prepared in parallel; then all discards go in one stream, then the rows.
+// Tables are prepared in parallel; then all discards go in one stream, then the rows. A table needing more than one
+// chunk is split into lanes.
 func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInput) common.AsyncUploadOutput {
 	// The previous batch has settled, but its rejections are kept until now so that a repeated poll still aborts.
 	for _, ch := range m.state.channels {
@@ -112,6 +117,9 @@ func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInp
 	}
 	// A stale entry from a poll that exited early would pass this batch's import of the same table as settled.
 	m.resetPolling()
+	m.state.batches++
+	m.pruneLanes()
+	maxLanes := max(1, m.config.channelsPerTable.Load())
 	m.logger.Infon("Uploading data to snowpipe streaming destination")
 
 	ctx = context.WithoutCancel(ctx) // an append cut off by shutdown may still land: a retry would duplicate it
@@ -139,9 +147,15 @@ func (m *ManagerV2) Upload(ctx context.Context, asyncDest *common.AsyncUploadInp
 	infos := tablesToSend(events, uuidTS)
 	m.readNamespace(ctx, session, destConf.Namespace)
 
-	for _, prep := range m.prepareTables(ctx, session, &destConf, infos) {
-		if prep.ch != nil || prep.chErr != nil {
-			m.recordChannel(prep.info.tableName, m.channelName, prep.ch, prep.chErr)
+	for _, prep := range m.prepareTables(ctx, session, &destConf, infos, maxLanes) {
+		if prep.chErr != nil {
+			m.recordChannel(prep.info.tableName, m.channelName, nil, prep.chErr)
+		}
+		for _, ch := range prep.lanes {
+			m.recordChannel(prep.info.tableName, ch.ref.Channel, ch, nil)
+		}
+		for _, name := range prep.unopenedLanes {
+			m.recordChannel(prep.info.tableName, name, nil, nil) // opened again at its next use
 		}
 		if prep.failed != nil {
 			result.add(*prep.failed)
@@ -195,9 +209,14 @@ func (m *ManagerV2) abortJobs(asyncDest *common.AsyncUploadInput, reason string)
 	}
 }
 
-func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession, destConf *destConfig, infos []*uploadInfo) []*preparedTable {
+// Only reads the channels: Upload records them afterwards with [ManagerV2.recordChannel].
+func (m *ManagerV2) prepareTables(ctx context.Context, session warehouseSession, destConf *destConfig, infos []*uploadInfo, maxLanes int) []*preparedTable {
 	prepared := lo.Map(infos, func(info *uploadInfo, _ int) *preparedTable {
-		return &preparedTable{info: info, log: m.tableLogger(info)}
+		lanes := make([]*hpChannel, maxLanes)
+		for k := range lanes {
+			lanes[k] = m.state.channels[channelKey{table: info.tableName, channel: m.laneName(k)}]
+		}
+		return &preparedTable{info: info, log: m.tableLogger(info), existingLanes: lanes}
 	})
 	var g errgroup.Group
 	g.SetLimit(concurrencyLimit(m.config.prepareConcurrency))
@@ -219,10 +238,37 @@ func (m *ManagerV2) prepareTable(ctx context.Context, session warehouseSession, 
 		return
 	}
 	prep.discards = m.prepareEvents(info, schema)
-	existing := m.state.channels[channelKey{table: info.tableName, channel: m.channelName}] // only read while preparing
-	prep.ch, prep.chErr = m.tableChannel(ctx, session, destConf, info.tableName, info.eventsSchema, existing)
-	if prep.chErr != nil {
-		prep.failed = failedTable(prep.log, info, prep.chErr)
+	ch, err := m.laneChannel(ctx, session, destConf, info.tableName, m.channelName, info.eventsSchema, prep.existingLanes[0])
+	if err != nil {
+		prep.chErr = err
+		prep.failed = failedTable(prep.log, info, err) // the error names the table's pipe
+		return
+	}
+	prep.lanes = []*hpChannel{ch}
+	if lanes := m.laneCount(len(prep.existingLanes), info, ch.chunkRatio); lanes > 1 {
+		m.openLanes(ctx, session, destConf, prep, lanes)
+	}
+}
+
+// openLanes skips lanes that can't be opened: the rows are split across the others.
+func (m *ManagerV2) openLanes(ctx context.Context, session warehouseSession, destConf *destConfig, prep *preparedTable, lanes int) {
+	info, first := prep.info, prep.lanes[0]
+	for k := 1; k < lanes; k++ {
+		name := m.laneName(k)
+		ch, err := m.laneChannel(ctx, session, destConf, info.tableName, name, info.eventsSchema, prep.existingLanes[k])
+		if err != nil {
+			prep.log.Warnn("Failed to open a lane's channel, sending the table on its other lanes",
+				logger.NewIntField("lane", int64(k)),
+				logger.NewStringField("channel", name),
+				obskit.Error(err),
+			)
+			prep.unopenedLanes = append(prep.unopenedLanes, name)
+			continue
+		}
+		if ch.chunkRatio == 0 {
+			ch.chunkRatio = first.chunkRatio
+		}
+		prep.lanes = append(prep.lanes, ch)
 	}
 }
 
@@ -290,7 +336,7 @@ func (m *ManagerV2) sendDiscards(ctx context.Context, session warehouseSession, 
 	if _, err := m.ensureSchema(ctx, session, destConf.Namespace, table, discardsSchema()); err != nil {
 		return nil, fmt.Errorf("preparing discards table: %w", err)
 	}
-	ch, err := m.tableChannel(ctx, session, destConf, table, discardsSchema(), m.state.channels[channelKey{table: table, channel: m.channelName}])
+	ch, err := m.laneChannel(ctx, session, destConf, table, m.channelName, discardsSchema(), m.state.channels[channelKey{table: table, channel: m.channelName}])
 	m.recordChannel(table, m.channelName, ch, err)
 	if err != nil {
 		return nil, fmt.Errorf("opening discards channel: %w", err)

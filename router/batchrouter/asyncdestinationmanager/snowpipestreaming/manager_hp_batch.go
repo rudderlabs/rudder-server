@@ -27,10 +27,11 @@ const chunkBytes = 4 * bytesize.MB
 
 // Data stays raw until its row is built: decoded, it would take several times the memory.
 type hpEvent struct {
-	data    json.RawMessage // as stored: an object, checked when read
-	columns *hpColumns      // nil when absent or null
-	table   string
-	jobID   int64
+	data      json.RawMessage // as stored: an object, checked when read
+	columns   *hpColumns      // nil when absent or null
+	table     string
+	jobID     int64
+	lineBytes int // see [uploadInfo.rawBytes]
 }
 
 // Shared by events with the same columns, as a list with interned names: a batch can have hundreds of thousands.
@@ -142,7 +143,7 @@ func (d *lineDecoder) decode(line []byte) (*hpEvent, error) {
 	if err := jsonrs.Unmarshal(line, &d.line); err != nil {
 		return nil, fmt.Errorf("decoding event: %w", err)
 	}
-	e := &hpEvent{table: d.line.Message.Metadata.Table, jobID: d.line.Metadata.JobID, data: d.line.Message.Data}
+	e := &hpEvent{table: d.line.Message.Metadata.Table, jobID: d.line.Metadata.JobID, data: d.line.Message.Data, lineBytes: len(line)}
 	// As classic, data that isn't an object fails the batch: the transformer always sends one.
 	if data := bytes.TrimSpace(e.data); len(data) == 0 || data[0] != '{' {
 		return nil, fmt.Errorf("decoding event of job %d: message.data isn't an object", e.jobID)
@@ -230,6 +231,7 @@ func tablesToSend(events []*hpEvent, uuidTS string) []*uploadInfo {
 			jobIDs:       lo.Map(tableEvents, func(e *hpEvent, _ int) int64 { return e.jobID }),
 			eventsSchema: schemaOfColumns(tableEvents),
 			latestJobID:  tableEvents[len(tableEvents)-1].jobID,
+			rawBytes:     lo.SumBy(tableEvents, func(e *hpEvent) int { return e.lineBytes }),
 			uuidTS:       uuidTS,
 		}
 	})
