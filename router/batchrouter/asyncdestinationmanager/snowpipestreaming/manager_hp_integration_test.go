@@ -3,8 +3,11 @@ package snowpipestreaming
 import (
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"os"
@@ -552,6 +555,19 @@ func TestManagerV2IntegrationEdgeCases(t *testing.T) {
 		sendAll(t, m, event(702))
 		requireOnce(t, 701, 702)
 		require.Equal(t, "702", live.scalar(`SELECT N FROM %s WHERE ID = 'edge-702'`, "EDGE"), "the int is sent as text to the new VARCHAR column")
+	})
+
+	t.Run("a key the user doesn't have aborts the batch rather than retrying it forever", func(t *testing.T) {
+		dest := liveDestination(creds, "hp-edge-", namespace, nil)
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, err)
+		der, err := x509.MarshalPKCS8PrivateKey(key)
+		require.NoError(t, err)
+		dest.Config["privateKey"] = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})) // valid, but not the user's
+		m := NewV2(live.conf, stats.NOP, &dest, New(live.conf, logger.NOP, stats.NOP, &dest))
+		file, jobIDs := writeBatch(t, event(802))
+		out := m.Upload(ctx, &common.AsyncUploadInput{ImportingJobIDs: jobIDs, FileName: file, Destination: &dest})
+		require.Equal(t, jobIDs, out.AbortJobIDs)
 	})
 }
 

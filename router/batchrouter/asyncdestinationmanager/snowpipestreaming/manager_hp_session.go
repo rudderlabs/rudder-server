@@ -112,6 +112,29 @@ var loginRejections = []int{
 	394306,                                    // JWT_TOKEN_INVALID_FORMAT
 }
 
+// SQLSTATE classes a retry can't fix: 42 (syntax, access, missing object), 22 (data), 0A (unsupported feature).
+var permanentSQLStateClasses = []string{"42", "22", "0A"}
+
+// Errors a retry can't fix abort the table's jobs; others fail them for a retry.
+func abortIfPermanent(err error) error {
+	if errors.Is(err, errAbort) || !isPermanentSQLError(err) {
+		return err
+	}
+	return fmt.Errorf("%w, %w", errAbort, err)
+}
+
+// A failed login may be throttling and is retried; refused credentials are caught by [isConnectionRejected].
+func isPermanentSQLError(err error) bool {
+	sfErr, ok := errors.AsType[*gosnowflake.SnowflakeError](err)
+	if !ok {
+		return false
+	}
+	if sfErr.Number == gosnowflake.ErrRoleNotExist || sfErr.Number == gosnowflake.ErrObjectNotExistOrAuthorized {
+		return true
+	}
+	return slices.ContainsFunc(permanentSQLStateClasses, func(class string) bool { return strings.HasPrefix(sfErr.SQLState, class) })
+}
+
 // Not by SQL state: gosnowflake sets 08004 also on a login's 429 or 500, and 08001 on its 502, 503 or 504: https://github.com/snowflakedb/gosnowflake/blob/v2.3.0/auth.go#L206-L236
 func isConnectionRejected(err error) bool {
 	sfErr, ok := errors.AsType[*gosnowflake.SnowflakeError](err)

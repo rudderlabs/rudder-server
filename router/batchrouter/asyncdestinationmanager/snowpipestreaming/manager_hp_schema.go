@@ -65,7 +65,7 @@ func (m *ManagerV2) ensureSchema(ctx context.Context, session warehouseSession, 
 	if newColumns := findNewColumns(eventSchema, schema); len(newColumns) > 0 {
 		log.Infon("Adding columns", logger.NewIntField("count", int64(len(newColumns))))
 		if err := session.AddColumns(ctx, table, newColumns); err != nil {
-			return nil, fmt.Errorf("adding columns to %s: %w, %w", table, errAbort, err) // as classic
+			return nil, fmt.Errorf("adding columns to %s: %w", table, abortIfPermanent(err))
 		}
 		// Read back for the types Snowflake stores (an Iceberg json column is varchar), and to check the columns exist.
 		if schema, err = session.Columns(ctx, table); err != nil {
@@ -86,12 +86,12 @@ func (m *ManagerV2) createTable(ctx context.Context, session warehouseSession, t
 	if isObjectNotFound(err) { // only a missing schema is fixed by creating it
 		m.logger.Infon("Schema missing, creating it", logger.NewStringField("table", table))
 		if err = session.CreateSchema(ctx); err != nil {
-			return fmt.Errorf("creating schema: %w, %w", errAbort, err)
+			return fmt.Errorf("creating schema: %w", abortIfPermanent(err))
 		}
 		err = session.CreateTable(ctx, table, eventSchema)
 	}
 	if err != nil {
-		return fmt.Errorf("creating table %s: %w, %w", table, errAbort, err)
+		return fmt.Errorf("creating table %s: %w", table, abortIfPermanent(err))
 	}
 	return nil
 }
